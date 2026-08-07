@@ -312,3 +312,8 @@ config QCOM_QDSP6SS_CLK
 
 config SEQUENT_SLIC
     bool
+
+config GALLERY_HID
+    bool
+    default y if PCI_DEVICES
+    depends on PCI
