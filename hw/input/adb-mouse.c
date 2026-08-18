@@ -46,6 +46,24 @@ typedef struct ADBMouseAbsPos {
     uint32_t seq;               /* positions from the host till this one */
 } ADBMouseAbsPos;
 
+/*
+ * Without macos-abs, a button waits for the motion that came before it. The
+ * guest reads at most 63 counts an axis a poll, and a poll also carries the
+ * buttons as they are now: a fast drag would drop its window on the way. So
+ * the events are a queue of segments, each a button state and the motion after
+ * it. dx, dy and seg_buttons are the segment the guest reads now, seg[] those
+ * after it. A segment ends when its motion has been read.
+ *
+ * The queue is not migrated. adb_mouse_pre_save() adds it up into the fields
+ * of version 2, so older checkpoints still load.
+ */
+#define ADB_MOUSE_SEG_MAX 32
+
+typedef struct ADBMouseSeg {
+    int dx, dy;
+    int buttons;
+} ADBMouseSeg;
+
 struct MouseState {
     /*< public >*/
     ADBDevice parent_obj;
@@ -82,6 +100,10 @@ struct MouseState {
         ADBMouseAbsPos pos;     /* the position when it came */
     } btnq[ADB_MOUSE_BTN_QUEUE];
     int btnq_n;
+
+    int seg_buttons;
+    ADBMouseSeg seg[ADB_MOUSE_SEG_MAX];
+    int seg_n;
 };
 
 
@@ -609,11 +631,52 @@ static void adb_mouse_btn_queue(MouseState *s)
     s->btnq_n++;
 }
 
+/* The motion after the last button goes here */
+static void adb_mouse_move(MouseState *s, int dx, int dy)
+{
+    if (s->seg_n) {
+        s->seg[s->seg_n - 1].dx += dx;
+        s->seg[s->seg_n - 1].dy += dy;
+    } else {
+        s->dx += dx;
+        s->dy += dy;
+    }
+}
+
+static void adb_mouse_seg_queue(MouseState *s)
+{
+    int last = s->seg_n ? s->seg[s->seg_n - 1].buttons : s->seg_buttons;
+
+    if (s->buttons_state == last) {
+        return;
+    }
+    if (s->seg_n == ADB_MOUSE_SEG_MAX) {
+        /* full: the last button state wins, no motion is lost */
+        s->seg[s->seg_n - 1].buttons = s->buttons_state;
+        return;
+    }
+    s->seg[s->seg_n++] = (ADBMouseSeg) { .buttons = s->buttons_state };
+}
+
+static void adb_mouse_seg_drop(MouseState *s, int buttons)
+{
+    s->seg_n = 0;
+    s->seg_buttons = buttons;
+}
+
 /* The buttons the guest gets at this poll */
 static int adb_mouse_buttons_next(MouseState *s)
 {
     if (!s->macos_abs) {
-        return s->buttons_state;
+        while (s->seg_n && !s->dx && !s->dy &&
+               s->seg_buttons == s->last_buttons_state) {
+            s->dx = s->seg[0].dx;
+            s->dy = s->seg[0].dy;
+            s->seg_buttons = s->seg[0].buttons;
+            s->seg_n--;
+            memmove(&s->seg[0], &s->seg[1], s->seg_n * sizeof(s->seg[0]));
+        }
+        return s->seg_buttons;
     }
     while (s->btnq_n && s->btnq[0].state == s->last_buttons_state) {
         /* no change, as after the queue was full: it would stay forever */
@@ -655,9 +718,9 @@ static void adb_mouse_handle_event(DeviceState *dev, QemuConsole *src,
     switch (evt->type) {
     case INPUT_EVENT_KIND_REL:
         if (evt->rel.axis == INPUT_AXIS_X) {
-            s->dx += evt->rel.value;
+            adb_mouse_move(s, evt->rel.value, 0);
         } else if (evt->rel.axis == INPUT_AXIS_Y) {
-            s->dy += evt->rel.value;
+            adb_mouse_move(s, 0, evt->rel.value);
         }
         break;
 
@@ -670,6 +733,8 @@ static void adb_mouse_handle_event(DeviceState *dev, QemuConsole *src,
             }
             if (s->macos_abs) {
                 adb_mouse_btn_queue(s);
+            } else {
+                adb_mouse_seg_queue(s);
             }
         }
         break;
@@ -685,7 +750,12 @@ static int adb_mouse_backlog(DeviceState *dev)
 {
     MouseState *s = (MouseState *)dev;
 
-    return abs(s->dx) + abs(s->dy);
+    int n = abs(s->dx) + abs(s->dy);
+
+    for (int i = 0; i < s->seg_n; i++) {
+        n += abs(s->seg[i].dx) + abs(s->seg[i].dy);
+    }
+    return n;
 }
 
 static const QemuInputHandler adb_mouse_handler = {
@@ -754,6 +824,7 @@ static int adb_mouse_request(ADBDevice *d, uint8_t *obuf,
         /* flush mouse fifo */
         s->buttons_state = s->last_buttons_state;
         s->btnq_n = 0;
+        adb_mouse_seg_drop(s, s->last_buttons_state);
         s->dx = 0;
         s->dy = 0;
         s->dz = 0;
@@ -855,6 +926,7 @@ static void adb_mouse_reset(DeviceState *dev)
     d->devaddr = ADB_DEVID_MOUSE;
     s->last_buttons_state = s->buttons_state = 0;
     s->dx = s->dy = s->dz = 0;
+    adb_mouse_seg_drop(s, 0);
     if (s->macos_abs) {
         adb_mouse_abs_disarm(s, "reset");
     }
@@ -876,10 +948,32 @@ static const VMStateDescription vmstate_adb_mouse_abs = {
     }
 };
 
+static int adb_mouse_pre_save(void *opaque)
+{
+    MouseState *s = opaque;
+
+    for (int i = 0; i < s->seg_n; i++) {
+        s->dx += s->seg[i].dx;
+        s->dy += s->seg[i].dy;
+    }
+    adb_mouse_seg_drop(s, s->buttons_state);
+    return 0;
+}
+
+static int adb_mouse_post_load(void *opaque, int version_id)
+{
+    MouseState *s = opaque;
+
+    adb_mouse_seg_drop(s, s->buttons_state);
+    return 0;
+}
+
 static const VMStateDescription vmstate_adb_mouse = {
     .name = "adb_mouse",
     .version_id = 2,
     .minimum_version_id = 2,
+    .pre_save = adb_mouse_pre_save,
+    .post_load = adb_mouse_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT(parent_obj, MouseState, 0, vmstate_adb_device,
                        ADBDevice),
