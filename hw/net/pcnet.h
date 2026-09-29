@@ -67,6 +67,8 @@ struct PCNetState_st {
     void (*phys_mem_write)(void *dma_opaque, hwaddr addr,
                           uint8_t *buf, int len, int do_bswap);
     DeviceState *dma_opaque;
+    /* SBus Lance: stop on DMA errors, return loopback frames unpadded */
+    bool lance_compat;
     int tx_busy;
     int looptest;
     /* decode only A31:2, as the chip does, so narrow reads see the DWord */
