@@ -291,3 +291,11 @@ s3_vga_io_writel(uint32_t addr, uint32_t val) "write addr=%04x: 0x%08x"
 
 # nubus-lemufb.c
 nubus_lemufb_call(int op, int code, uint32_t pb, uint32_t trap, int result) "op %d csCode %d pb 0x%08x ioTrap 0x%04x result %d"
+
+# cg14.c
+cg14_reg_read(uint64_t addr, unsigned size, uint64_t val) "read 0x%04"PRIx64" size %u = 0x%"PRIx64
+cg14_reg_write(uint64_t addr, unsigned size, uint64_t val) "write 0x%04"PRIx64" size %u = 0x%"PRIx64
+
+# sun-sx.c
+sun_sx_read(uint64_t addr, unsigned size, uint32_t val) "read 0x%04"PRIx64" size %u = 0x%08x"
+sun_sx_write(uint64_t addr, unsigned size, uint64_t val) "write 0x%04"PRIx64" size %u = 0x%"PRIx64

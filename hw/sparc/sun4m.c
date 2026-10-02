@@ -52,6 +52,7 @@
 #include "system/address-spaces.h"
 #include "hw/core/irq.h"
 #include "hw/core/or-irq.h"
+#include "hw/core/split-irq.h"
 #include "hw/core/loader.h"
 #include "elf.h"
 #include "trace.h"
@@ -497,8 +498,8 @@ static void apc_init(hwaddr power_base, qemu_irq cpu_halt)
     sysbus_connect_irq(s, 0, cpu_halt);
 }
 
-static void tcx_init(hwaddr addr, qemu_irq irq, int vram_size, int width,
-                     int height, int depth)
+static DeviceState *tcx_init(hwaddr addr, qemu_irq irq, int vram_size,
+                             int width, int height, int depth)
 {
     DeviceState *dev;
     SysBusDevice *s;
@@ -550,6 +551,7 @@ static void tcx_init(hwaddr addr, qemu_irq irq, int vram_size, int width,
     }
 
     sysbus_connect_irq(s, 0, irq);
+    return dev;
 }
 
 static void cg3_init(hwaddr addr, qemu_irq irq, int vram_size, int width,
@@ -939,16 +941,16 @@ static void sun4m_hw_init(MachineState *machine)
     unsigned int i;
     Nvram *nvram;
     qemu_irq slavio_irq[32], slavio_cpu_irq[MAX_CPUS];
+    void *iommu;
     qemu_irq fdc_tc;
     unsigned long kernel_size;
     uint32_t initrd_size;
     DriveInfo *fd[MAX_FD];
     FWCfgState *fw_cfg;
-    DeviceState *dev, *ms_kb_orgate, *serial_orgate, *sbus5_orgate = NULL;
-    qemu_irq sbus5_irq;
+    DeviceState *dev, *ms_kb_orgate, *serial_orgate, *sbus5_orgate;
+    DeviceState *sbus5_split, *tcxdev = NULL;
     DeviceState *cpus[MAX_CPUS];
     SysBusDevice *s;
-    void *iommu;
     unsigned int smp_cpus = machine->smp.cpus;
     unsigned int max_cpus = machine->smp.max_cpus;
     HostMemoryBackend *ram_memdev = machine->memdev;
@@ -997,20 +999,6 @@ static void sun4m_hw_init(MachineState *machine)
         slavio_irq[i] = qdev_get_gpio_in(slavio_intctl, i);
     }
 
-    /*
-     * SBus level 5 (interrupt bit 11, processor level 9): the frame buffer,
-     * and on the SS-5 the CS4231 too, as on the real machine. Two devices
-     * on one level need an OR gate.
-     */
-    sbus5_irq = slavio_irq[11];
-    if (hwdef->cs_base) {
-        sbus5_orgate = qdev_new(TYPE_OR_IRQ);
-        object_property_set_int(OBJECT(sbus5_orgate), "num-lines", 2,
-                                &error_fatal);
-        qdev_realize_and_unref(sbus5_orgate, NULL, &error_fatal);
-        qdev_connect_gpio_out(sbus5_orgate, 0, slavio_irq[11]);
-        sbus5_irq = qdev_get_gpio_in(sbus5_orgate, 0);
-    }
     for (i = 0; i < MAX_CPUS; i++) {
         slavio_cpu_irq[i] = qdev_get_gpio_in(slavio_intctl, 32 + i);
     }
@@ -1039,11 +1027,21 @@ static void sun4m_hw_init(MachineState *machine)
                      hwdef->esp_base, slavio_irq[18],
                      hwdef->le_base, slavio_irq[16], &hostid);
 
+    /* SBus level 5 is shared by the framebuffer and the audio chip */
+    sbus5_orgate = qdev_new(TYPE_OR_IRQ);
+    object_property_set_int(OBJECT(sbus5_orgate), "num-lines", 2, &error_fatal);
+    qdev_realize_and_unref(sbus5_orgate, NULL, &error_fatal);
+    sbus5_split = qdev_new(TYPE_SPLIT_IRQ);
+    object_property_set_int(OBJECT(sbus5_split), "num-lines", 2, &error_fatal);
+    qdev_realize_and_unref(sbus5_split, NULL, &error_fatal);
+    qdev_connect_gpio_out(sbus5_orgate, 0, qdev_get_gpio_in(sbus5_split, 0));
+    qdev_connect_gpio_out(sbus5_split, 0, slavio_irq[11]);
+
     if (!graphic_width) {
-        graphic_width = 1024;
+        graphic_width = vga_interface_type == VGA_CG14 ? 1152 : 1024;
     }
     if (!graphic_height) {
-        graphic_height = 768;
+        graphic_height = vga_interface_type == VGA_CG14 ? 900 : 768;
     }
     if (!graphic_depth) {
         graphic_depth = 8;
@@ -1053,7 +1051,33 @@ static void sun4m_hw_init(MachineState *machine)
         exit (1);
     }
     if (vga_interface_type != VGA_NONE) {
-        if (vga_interface_type == VGA_CG3) {
+        if (vga_interface_type == VGA_CG14) {
+            DeviceState *cg14;
+
+            if (!hwdef->vsimm[0].reg_base) {
+                error_report("-vga cg14 needs a machine with a VSIMM slot");
+                exit(1);
+            }
+            cg14 = qdev_new("sun-cg14");
+            qdev_prop_set_uint16(cg14, "width", graphic_width);
+            qdev_prop_set_uint16(cg14, "height", graphic_height);
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(cg14), &error_fatal);
+            sysbus_mmio_map(SYS_BUS_DEVICE(cg14), 0,
+                            hwdef->vsimm[0].reg_base);
+            sysbus_mmio_map(SYS_BUS_DEVICE(cg14), 1,
+                            hwdef->vsimm[0].vram_base);
+            sysbus_mmio_map(SYS_BUS_DEVICE(cg14), 2,
+                            hwdef->vsimm[0].vram_base + 0x01000000ULL);
+            sysbus_mmio_map(SYS_BUS_DEVICE(cg14), 3,
+                            hwdef->vsimm[0].vram_base + 8 * MiB);
+            if (hwdef->sx_base) {
+                DeviceState *sx = qdev_new("sun-sx");
+
+                sysbus_realize_and_unref(SYS_BUS_DEVICE(sx), &error_fatal);
+                sysbus_mmio_map(SYS_BUS_DEVICE(sx), 0, hwdef->sx_base);
+            }
+            vga_interface_created = true;
+        } else if (vga_interface_type == VGA_CG3) {
             if (graphic_depth != 8) {
                 error_report("Unsupported depth: %d", graphic_depth);
                 exit(1);
@@ -1076,7 +1100,7 @@ static void sun4m_hw_init(MachineState *machine)
             }
 
             /* sbus irq 5 */
-            cg3_init(hwdef->tcx_base, sbus5_irq,
+            cg3_init(hwdef->tcx_base, qdev_get_gpio_in(sbus5_orgate, 0),
                      MAX(CG3_VRAM_SIZE,
                          ROUND_UP(graphic_width * graphic_height, MiB)),
                      graphic_width, graphic_height, graphic_depth);
@@ -1095,8 +1119,13 @@ static void sun4m_hw_init(MachineState *machine)
                 exit(1);
             }
 
-            tcx_init(hwdef->tcx_base, sbus5_irq, 0x00100000,
-                     graphic_width, graphic_height, graphic_depth);
+            tcxdev = tcx_init(hwdef->tcx_base,
+                              qdev_get_gpio_in(sbus5_orgate, 0),
+                              0x00100000, graphic_width, graphic_height,
+                              graphic_depth);
+            qdev_connect_gpio_out(sbus5_split, 1,
+                                  qdev_get_gpio_in_named(tcxdev, "sbus-irq",
+                                                         0));
             vga_interface_created = true;
         }
     }
