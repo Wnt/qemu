@@ -1281,6 +1281,7 @@ static void sun4m_hw_init(MachineState *machine)
         s = SYS_BUS_DEVICE(dev);
         sysbus_realize_and_unref(s, &error_fatal);
         sysbus_mmio_map_overlap(s, 0, hwdef->dbri_base + 0x10000, -1000);
+        sysbus_connect_irq(s, 0, qdev_get_gpio_in(sbus5_orgate, 1));
     }
 
     if (hwdef->cg6_base) {
