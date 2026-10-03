@@ -878,8 +878,8 @@ static DeviceState *cpu_devinit(const char *cpu_type, unsigned int id,
  */
 static const uint8_t dbri_fcode[] = {
     0xf1, 0x08,                     /* start1, format */
-    0x06, 0x28,                     /* checksum of the bytes after the header */
-    0x00, 0x00, 0x00, 0x38,         /* length, with the header */
+    0x0a, 0xfc,                     /* checksum of the bytes after the header */
+    0x00, 0x00, 0x00, 0x4d,         /* length, with the header */
     /* " SUNW,DBRIe" encode-string " name" property */
     0x12, 0x0a, 'S', 'U', 'N', 'W', ',', 'D', 'B', 'R', 'I', 'e',
     0x01, 0x14,
@@ -892,14 +892,22 @@ static const uint8_t dbri_fcode[] = {
     0x01, 0x03,
     0x10, 0x00, 0x00, 0x01, 0x00,
     0x01, 0x16,
-    /* 5 0 intr */
-    0x10, 0x00, 0x00, 0x00, 0x05,
+    /*
+     * 25 0 intr: the ROM's own SBus nodes use 0x20 + the SBus level (esp
+     * 0x24, le 0x26), which OPENSTEP's kernel needs
+     */
+    0x10, 0x00, 0x00, 0x00, 0x25,
     0xa5,
     0x01, 0x17,
+    /* NetBSD and Linux read the plain level: 5 encode-int " interrupts" */
+    0x10, 0x00, 0x00, 0x00, 0x05,
+    0x01, 0x11,
+    0x12, 0x0a, 'i', 'n', 't', 'e', 'r', 'r', 'u', 'p', 't', 's',
+    0x01, 0x10,
     0x00,                           /* end0 */
 };
 
-#define DBRI_PROM_SIZE 0x40
+#define DBRI_PROM_SIZE 0x80
 
 static uint64_t dbri_prom_read(void *opaque, hwaddr addr, unsigned size)
 {

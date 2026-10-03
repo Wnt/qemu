@@ -20,7 +20,7 @@
 #include "libqtest.h"
 #include "qemu/bswap.h"
 
-#define DBRI_PROM_SIZE  0x40
+#define DBRI_PROM_SIZE  0x80
 
 typedef struct {
     const char *machine;
@@ -58,7 +58,7 @@ static void test_lx_regions(void)
 
     check_line(mtree, "0000000060000000-0000000060ffffff", "sun-cgsix");
     check_line(mtree, "0000000050010000-00000000500100ff", "sun-DBRI");
-    check_line(mtree, "0000000050001000-000000005000103f", "sun-DBRI.prom");
+    check_line(mtree, "0000000050001000-000000005000107f", "sun-DBRI.prom");
     check_line(mtree, "000000007c800000-000000007c80001f", "sun-bpp");
     /* the TCX that -M LX has by default stays in slot 2, above them */
     g_assert_true(has_region(mtree, "0000000050000000-000000005000ffff",
@@ -86,14 +86,17 @@ static void test_dbri_fcode(const void *data)
     uint32_t len, sum = 0, i;
     /*
      * " SUNW,DBRIe" encode-string " name" property
-     * my-address 10000 + my-space 100 reg   5 0 intr   end0
+     * my-address 10000 + my-space 100 reg   25 0 intr   5 interrupts   end0
      */
     static const uint8_t fcode[] = {
         0x12, 0x0a, 'S', 'U', 'N', 'W', ',', 'D', 'B', 'R', 'I', 'e',
         0x01, 0x14, 0x12, 0x04, 'n', 'a', 'm', 'e', 0x01, 0x10,
         0x01, 0x02, 0x10, 0x00, 0x01, 0x00, 0x00, 0x1e,
         0x01, 0x03, 0x10, 0x00, 0x00, 0x01, 0x00, 0x01, 0x16,
-        0x10, 0x00, 0x00, 0x00, 0x05, 0xa5, 0x01, 0x17,
+        0x10, 0x00, 0x00, 0x00, 0x25, 0xa5, 0x01, 0x17,
+        0x10, 0x00, 0x00, 0x00, 0x05, 0x01, 0x11,
+        0x12, 0x0a, 'i', 'n', 't', 'e', 'r', 'r', 'u', 'p', 't', 's',
+        0x01, 0x10,
         0x00,
     };
 
