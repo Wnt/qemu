@@ -878,7 +878,7 @@ static DeviceState *cpu_devinit(const char *cpu_type, unsigned int id,
  */
 static const uint8_t dbri_fcode[] = {
     0xf1, 0x08,                     /* start1, format */
-    0x0a, 0xfc,                     /* checksum of the bytes after the header */
+    0x0b, 0x10,                     /* checksum of the bytes after the header */
     0x00, 0x00, 0x00, 0x4d,         /* length, with the header */
     /* " SUNW,DBRIe" encode-string " name" property */
     0x12, 0x0a, 'S', 'U', 'N', 'W', ',', 'D', 'B', 'R', 'I', 'e',
@@ -893,10 +893,12 @@ static const uint8_t dbri_fcode[] = {
     0x10, 0x00, 0x00, 0x01, 0x00,
     0x01, 0x16,
     /*
-     * 25 0 intr: the ROM's own SBus nodes use 0x20 + the SBus level (esp
-     * 0x24, le 0x26), which OPENSTEP's kernel needs
+     * 39 0 intr: OPENSTEP indexes its handler table with it. On-board
+     * devices (esp 0x24, le 0x26) sit at 0x20 + PIL, but interrupts that
+     * arrive through the SBus are dispatched from 0x30 + the PIL of the
+     * SBus level, so level 5 (PIL 9) must say 0x39
      */
-    0x10, 0x00, 0x00, 0x00, 0x25,
+    0x10, 0x00, 0x00, 0x00, 0x39,
     0xa5,
     0x01, 0x17,
     /* NetBSD and Linux read the plain level: 5 encode-int " interrupts" */
