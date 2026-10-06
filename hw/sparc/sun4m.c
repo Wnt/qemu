@@ -1394,6 +1394,12 @@ static void sun4m_hw_init(MachineState *machine)
         create_unimplemented_device("sun-cgsix", hwdef->cg6_base, 0x1000000);
     }
 
+    /* -nic ...,model=sun-hme-sbus (or hme): an HME in the default slot */
+    dev = qemu_create_nic_device("sun-hme-sbus", false, "hme");
+    if (dev) {
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    }
+
     if (hwdef->bpp_base) {
         /* parallel port */
         sysbus_create_simple("sun-bpp", hwdef->bpp_base, NULL);
