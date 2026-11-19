@@ -35,3 +35,16 @@ QEMU emulates the following peripherals:
 -  2 PCI IDE interfaces with hard disk and CD-ROM support
 
 -  Floppy disk
+
+Sun4v logical domain machine
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The ``sun4v-ldom`` machine is a virtual sun4v logical domain: QEMU implements
+the sun4v hypervisor API itself and serves virtual disks, network interfaces
+and the domain services over logical domain channels, so no Sun firmware is
+needed.  It runs Solaris 10.
+
+.. toctree::
+   :maxdepth: 1
+
+   sparc/sun4v-ldom
