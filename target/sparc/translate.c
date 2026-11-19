@@ -196,6 +196,7 @@ typedef struct DisasContext {
 #ifdef TARGET_SPARC64
     bool hypervisor;
     bool idle_halt;
+    bool hv_native;     /* the sun4v-ldom machine: QEMU is the hypervisor */
 #else
     bool fsr_qne;
     bool fp_pending;
@@ -1993,6 +1994,50 @@ static void gen_st_asi(DisasContext *dc, DisasASI *da, TCGv src, TCGv addr)
     }
 }
 
+/*
+ * Native sun4v hypervisor: tell the MMU fill that the memory access that
+ * follows is an atomic, which faults on a non-cacheable page (hv_translate()).
+ * The generated code costs two stores to env, and only on that machine.
+ */
+static void gen_hv_atomic(DisasContext *dc, bool on)
+{
+#if defined(TARGET_SPARC64) && !defined(CONFIG_USER_ONLY)
+    if (dc->hv_native) {
+        tcg_gen_st_i32(tcg_constant_i32(on), tcg_env,
+                       offsetof(CPUSPARCState, hv_atomic));
+    }
+#endif
+}
+
+/*
+ * An atomic (swapa, casa, casxa) with an ASI that cannot do atomics.  A
+ * hyperprivileged ASI (0x30-0x7f) used from privileged mode is a
+ * privileged_action first: the T2 RTL (lsu_dcc_ctl.v priv_action) covers every
+ * alternate-space load and store, atomics included, and it outranks the
+ * access exception.  Anything else is an invalid ASI: data_access_exception
+ * with fault type 10 for the native hypervisor machine (the hardware's
+ * DAE_invalid_asi); the other machines keep what they always raised.
+ */
+static void gen_atomic_bad_asi(DisasContext *dc, DisasASI *da, TCGv addr)
+{
+#if defined(TARGET_SPARC64) && !defined(CONFIG_USER_ONLY)
+    if (da->asi >= 0x30 && da->asi < 0x80 && !dc->hypervisor &&
+        (dc->def->features & CPU_FEATURE_HYPV)) {
+        gen_exception(dc, TT_PRIV_ACT);
+        return;
+    }
+    if (dc->hv_native) {
+        finishing_insn(dc);
+        save_state(dc);
+        gen_helper_atomic_bad_asi(tcg_env, addr);
+        dc->base.is_jmp = DISAS_NORETURN;
+        return;
+    }
+#endif
+    /* ??? Should be DAE_invalid_asi.  */
+    gen_exception(dc, TT_DATA_ACCESS);
+}
+
 static void gen_swap_asi(DisasContext *dc, DisasASI *da,
                          TCGv dst, TCGv src, TCGv addr)
 {
@@ -2000,12 +2045,13 @@ static void gen_swap_asi(DisasContext *dc, DisasASI *da,
     case GET_ASI_EXCP:
         break;
     case GET_ASI_DIRECT:
+        gen_hv_atomic(dc, true);
         tcg_gen_atomic_xchg_tl(dst, addr, src,
                                da->mem_idx, da->memop | MO_ALIGN);
+        gen_hv_atomic(dc, false);
         break;
     default:
-        /* ??? Should be DAE_invalid_asi.  */
-        gen_exception(dc, TT_DATA_ACCESS);
+        gen_atomic_bad_asi(dc, da, addr);
         break;
     }
 }
@@ -2017,12 +2063,13 @@ static void gen_cas_asi(DisasContext *dc, DisasASI *da,
     case GET_ASI_EXCP:
         return;
     case GET_ASI_DIRECT:
+        gen_hv_atomic(dc, true);
         tcg_gen_atomic_cmpxchg_tl(oldv, addr, cmpv, newv,
                                   da->mem_idx, da->memop | MO_ALIGN);
+        gen_hv_atomic(dc, false);
         break;
     default:
-        /* ??? Should be DAE_invalid_asi.  */
-        gen_exception(dc, TT_DATA_ACCESS);
+        gen_atomic_bad_asi(dc, da, addr);
         break;
     }
 }
@@ -2033,8 +2080,10 @@ static void gen_ldstub_asi(DisasContext *dc, DisasASI *da, TCGv dst, TCGv addr)
     case GET_ASI_EXCP:
         break;
     case GET_ASI_DIRECT:
+        gen_hv_atomic(dc, true);
         tcg_gen_atomic_xchg_tl(dst, addr, tcg_constant_tl(0xff),
                                da->mem_idx, MO_UB);
+        gen_hv_atomic(dc, false);
         break;
     default:
         /* ??? In theory, this should be raise DAE_invalid_asi.
@@ -5891,6 +5940,7 @@ static void sparc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     dc->hypervisor = (dc->base.tb->flags & TB_FLAG_HYPER) != 0;
     dc->idle_halt = cpu_env(cs)->idle_halt && dc->supervisor &&
                     !(tb_cflags(dc->base.tb) & CF_SINGLE_STEP);
+    dc->hv_native = cpu_env(cs)->hv_native;
 # else
     dc->fsr_qne = (dc->base.tb->flags & TB_FLAG_FSR_QNE) != 0;
     dc->fp_pending = (dc->base.tb->flags & TB_FLAG_FP_PENDING) != 0;

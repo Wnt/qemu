@@ -20,6 +20,7 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/range.h"
+#include "qemu/main-loop.h"
 #include "cpu.h"
 #include "tcg/tcg.h"
 #include "exec/helper-proto.h"
@@ -514,6 +515,26 @@ static void sparc_raise_mmu_fault(CPUState *cs, hwaddr addr,
     printf("Unassigned mem access to " HWADDR_FMT_plx " from " TARGET_FMT_lx
            "\n", addr, env->pc);
 #endif
+
+    if (env->hv_native) {
+        /*
+         * Guest-only CPU mode: there is no hypervisor to take a real
+         * translation miss; the guest gets {data,instruction}_access_exception
+         * and the fault status area says why: an unimplemented ASI/register
+         * (is_asi) is "invalid ASI" (10), anything else a real address that
+         * cannot be accessed, "invalid RA" (4).  With no fault area the
+         * trap becomes a guest watchdog_reset (sparc_hv_native_do_interrupt).
+         */
+        SparcHvFault f = {
+            .tt = is_exec ? TT_TFAULT : TT_DFAULT,
+            .ft = is_asi ? 10 : 4,
+            .insn = is_exec,
+            .addr = addr,
+        };
+
+        sparc_hv_mmu_fault(env, &f);
+        cpu_raise_exception_ra(env, f.tt, retaddr);
+    }
 
     if (is_exec) { /* XXX has_hypervisor */
         if (env->lsu & (IMMU_E)) {
@@ -1513,6 +1534,17 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, target_ulong val,
 
 #else /* CONFIG_USER_ONLY */
 
+/*
+ * An atomic on an ASI that cannot serve it (translate.c gen_atomic_bad_asi),
+ * on the native hypervisor machine: data_access_exception, fault type
+ * "invalid ASI", with the access address in the fault status area.
+ */
+void HELPER(atomic_bad_asi)(CPUSPARCState *env, target_ulong addr)
+{
+    sparc_hv_note_invalid_asi(env, addr);
+    cpu_raise_exception_ra(env, TT_DFAULT, GETPC());
+}
+
 uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
                        int asi, uint32_t memop)
 {
@@ -1541,6 +1573,20 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
                        ? (asi & 1 ? MMU_KERNEL_SECONDARY_IDX : MMU_KERNEL_IDX)
                        : (asi & 1 ? MMU_USER_SECONDARY_IDX : MMU_USER_IDX));
 
+            if (env->hv_native) {
+                /* the native MMU: NFO pages, side-effect pages, own traps */
+                SparcHvFault f;
+
+                /* MO_BSWAP means "reverse of the HOST": a big endian SPARC
+                   access has it set on a little endian host */
+                if (!sparc_hv_mmu_nofault_load(env, addr, size, asi & 1,
+                                               (memop & MO_BSWAP) != MO_BE,
+                                               &ret, &f)) {
+                    sparc_hv_mmu_fault(env, &f);
+                    cpu_raise_exception_ra(env, f.tt, GETPC());
+                }
+                break;
+            }
             if (cpu_get_phys_page_nofault(env, addr, idx) == -1ULL) {
 #ifdef DEBUG_ASI
                 dump_asi("read ", last_addr, asi, size, ret);
@@ -1742,8 +1788,13 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
             break;
         }
     case ASI_SCRATCHPAD: /* UA2005 privileged scratchpad */
-        if (unlikely((addr >= 0x20) && (addr < 0x30))) {
-            /* Hyperprivileged access only */
+        if (unlikely(((addr >> 3) & 6) == 4)) {
+            /*
+             * Hyperprivileged access only: registers 4 and 5.  The hardware
+             * indexes the array with VA{5:3} and ignores the higher bits
+             * (T1 tlu_hyperv.v hscpd_va_rw_m, T2 mmu_asi_ctl.v), so their
+             * aliases at 0x60, 0xa0 ... are refused too.
+             */
             sparc_raise_mmu_fault(cs, addr, false, false, 1, size, GETPC());
         }
         /* fall through */
@@ -1765,6 +1816,20 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
           sparc_raise_mmu_fault(cs, addr, true, false, 1, size, GETPC());
         }
         break;
+    case ASI_QUEUE: /* UA2005 interrupt queue registers (native hypervisor) */
+        {
+            bool ok = false;
+
+            if (env->hv_native && size == 8) {
+                ret = sparc_hv_queue_reg_read(env, addr, &ok);
+            }
+            if (!ok) {
+                sparc_raise_mmu_fault(cs, addr, false, false, 1, size,
+                                      GETPC());
+                ret = 0;
+            }
+            break;
+        }
     case ASI_DCACHE_DATA:     /* D-cache data */
     case ASI_DCACHE_TAG:      /* D-cache tag access */
     case ASI_ESTATE_ERROR_EN: /* E-cache error enable */
@@ -2085,8 +2150,13 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, target_ulong val,
         env->ivec_status = val & 0x20;
         return;
     case ASI_SCRATCHPAD: /* UA2005 privileged scratchpad */
-        if (unlikely((addr >= 0x20) && (addr < 0x30))) {
-            /* Hyperprivileged access only */
+        if (unlikely(((addr >> 3) & 6) == 4)) {
+            /*
+             * Hyperprivileged access only: registers 4 and 5.  The hardware
+             * indexes the array with VA{5:3} and ignores the higher bits
+             * (T1 tlu_hyperv.v hscpd_va_rw_m, T2 mmu_asi_ctl.v), so their
+             * aliases at 0x60, 0xa0 ... are refused too.
+             */
             sparc_raise_mmu_fault(cs, addr, true, false, 1, size, GETPC());
         }
         /* fall through */
@@ -2117,7 +2187,22 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, target_ulong val,
           }
         }
         return;
-    case ASI_QUEUE: /* UA2005 CPU mondo queue */
+    case ASI_QUEUE: /* UA2005 interrupt queue registers */
+        if (env->hv_native) {
+            /* only the head registers are writable; a tail write faults */
+            if (size != 8 || !sparc_hv_queue_reg_write(env, addr, val)) {
+                sparc_raise_mmu_fault(cs, addr, true, false, 1, size,
+                                      GETPC());
+                return;
+            }
+            bql_lock();
+            sparc_hv_queue_head_written(env, addr);
+            if (cpu_interrupts_enabled(env)) {
+                cpu_check_irqs(env);
+            }
+            bql_unlock();
+        }
+        return;
     case ASI_DCACHE_DATA: /* D-cache data */
     case ASI_DCACHE_TAG: /* D-cache tag access */
     case ASI_ESTATE_ERROR_EN: /* E-cache error enable */

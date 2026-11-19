@@ -24,3 +24,9 @@ config NIAGARA
     select EMPTY_SLOT
     select SUN4V_RTC
     select UNIMP
+
+config SUN4V_LDOM
+    bool
+    default y
+    depends on SPARC64
+    select SUN4V_VDISK

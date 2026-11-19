@@ -29,6 +29,7 @@
 #include "hw/core/boards.h"
 #include "hw/sparc/sparc64.h"
 #include "qemu/timer.h"
+#include "qemu/atomic.h"
 #include "system/reset.h"
 #include "exec/tb-flush.h"
 #include "trace.h"
@@ -102,9 +103,43 @@ static CPUTimer *cpu_timer_create(const char *name, SPARCCPU *cpu,
 static void cpu_timer_reset(CPUTimer *timer)
 {
     timer->disabled = 1;
+    /*
+     * Power-on reset sets TICK.NPT (cpu_timer_create() does too).  Without
+     * this a guest that cleared NPT (Solaris does) leaves it clear across a
+     * reboot, so firmware sees a different %tick after a reboot than after
+     * power-on (OpenBIOS' tick handler, for one, then keeps its 100 Hz tick
+     * running after a reboot but not after power-on).
+     */
+    timer->npt = 1;
     timer->clock_offset = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
     timer_del(timer->qtimer);
+}
+
+/*
+ * A CPU that is stopped (cpu_stop): none of its timers may fire.  Unlike a
+ * reset the clock offset stays: %stick is one system clock, and the CPU must
+ * read the same value when it is started again.
+ */
+void sparc64_cpu_stop_timers(SPARCCPU *cpu)
+{
+    CPUSPARCState *env = &cpu->env;
+    CPUTimer *timers[] = { env->tick, env->stick, env->hstick };
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(timers); i++) {
+        timers[i]->disabled = 1;
+        timer_del(timers[i]->qtimer);
+    }
+}
+
+void sparc64_cpu_reset_timers(SPARCCPU *cpu)
+{
+    CPUSPARCState *env = &cpu->env;
+
+    cpu_timer_reset(env->tick);
+    cpu_timer_reset(env->stick);
+    cpu_timer_reset(env->hstick);
 }
 
 static void main_cpu_reset(void *opaque)
@@ -115,9 +150,18 @@ static void main_cpu_reset(void *opaque)
 
     cpu_reset(CPU(s->cpu));
 
-    cpu_timer_reset(env->tick);
-    cpu_timer_reset(env->stick);
-    cpu_timer_reset(env->hstick);
+    sparc64_cpu_reset_timers(s->cpu);
+
+    /*
+     * Pending interrupt state lives after end_reset_fields, so cpu_reset()
+     * keeps it.  A guest that resets while interrupts are pending (Solaris
+     * reboot: softint levels and the tick interrupt are routinely pending)
+     * would otherwise deliver them to the firmware as soon as it enables
+     * PSTATE.IE, before it is ready for them.
+     */
+    env->softint = 0;
+    env->ivec_status = 0;
+    memset(env->ivec_data, 0, sizeof(env->ivec_data));
 
     env->gregs[1] = 0; /* Memory start */
     env->gregs[2] = current_machine->ram_size; /* Memory size */
@@ -153,7 +197,14 @@ static void tick_irq(void *opaque)
         trace_sparc64_cpu_tick_irq_fire();
     }
 
-    env->softint |= SOFTINT_TIMER;
+    /*
+     * The vCPU thread read-modify-writes the same word (set/clear_softint in
+     * int64_helper.c) without the BQL, so this must be one atomic update: a
+     * plain |= can store back a stale copy and resurrect a level bit the
+     * guest has just cleared (an interrupt with an empty software queue,
+     * "bad unknown trap at TL 1" in pil_interrupt).
+     */
+    qatomic_or(&env->softint, SOFTINT_TIMER);
     cpu_kick_irq(cpu);
 }
 
@@ -171,7 +222,7 @@ static void stick_irq(void *opaque)
         trace_sparc64_cpu_stick_irq_fire();
     }
 
-    env->softint |= SOFTINT_STIMER;
+    qatomic_or(&env->softint, SOFTINT_STIMER);
     cpu_kick_irq(cpu);
 }
 
@@ -189,7 +240,7 @@ static void hstick_irq(void *opaque)
         trace_sparc64_cpu_hstick_irq_fire();
     }
 
-    env->softint |= SOFTINT_STIMER;
+    qatomic_or(&env->softint, SOFTINT_STIMER);
     cpu_kick_irq(cpu);
 }
 
@@ -271,11 +322,10 @@ void cpu_tick_set_limit(CPUTimer *timer, uint64_t limit)
     }
 }
 
-SPARCCPU *sparc64_cpu_devinit(const char *cpu_type, uint64_t prom_addr)
+SPARCCPU *sparc64_cpu_create(const char *cpu_type)
 {
     SPARCCPU *cpu;
     CPUSPARCState *env;
-    ResetData *reset_info;
 
     uint32_t   tick_frequency = 100 * 1000000;
     uint32_t  stick_frequency = 100 * 1000000;
@@ -298,6 +348,14 @@ SPARCCPU *sparc64_cpu_devinit(const char *cpu_type, uint64_t prom_addr)
     env->hstick = cpu_timer_create("hstick", cpu, hstick_irq,
                                     hstick_frequency, TICK_INT_DIS,
                                     TICK_NPT_MASK);
+
+    return cpu;
+}
+
+SPARCCPU *sparc64_cpu_devinit(const char *cpu_type, uint64_t prom_addr)
+{
+    SPARCCPU *cpu = sparc64_cpu_create(cpu_type);
+    ResetData *reset_info;
 
     reset_info = g_new0(ResetData, 1);
     reset_info->cpu = cpu;
