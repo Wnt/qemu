@@ -334,14 +334,74 @@ manages its block device, and the override turns the generated
 ``virtio-blk-pci`` device into ``sun4v-vdisk``.  Each further network
 interface needs an override with the alias ``net1``, ``net2``, and so on.
 
+A CD or DVD image cannot use the same trick: libvirt refuses a ``cdrom``
+device on the ``virtio`` bus ("does not support ejectable media").  It is
+declared on the ``scsi`` bus instead.  libvirt then generates two devices: an
+``lsi`` SCSI controller (alias ``scsi0``) on the PCI bus the machine does not
+have, and a ``scsi-cd`` device (alias ``scsi0-0-<unit>``) for the image.  The
+overrides turn the controller into an inert device with no bus
+(``nvme-subsys``) and the CD into a ``sun4v-vdisk`` with ``cdrom=on``:
+
+.. code-block:: xml
+
+   <disk type='file' device='cdrom'>
+     <driver name='qemu' type='raw'/>
+     <source file='/path/to/disk.iso'/>
+     <target dev='sdc' bus='scsi'/>
+     <readonly/>
+   </disk>
+
+and, inside ``<qemu:override>``:
+
+.. code-block:: xml
+
+   <qemu:device alias='scsi0'>
+     <qemu:frontend>
+       <qemu:property name='driver' type='string' value='nvme-subsys'/>
+       <qemu:property name='bus' type='remove'/>
+       <qemu:property name='addr' type='remove'/>
+     </qemu:frontend>
+   </qemu:device>
+   <qemu:device alias='scsi0-0-2'>
+     <qemu:frontend>
+       <qemu:property name='driver' type='string' value='sun4v-vdisk'/>
+       <qemu:property name='bus' type='remove'/>
+       <qemu:property name='scsi-id' type='remove'/>
+       <qemu:property name='device_id' type='remove'/>
+       <qemu:property name='cdrom' type='bool' value='true'/>
+     </qemu:frontend>
+   </qemu:device>
+
+The alias of the CD follows its SCSI unit: libvirt assigns the address from
+the target name (``sdc`` is unit 2).  Check the generated alias with
+``virsh dumpxml`` (``<alias name='scsi0-0-2'/>``) and use the same name in the
+override.  Further CDs share the ``scsi0`` controller and need an override
+each.
+
+The CD is fixed for the life of the QEMU process: ``sun4v-vdisk`` has no tray,
+so ``virsh change-media`` cannot eject or swap the image of a running domain.
+Change the ``<source>`` while the domain is shut off instead.
+
 ``virsh shutdown`` is answered through the ``domain-shutdown`` Domain
 Service.  ``virsh reboot`` is libvirt's "fake reboot": it sends the same
 request, and when QEMU reports that the guest has shut down, resets the
 machine and restarts the CPUs.  This relies on libvirt's ``-no-shutdown``.
 
 The BIOS (OpenBoot) variables are the only thing that needs a command line
-switch: add ``-M sun4v-ldom,nvram=FILE`` with ``<qemu:commandline>`` to keep
-them across runs.
+switch.  QEMU merges a second ``-machine`` option into the one libvirt
+generates, so the variable store is given as:
+
+.. code-block:: xml
+
+   <qemu:commandline>
+     <qemu:arg value='-machine'/>
+     <qemu:arg value='sun4v-ldom,nvram=/path/to/domain.vars'/>
+   </qemu:commandline>
+
+The file is created when a variable is first set.  It can also be written in
+advance, for example with ``boot-device=cdrom`` to boot an installation DVD.
+libvirt does not manage this file: it is not created, relabelled or removed
+with the domain, so it must be writable by the user QEMU runs as.
 
 Debugging
 ---------
