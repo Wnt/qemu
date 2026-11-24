@@ -18,3 +18,4 @@ FEATURE(IMA)
 FEATURE(VIS4)
 FEATURE(CRYPTO)
 FEATURE(BUSERR_ACCESS_EXC) /* Bus error on a load or fetch: access exception */
+FEATURE(BOOT_MODE_IFETCH) /* Boot mode sends fetches to the PROM, MMU on or off */
