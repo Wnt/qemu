@@ -485,6 +485,12 @@ static void ebus_class_init(ObjectClass *klass, const void *data)
     k->revision = 0x01;
     k->class_id = PCI_CLASS_BRIDGE_OTHER;
     device_class_set_props(dc, ebus_properties);
+    /*
+     * Its PCI configuration space: without it a migrated machine had the
+     * command register and BAR0 (which OpenBSD reads) back at their reset
+     * values, BAR0 unmapped.
+     */
+    dc->vmsd = &vmstate_pci_device;
 }
 
 static const TypeInfo ebus_info = {

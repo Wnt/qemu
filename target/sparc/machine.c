@@ -248,6 +248,46 @@ static int cpu_pre_save(void *opaque)
     return 0;
 }
 
+#ifdef TARGET_SPARC64
+/*
+ * The CPU's interrupt state on sun4u: SOFTINT (the tick and stick compare
+ * matches, where Linux takes its timer interrupt, and the software
+ * interrupts), the interrupt vector the CPU holds until the guest answers
+ * it (ivec_status, ivec_data) and whether the CPU is halted in the idle
+ * loop of a guest that polls for work itself (idle_halted, see
+ * sparc64_idle.c). Sent only when one of them is set.
+ */
+static bool sparc64_irq_needed(void *opaque)
+{
+    SPARCCPU *cpu = opaque;
+
+    return cpu->env.softint || cpu->env.ivec_status || cpu->env.idle_halted;
+}
+
+static int sparc64_irq_post_load(void *opaque, int version_id)
+{
+    SPARCCPU *cpu = opaque;
+
+    cpu_check_irqs(&cpu->env);
+    return 0;
+}
+
+static const VMStateDescription vmstate_sparc64_irq = {
+    .name = "cpu/sparc64_irq",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = sparc64_irq_needed,
+    .post_load = sparc64_irq_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(env.softint, SPARCCPU),
+        VMSTATE_UINT64(env.ivec_status, SPARCCPU),
+        VMSTATE_UINT64_ARRAY(env.ivec_data, SPARCCPU, 3),
+        VMSTATE_BOOL(env.idle_halted, SPARCCPU),
+        VMSTATE_END_OF_LIST()
+    }
+};
+#endif
+
 /* 32-bit SPARC retains migration compatibility with older versions
  * of QEMU; 64-bit SPARC has had a migration break since then, so the
  * versions are different.
@@ -365,6 +405,11 @@ const VMStateDescription vmstate_sparc_cpu = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_fq,
         &vmstate_solaris_idle_mp,
+        NULL
+    },
+#else
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_sparc64_irq,
         NULL
     },
 #endif

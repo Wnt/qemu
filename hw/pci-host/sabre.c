@@ -37,6 +37,7 @@
 #include "qapi/error.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "migration/vmstate.h"
 #include "system/runstate.h"
 #include "trace.h"
 
@@ -485,6 +486,8 @@ static void sabre_pci_class_init(ObjectClass *klass, const void *data)
      * host-facing part, which can't be device_add'ed, yet.
      */
     dc->user_creatable = false;
+    /* Its PCI configuration space, as the simbas behind it migrate theirs */
+    dc->vmsd = &vmstate_pci_device;
 }
 
 static const TypeInfo sabre_pci_info = {
@@ -507,6 +510,30 @@ static char *sabre_ofw_unit_address(const SysBusDevice *dev)
                (uint32_t)(s->special_base & 0xffffffff));
 }
 
+/*
+ * The interrupt mapping and clear state, the PCI control registers and the
+ * reset status. Without them a migrated machine had every interrupt mapping
+ * register disabled again (the guest's IMR writes were lost) and no
+ * interrupt from the on-board devices, the serial console among them,
+ * reached the CPU.
+ */
+static const VMStateDescription vmstate_sabre = {
+    .name = "sabre",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(pci_irq_in, SabreState),
+        VMSTATE_UINT32_ARRAY(pci_control, SabreState, 16),
+        VMSTATE_UINT32_ARRAY(pci_irq_map, SabreState, 8),
+        VMSTATE_UINT32_ARRAY(pci_err_irq_map, SabreState, 4),
+        VMSTATE_UINT32_ARRAY(obio_irq_map, SabreState, 32),
+        VMSTATE_UINT32(irq_request, SabreState),
+        VMSTATE_UINT32(reset_control, SabreState),
+        VMSTATE_UINT32(nr_resets, SabreState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const Property sabre_properties[] = {
     DEFINE_PROP_UINT64("special-base", SabreState, special_base, 0),
     DEFINE_PROP_UINT64("mem-base", SabreState, mem_base, 0),
@@ -519,6 +546,7 @@ static void sabre_class_init(ObjectClass *klass, const void *data)
 
     dc->realize = sabre_realize;
     device_class_set_legacy_reset(dc, sabre_reset);
+    dc->vmsd = &vmstate_sabre;
     device_class_set_props(dc, sabre_properties);
     dc->fw_name = "pci";
     sbc->explicit_ofw_unit_address = sabre_ofw_unit_address;
