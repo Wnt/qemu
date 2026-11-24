@@ -31,6 +31,7 @@
 /* Codec and APC registers */
 #define CS_IAR          (CS_BASE + 0x00)
 #define CS_IDR          (CS_BASE + 0x04)
+#define CS_STATUS       (CS_BASE + 0x08)
 #define APC_CSR         (CS_BASE + 0x10)
 #define APC_PVA         (CS_BASE + 0x30)
 #define APC_PC          (CS_BASE + 0x34)
@@ -52,6 +53,9 @@
 #define CS_ICONF        9
 #define CS_PFMT_ULAW_8K 0x20            /* u-law, mono, 24.576 MHz / 3072 */
 #define CS_PEN          0x01
+#define CS_IRQSTAT      24
+#define CS_IRQ_PI       0x10
+#define CS_INT          0x01            /* in CS_STATUS */
 
 /* The buffers in RAM and their DVMA addresses through the IOMMU */
 #define IOPTE_TABLE     0x200000ULL
@@ -73,6 +77,18 @@ static void codec_write(QTestState *qts, uint8_t reg, uint8_t val)
 {
     qtest_writeb(qts, CS_IAR, reg);
     qtest_writeb(qts, CS_IDR, val);
+}
+
+static uint8_t codec_read(QTestState *qts, uint8_t reg)
+{
+    qtest_writeb(qts, CS_IAR, reg);
+    return qtest_readb(qts, CS_IDR);
+}
+
+/* Linux reads the status register as a byte */
+static bool codec_int(QTestState *qts)
+{
+    return qtest_readb(qts, CS_STATUS) & CS_INT;
 }
 
 static bool level_pending(QTestState *qts, int level)
@@ -573,6 +589,67 @@ static void test_migrate(void)
     unlink(path);
 }
 
+/*
+ * The codec's INT status bit and I24's PI come with the APC's playback
+ * interrupts: Linux ignores an interrupt without INT. Writing I24 clears
+ * the flags written as 0 and INT with the last one; writing the status
+ * register clears INT. They do not drive the interrupt line: SunOS never
+ * clears them, and the line follows the APC CSR alone.
+ */
+static void test_codec_int(void)
+{
+    QTestState *qts;
+    uint8_t buf[BUF_LEN];
+
+    qts = qtest_init("-machine SS-5,audiodev=snd0 "
+                     "-audiodev none,id=snd0");
+    qtest_writel(qts, IOPTE_TABLE, (BUF_RAM >> 4) | 0x2);
+    qtest_writel(qts, IOMMU_BASE + 4, IOPTE_TABLE >> 4);
+    qtest_writel(qts, IOMMU_BASE, 0x1);
+    memset(buf, ULAW_POS, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM, buf, sizeof(buf));
+
+    codec_write(qts, CS_PFMT, CS_PFMT_ULAW_8K);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA);
+    qtest_writel(qts, APC_PNC, BUF_LEN);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    g_assert_false(codec_int(qts));
+    g_assert_cmphex(codec_read(qts, CS_IRQSTAT), ==, 0);
+
+    /* The APC's PI sets INT and I24's PI */
+    codec_write(qts, CS_ICONF, CS_PEN);
+    wait_csr(qts, APC_PI, 100);
+    g_assert_true(level_pending(qts, CS_LEVEL));
+    g_assert_true(codec_int(qts));
+    g_assert_cmphex(codec_read(qts, CS_IRQSTAT) & CS_IRQ_PI, ==, CS_IRQ_PI);
+
+    /* PI cleared in the APC only, as SunOS does: the line goes, INT stays */
+    qtest_writel(qts, APC_CSR, APC_PI | APC_ENABLES);
+    g_assert_false(level_pending(qts, CS_LEVEL));
+    g_assert_true(codec_int(qts));
+
+    /* A 1 written to I24's PI keeps it; a 0 clears it, and INT with it */
+    codec_write(qts, CS_IRQSTAT, CS_IRQ_PI);
+    g_assert_true(codec_int(qts));
+    g_assert_cmphex(codec_read(qts, CS_IRQSTAT) & CS_IRQ_PI, ==, CS_IRQ_PI);
+    codec_write(qts, CS_IRQSTAT, 0);
+    g_assert_false(codec_int(qts));
+    g_assert_cmphex(codec_read(qts, CS_IRQSTAT), ==, 0);
+
+    /* No next buffer: PMI sets them again; a status write clears INT */
+    wait_csr(qts, APC_PMI, 300);
+    g_assert_true(level_pending(qts, CS_LEVEL));
+    g_assert_true(codec_int(qts));
+    g_assert_cmphex(codec_read(qts, CS_IRQSTAT) & CS_IRQ_PI, ==, CS_IRQ_PI);
+    qtest_writeb(qts, CS_STATUS, 0);
+    g_assert_false(codec_int(qts));
+    /* the line still follows the APC */
+    g_assert_true(level_pending(qts, CS_LEVEL));
+    qtest_writel(qts, APC_CSR, APC_PMI | APC_ENABLES);
+    g_assert_false(level_pending(qts, CS_LEVEL));
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -584,6 +661,7 @@ int main(int argc, char **argv)
     qtest_add_func("sun4m-cs4231/load-on-pd", test_load_on_pd);
     qtest_add_func("sun4m-cs4231/short-chain", test_short_chain);
     qtest_add_func("sun4m-cs4231/migrate", test_migrate);
+    qtest_add_func("sun4m-cs4231/codec-int", test_codec_int);
 
     return g_test_run();
 }
