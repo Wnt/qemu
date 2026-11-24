@@ -636,6 +636,19 @@ static const TypeInfo ram_info = {
     .class_init    = ram_class_init,
 };
 
+/* Halt the CPU in the guest's idle loop, see target/sparc/sparc64_idle.c */
+static bool sun4u_idle_halt = true;
+
+static bool sun4u_get_idle_halt(Object *obj, Error **errp)
+{
+    return sun4u_idle_halt;
+}
+
+static void sun4u_set_idle_halt(Object *obj, bool value, Error **errp)
+{
+    sun4u_idle_halt = value;
+}
+
 static void sun4uv_init(MemoryRegion *address_space_mem,
                         MachineState *machine,
                         const struct hwdef *hwdef)
@@ -905,6 +918,7 @@ static const struct hwdef hwdefs[] = {
 static void sun4u_init(MachineState *machine)
 {
     sun4uv_init(get_system_memory(), machine, &hwdefs[0]);
+    SPARC_CPU(first_cpu)->env.idle_halt = sun4u_idle_halt;
 }
 
 /* Sun4v hardware initialisation */
@@ -937,6 +951,12 @@ static void sun4u_class_init(ObjectClass *oc, const void *data)
     mc->no_parallel = !module_object_class_by_name(TYPE_ISA_PARALLEL);
     fwc->get_dev_path = sun4u_fw_dev_path;
     compat_props_add(mc->compat_props, hw_compat_sparc64, hw_compat_sparc64_len);
+
+    object_class_property_add_bool(oc, "idle-halt", sun4u_get_idle_halt,
+                                   sun4u_set_idle_halt);
+    object_class_property_set_description(oc, "idle-halt",
+        "Halt the CPU while a known guest kernel (NetBSD, OpenBSD, Solaris, "
+        "illumos) is idle, instead of spinning (default: on)");
 }
 
 static const TypeInfo sun4u_type = {
