@@ -99,7 +99,7 @@ struct sun4m_hwdef {
     hwaddr serial_base, fd_base;
     hwaddr afx_base, idreg_base, dma_base, esp_base, le_base;
     hwaddr tcx_base, cs_base, apc_base, aux1_base, aux2_base;
-    hwaddr bpp_base, dbri_base, sx_base;
+    hwaddr bpp_base, dbri_base, sx_base, cg6_base;
     struct {
         hwaddr reg_base, vram_base;
     } vsimm[MAX_VSIMMS];
@@ -1113,6 +1113,16 @@ static void sun4m_hw_init(MachineState *machine)
                                     hwdef->dbri_base + 0x10000, 0x100);
     }
 
+    if (hwdef->cg6_base) {
+        /*
+         * The on-board cgsix (GX) of the SPARCstation LX, which has no model
+         * here: its registers and frame buffer, the 16 MB its "reg" gives.
+         * The boot PROM carries its FCode and probes it in every
+         * configuration, and stops at a bus error there.
+         */
+        create_unimplemented_device("sun-cgsix", hwdef->cg6_base, 0x1000000);
+    }
+
     if (hwdef->bpp_base) {
         /* parallel port */
         create_unimplemented_device("sun-bpp", hwdef->bpp_base, 0x20);
@@ -1422,6 +1432,9 @@ static void ss_lx_class_init(ObjectClass *oc, const void *data)
         .le_base      = 0x78c00000,
         .aux1_base    = 0x71900000,
         .aux2_base    = 0x71910000,
+        .bpp_base     = 0x7c800000, /* SBus slot 4 */
+        .dbri_base    = 0x50000000, /* on-board, SBus slot 2 */
+        .cg6_base     = 0x60000000, /* on-board, SBus slot 3 */
         .nvram_machine_id = 0x80,
         .machine_id = lx_id,
         .iommu_version = 0x04000000,
