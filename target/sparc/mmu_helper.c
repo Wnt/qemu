@@ -210,6 +210,42 @@ static int get_physical_address(CPUSPARCState *env, CPUTLBEntryFull *full,
     return error_code;
 }
 
+/*
+ * Called before a write changes the context register: remember how the old
+ * context translates the page of the instruction that writes it.
+ *
+ * A kernel can switch to another context for a moment with traps disabled,
+ * to flush that context from the TLB, and back, all within one page of its
+ * text, which every context maps. Solaris 2.1 (srmmu_l1setup) does so for
+ * a context whose new level 1 table it hasn't filled yet: it writes the
+ * context table entry first and copies the kernel's entries into the table
+ * after the flush (2.2 copies first). On the SuperSPARC the instructions
+ * that follow in the same page still execute. Here the context change
+ * flushes the whole TLB, the next fetch walks the new context's tables,
+ * finds nothing and, with traps disabled, stops the machine (trap 0x21 in
+ * error state).
+ */
+void sparc_hold_ifetch_page(CPUSPARCState *env)
+{
+    CPUTLBEntryFull full = {};
+    int access_index;
+    int mmu_idx = cpu_mmu_index(env_cpu(env), true);
+    target_ulong va = env->pc & TARGET_PAGE_MASK;
+
+    env->ifetch_hold_valid = false;
+    if (mmu_idx == MMU_PHYS_IDX ||
+        get_physical_address(env, &full, &access_index, va,
+                             MMU_INST_FETCH, mmu_idx) != 0) {
+        return;
+    }
+    env->ifetch_hold_valid = true;
+    env->ifetch_hold_mmu_idx = mmu_idx;
+    env->ifetch_hold_vaddr = va;
+    env->ifetch_hold_paddr = full.phys_addr;
+    env->ifetch_hold_prot = full.prot & PAGE_EXEC;
+    env->ifetch_hold_lg_page_size = full.lg_page_size;
+}
+
 /* Perform address translation */
 bool sparc_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                         MMUAccessType access_type, int mmu_idx,
@@ -237,6 +273,28 @@ bool sparc_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                       "Translate at %" VADDR_PRIx " -> "
                       HWADDR_FMT_plx ", vaddr " TARGET_FMT_lx "\n",
                       address, full.phys_addr, vaddr);
+        tlb_set_page_full(cs, mmu_idx, vaddr, &full);
+        return true;
+    }
+
+    /*
+     * An instruction fetch with traps disabled in the page that was being
+     * executed when the context changed, which the new context doesn't
+     * map: go on with the old translation (sparc_hold_ifetch_page). Without
+     * it the fetch would go to neverland below and stop the machine.
+     */
+    if (access_type == MMU_INST_FETCH && env->psret == 0 &&
+        env->ifetch_hold_valid && env->ifetch_hold_vaddr == address &&
+        env->ifetch_hold_mmu_idx == mmu_idx) {
+        full.phys_addr = env->ifetch_hold_paddr;
+        full.prot = env->ifetch_hold_prot;
+        full.lg_page_size = env->ifetch_hold_lg_page_size;
+        qemu_log_mask(CPU_LOG_MMU,
+                      "Translate at %" VADDR_PRIx " -> " HWADDR_FMT_plx
+                      " held from the previous context\n",
+                      address, full.phys_addr);
+        trace_sparc_mmu_ifetch_hold(address, env->mmuregs[2],
+                                    full.phys_addr);
         tlb_set_page_full(cs, mmu_idx, vaddr, &full);
         return true;
     }

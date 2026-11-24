@@ -512,6 +512,18 @@ struct CPUArchState {
      * overridden. A change of MMU_NF flushes the TLB only while this is set.
      */
     bool mmu_nf_entries;
+    /*
+     * The translation of the page the CPU was executing from when it last
+     * changed the context register, made in the old context: instruction
+     * fetches that go on in that page with traps disabled use it if the
+     * new context doesn't map the page (see sparc_cpu_tlb_fill).
+     */
+    bool ifetch_hold_valid;
+    int ifetch_hold_mmu_idx;
+    target_ulong ifetch_hold_vaddr;
+    uint64_t ifetch_hold_paddr;
+    int ifetch_hold_prot;
+    uint8_t ifetch_hold_lg_page_size;
     /* Halt in the idle loop of SunOS 4.1.4, see sunos_idle.c */
     bool sunos_idle;
     int64_t sunos_idle_since;   /* when the loop first found no work */
@@ -626,6 +638,7 @@ target_ulong mmu_probe(CPUSPARCState *env, target_ulong address, int mmulev);
 void dump_mmu(CPUSPARCState *env);
 
 #if !defined(TARGET_SPARC64) && !defined(CONFIG_USER_ONLY)
+void sparc_hold_ifetch_page(CPUSPARCState *env);
 int sparc_cpu_memory_rw_debug(CPUState *cpu, vaddr addr,
                               uint8_t *buf, size_t len, bool is_write);
 #endif

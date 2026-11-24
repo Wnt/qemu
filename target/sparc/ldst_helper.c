@@ -1028,6 +1028,9 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, uint64_t val,
                 env->mmuregs[reg] = val & env->def.mmu_ctpr_mask;
                 break;
             case 2: /* Context Register */
+                if ((val & env->def.mmu_cxr_mask) != oldreg) {
+                    sparc_hold_ifetch_page(env);
+                }
                 env->mmuregs[reg] = val & env->def.mmu_cxr_mask;
                 if (oldreg != env->mmuregs[reg]) {
                     /* we flush when the MMU context changes because

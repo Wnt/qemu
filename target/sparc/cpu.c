@@ -62,6 +62,7 @@ static void sparc_cpu_reset_hold(Object *obj, ResetType type)
     env->psret = 0;
     env->psrs = 1;
     env->psrps = 1;
+    env->ifetch_hold_valid = false;
 #endif
 #ifdef TARGET_SPARC64
     env->pstate = PS_PRIV | PS_RED | PS_PEF;
