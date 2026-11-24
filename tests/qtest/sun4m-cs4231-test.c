@@ -655,6 +655,167 @@ static void test_codec_int(void)
     qtest_quit(qts);
 }
 
+/* The frames of sound in a wav file, after any silence before them */
+static gsize wav_sound_frames(const char *path)
+{
+    g_autofree uint8_t *wav = NULL;
+    gsize len, frames, start, sound;
+
+    g_assert_true(g_file_get_contents(path, (gchar **)&wav, &len, NULL));
+    g_assert_cmpuint(len, >, 44);
+    frames = (len - 44) / 4;
+    for (start = 0; start < frames; start++) {
+        if (lduw_le_p(wav + 44 + 4 * start) != 0) {
+            break;
+        }
+    }
+    for (sound = 0; start + sound < frames; sound++) {
+        if (lduw_le_p(wav + 44 + 4 * (start + sound)) == 0) {
+            break;
+        }
+    }
+    return sound;
+}
+
+/*
+ * A stop in the middle of a buffer, as Linux stops when its last period
+ * has played: the driver zeroes the counts and turns the DMA off while
+ * the APC has taken up to 50 ms past the codec's position. What was
+ * taken past that point must not reach the audiodev: the wav file must
+ * end where the codec was at the stop. playback checks that a stop at
+ * PMI still plays everything that was taken.
+ */
+#define STOP_MS         40
+
+static void test_mid_stop(void)
+{
+    g_autofree char *wav = NULL;
+    uint8_t buf[BUF_LEN];
+    QTestState *qts;
+    gsize sound;
+    int fd;
+
+    fd = g_file_open_tmp("sun4m-cs4231-XXXXXX.wav", &wav, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    qts = qtest_initf("-machine SS-5,audiodev=snd0 "
+                      "-audiodev wav,id=snd0,path=%s,out.frequency=8000,"
+                      "out.channels=2,out.format=s16", wav);
+    qtest_writel(qts, IOPTE_TABLE, (BUF_RAM >> 4) | 0x2);
+    qtest_writel(qts, IOMMU_BASE + 4, IOPTE_TABLE >> 4);
+    qtest_writel(qts, IOMMU_BASE, 0x1);
+    memset(buf, ULAW_POS, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM, buf, sizeof(buf));
+
+    codec_write(qts, CS_PFMT, CS_PFMT_ULAW_8K);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA);
+    qtest_writel(qts, APC_PNC, BUF_LEN);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    codec_write(qts, CS_ICONF, CS_PEN);
+
+    /* The codec starts on the buffer with its PI */
+    wait_csr(qts, APC_PI, 100);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_ENABLES);
+    qtest_clock_step(qts, STOP_MS * 1000 * 1000);
+    g_assert_false(qtest_readl(qts, APC_CSR) & APC_PMI);
+
+    /* Linux's stop: counts to 0, then the DMA off */
+    qtest_writel(qts, APC_PNC, 0);
+    qtest_writel(qts, APC_PNVA, 0);
+    qtest_writel(qts, APC_PC, 0);
+    qtest_writel(qts, APC_PVA, 0);
+    qtest_writel(qts, APC_CSR, APC_IE | APC_PIE | APC_PMIE);
+    qtest_clock_step(qts, 300 * 1000 * 1000);
+    qtest_quit(qts);
+
+    /* What the codec played in STOP_MS ms at 8000 Hz, and no more */
+    sound = wav_sound_frames(wav);
+    g_assert_cmpuint(sound, >=, (STOP_MS - 2) * 8);
+    g_assert_cmpuint(sound, <=, (STOP_MS + 2) * 8);
+    unlink(wav);
+}
+
+/*
+ * A migration while the APC has taken samples ahead of the codec: 20 ms
+ * into a 100 ms buffer it has taken up to 70 ms of it. On the other side
+ * the address and count must read as before (the codec's position), the
+ * codec must play the rest of the buffer, what was taken ahead included,
+ * and PMI must come when it has, 80 ms later.
+ */
+static void test_migrate_fifo(void)
+{
+    g_autofree char *path = NULL;
+    g_autofree char *uri = NULL;
+    g_autofree char *wav = NULL;
+    QTestState *src, *dst;
+    uint8_t buf[BUF_LEN];
+    uint32_t pva, pc;
+    int64_t t, now;
+    gsize sound;
+    int fd;
+
+    fd = g_file_open_tmp("sun4m-cs4231-XXXXXX.mig", &path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    uri = g_strdup_printf("file:%s", path);
+    fd = g_file_open_tmp("sun4m-cs4231-XXXXXX.wav", &wav, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+
+    src = qtest_init("-machine SS-5,audiodev=snd0 "
+                     "-audiodev none,id=snd0");
+    qtest_writel(src, IOPTE_TABLE, (BUF_RAM >> 4) | 0x2);
+    qtest_writel(src, IOMMU_BASE + 4, IOPTE_TABLE >> 4);
+    qtest_writel(src, IOMMU_BASE, 0x1);
+    memset(buf, ULAW_POS, sizeof(buf));
+    qtest_memwrite(src, BUF_RAM, buf, sizeof(buf));
+    codec_write(src, CS_PFMT, CS_PFMT_ULAW_8K);
+    qtest_writel(src, APC_PNVA, BUF_DVMA);
+    qtest_writel(src, APC_PNC, BUF_LEN);
+    qtest_writel(src, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    codec_write(src, CS_ICONF, CS_PEN);
+    wait_csr(src, APC_PI, 100);
+    qtest_writel(src, APC_CSR, APC_PI | APC_ENABLES);
+    qtest_clock_step(src, 20 * 1000 * 1000);
+
+    /* The codec's position, about 160 bytes in, not the APC's */
+    now = qtest_clock_step(src, 1);
+    pva = qtest_readl(src, APC_PVA);
+    pc = qtest_readl(src, APC_PC);
+    g_assert_cmphex(pva + pc, ==, BUF_DVMA + BUF_LEN);
+    g_assert_cmpuint(pc, >=, BUF_LEN - 180);
+    g_assert_cmpuint(pc, <=, BUF_LEN - 150);
+    migrate_to_file(src, uri);
+    qtest_quit(src);
+
+    dst = qtest_initf("-machine SS-5,audiodev=snd0 "
+                      "-audiodev wav,id=snd0,path=%s,out.frequency=8000,"
+                      "out.channels=2,out.format=s16 -incoming %s", wav, uri);
+    wait_running(dst);
+    /*
+     * Under TCG and KVM the virtual clock goes on from the source's; the
+     * qtest clock starts at 0 in each process, so set it
+     */
+    qtest_clock_step(dst, now - qtest_clock_step(dst, 1));
+    g_assert_cmphex(qtest_readl(dst, APC_PVA), ==, pva);
+    g_assert_cmphex(qtest_readl(dst, APC_PC), ==, pc);
+
+    /* PMI when the codec has played the other 80 ms */
+    t = wait_csr(dst, APC_PMI, 200);
+    g_assert_cmpint(t, >=, 75);
+    g_assert_cmpint(t, <=, 90);
+    qtest_writel(dst, APC_CSR, APC_PMI | APC_ENABLES);
+    qtest_clock_step(dst, 300 * 1000 * 1000);
+    qtest_quit(dst);
+
+    /* All of those 80 ms reached the audiodev, 640 frames */
+    sound = wav_sound_frames(wav);
+    g_assert_cmpuint(sound, >=, 620);
+    g_assert_cmpuint(sound, <=, 660);
+    unlink(wav);
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -667,6 +828,8 @@ int main(int argc, char **argv)
     qtest_add_func("sun4m-cs4231/short-chain", test_short_chain);
     qtest_add_func("sun4m-cs4231/migrate", test_migrate);
     qtest_add_func("sun4m-cs4231/codec-int", test_codec_int);
+    qtest_add_func("sun4m-cs4231/mid-stop", test_mid_stop);
+    qtest_add_func("sun4m-cs4231/migrate-fifo", test_migrate_fifo);
 
     return g_test_run();
 }
