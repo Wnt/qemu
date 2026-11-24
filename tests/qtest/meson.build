@@ -269,7 +269,8 @@ qtests_sparc = ['prom-env-test', 'm48t59-test', 'boot-serial-test',
                 'sun4m-solaris-smp-idle-test',
                 'sun4m-fsr-rd-test',
                 'sun4m-cs4231-test',
-                'sun4m-esp-test'] + \
+                'sun4m-esp-test',
+                'sun4m-mmu-ctx-ifetch-test'] + \
   qtests_filter
 
 qtests_sparc64 = \
