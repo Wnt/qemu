@@ -57,6 +57,22 @@
  *
  * As in the sun4m idle loops, the loop spins on for 100 us before the
  * first halt, as a disk request often completes that soon.
+ *
+ *   Linux arch_cpu_idle(), which the generic idle loop calls with
+ *   interrupts disabled (%pil 14) once it has found need_resched() clear:
+ *       if (tlb_type != hypervisor)
+ *           touch_nmi_watchdog();             <- here
+ *       else
+ *           ... sun4v_cpu_yield() ...
+ *     On sun4u it only touches the NMI watchdog, and the idle loop goes
+ *     round again as soon as it has enabled interrupts; the word is
+ *     need_resched()'s, the flags of current_thread_info() at %g6 + 8.
+ *
+ * Linux is halted at %pil 14 by helper_sparc64_idle_linux(), as sun4v's
+ * cpu_yield and x86's mwait wait with interrupts disabled. The tick and
+ * stick compare interrupts and the interrupt vector wake a halted CPU
+ * whatever %pil (hw/sparc64/sparc64.c), and the CPU goes on at the call;
+ * the interrupt is taken when the idle loop enables interrupts again.
  */
 
 #include "qemu/osdep.h"
@@ -143,6 +159,43 @@ void HELPER(sparc64_idle)(CPUSPARCState *env, target_ulong pc,
         addr = val + off;
     }
     if (!sparc64_idle_read(env, addr, 4, &val) || val) {
+        return;
+    }
+    if (!sparc64_idle_polled(env)) {
+        return;
+    }
+
+    trace_sparc64_idle(pc);
+    env->pc = pc;
+    env->npc = pc + 4;
+    cs->halted = 1;
+    cs->exception_index = EXCP_HLT;
+    cpu_loop_exit(cs);
+}
+
+#define LINUX_PIL_NORMAL_MAX    14      /* local_irq_disable() */
+#define LINUX_TIF_NEED_RESCHED  (1 << 3)
+
+/*
+ * Linux, at the call in arch_cpu_idle() (pc); flags_addr is
+ * current_thread_info()->flags. Halt until the next interrupt when
+ * interrupts are disabled as the idle loop disables them, none is pending
+ * and need_resched() is clear, and go on at the call then: whatever %pil,
+ * the tick, stick and interrupt vector set cs->halted to 0.
+ */
+void HELPER(sparc64_idle_linux)(CPUSPARCState *env, target_ulong pc,
+                                target_ulong flags_addr)
+{
+    CPUState *cs = env_cpu(env);
+    uint64_t flags;
+
+    if (!(env->pstate & PS_IE) || env->psrpil != LINUX_PIL_NORMAL_MAX ||
+        env->tl || cpu_test_interrupt(cs, CPU_INTERRUPT_HARD) ||
+        (env->ivec_status & 0x20) || env->softint || env->pil_in) {
+        return;
+    }
+    if (!sparc64_idle_read(env, flags_addr, 8, &flags) ||
+        (flags & LINUX_TIF_NEED_RESCHED)) {
         return;
     }
     if (!sparc64_idle_polled(env)) {

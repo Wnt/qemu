@@ -14,6 +14,7 @@ DEF_HELPER_FLAGS_2(wrpil, TCG_CALL_NO_RWG, void, env, tl)
 DEF_HELPER_2(wrgl, void, env, tl)
 #ifndef CONFIG_USER_ONLY
 DEF_HELPER_5(sparc64_idle, void, env, tl, tl, tl, tl)
+DEF_HELPER_3(sparc64_idle_linux, void, env, tl, tl)
 #endif
 DEF_HELPER_2(wrpstate, void, env, tl)
 DEF_HELPER_1(done, void, env)

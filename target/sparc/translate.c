@@ -6276,7 +6276,7 @@ static void gen_solaris_idle_mp(DisasContext *dc, CPUSPARCState *env,
  * into a fixed pattern.
  */
 #define S64_NOP         0x01000000
-#define S64_IDLE_BEFORE 8       /* words read before the call */
+#define S64_IDLE_BEFORE 24      /* words read before the call */
 #define S64_IDLE_AFTER  12      /* and after it */
 
 #define S64_RD(w)       extract32(w, 25, 5)
@@ -6584,15 +6584,123 @@ static bool s64_idle_solaris(const uint32_t *w, target_ulong pc,
     return true;
 }
 
+/* cmp %rs1, 3 (subcc %rs1, 3, %g0) */
+static bool s64_cmp3(uint32_t w, int *rs1)
+{
+    if ((w & 0xfff83fff) != 0x80a02003) {
+        return false;
+    }
+    *rs1 = S64_RS1(w);
+    return true;
+}
+
+#define S64_WRPR_PIL0   0x91902000      /* wrpr %g0, 0, %pil */
+#define S64_RETURN      0x81cfe008      /* return %i7 + 8 */
+#define S64_RET         0x81c7e008      /* ret: jmpl %i7 + 8, %g0 */
+
+/*
+ * The start of the sun4v branch of Linux's arch_cpu_idle() at w[0]:
+ * interrupts enabled, then PSTATE.IE cleared over the hypervisor call
+ *
+ *        wrpr  %g0, 0, %pil
+ *        rdpr  %pstate, %a
+ *        andn  %a, 2, %a                  (PSTATE_IE)
+ *        wrpr  %a, %pstate
+ */
+static bool s64_linux_sun4v(const uint32_t *w)
+{
+    int a;
+
+    if (w[0] != S64_WRPR_PIL0 || (w[1] & 0xc1ffffff) != 0x81518000) {
+        return false;
+    }
+    a = S64_RD(w[1]);
+    return w[2] == (0x80282002 | a << 25 | a << 14) &&
+           (w[3] == (0x8d900000 | a << 14) || w[3] == (0x8d902000 | a << 14));
+}
+
+/*
+ * Linux arch_cpu_idle() (w[S64_IDLE_BEFORE] is the call). The generic
+ * idle loop calls it with interrupts disabled (%pil 14), having found
+ * need_resched() clear:
+ *
+ *     if (tlb_type != hypervisor)
+ *         touch_nmi_watchdog();           <- here, the call of
+ *     else {                                 arch_touch_nmi_watchdog()
+ *         raw_local_irq_enable(); ... sun4v_cpu_yield(); ...
+ *     }
+ *
+ * gcc lays the test of tlb_type out either way round. Linux 6.1 and 7.3:
+ *
+ *        ld    [%x + %lo(tlb_type)], %r
+ *        cmp   %r, 3                      (hypervisor)
+ *        be    sun4v
+ *         nop
+ *        call  arch_touch_nmi_watchdog    <- here
+ *        ...
+ *  sun4v: the sun4v branch (s64_linux_sun4v)
+ *
+ * Linux 6.17 and 7.0:
+ *
+ *        ld    [%x + %lo(tlb_type)], %r
+ *        cmp   %r, 3
+ *        bne   sun4u
+ *         nop
+ *        the sun4v branch (s64_linux_sun4v)
+ *        ...
+ *        return %i7 + 8                   (or ret)
+ *         ...
+ *  sun4u: call  arch_touch_nmi_watchdog   <- here
+ *
+ * The word is need_resched()'s, the flags of current_thread_info() at
+ * %g6 + 8.
+ */
+static bool s64_idle_linux(const uint32_t *w, target_ulong pc,
+                           S64IdleWord *iw)
+{
+    const uint32_t *c = w + S64_IDLE_BEFORE;
+    target_ulong t;
+    int32_t off;
+    int r, r2, x, i;
+
+    if (extract32(c[0], 30, 2) != 1) {      /* call disp30 */
+        return false;
+    }
+    iw->reg = 6;
+    iw->off = 8;
+
+    /* be sun4v; nop; call */
+    if (s64_lduw(c[-4], &x, &off, &r) && s64_cmp3(c[-3], &r2) && r2 == r &&
+        s64_bcc(c[-2], pc - 8, S64_BE, &t) && c[-1] == S64_NOP &&
+        t > pc + 4 && (t - pc) / 4 + 3 <= S64_IDLE_AFTER) {
+        return s64_linux_sun4v(c + (t - pc) / 4);
+    }
+
+    /* bne sun4u; nop; the sun4v branch; ...; return; ...; call */
+    if (c[-2] != S64_RETURN && c[-2] != S64_RET) {
+        return false;
+    }
+    for (i = 8; i <= S64_IDLE_BEFORE - 2; i++) {
+        if (s64_bcc(c[-i], pc - 4 * i, S64_BNE, &t) && t == pc &&
+            c[-i + 1] == S64_NOP && s64_cmp3(c[-i - 1], &r2) &&
+            s64_lduw(c[-i - 2], &x, &off, &r) && r == r2) {
+            return s64_linux_sun4v(c - i + 2);
+        }
+    }
+    return false;
+}
+
 typedef struct Sparc64IdleLoop {
     const char *kernel;
     bool (*match)(const uint32_t *w, target_ulong pc, S64IdleWord *iw);
+    bool irqs_off;      /* at %pil 14: helper_sparc64_idle_linux() */
 } Sparc64IdleLoop;
 
 static const Sparc64IdleLoop sparc64_idle_loops[] = {
     { "NetBSD", s64_idle_netbsd },
     { "OpenBSD", s64_idle_openbsd },
     { "Solaris", s64_idle_solaris },
+    { "Linux", s64_idle_linux, true },
 };
 
 /*
@@ -6612,14 +6720,21 @@ static void gen_sparc64_idle(DisasContext *dc, CPUSPARCState *env,
         return;
     }
     /* Off RAM, translator_ldl_end() would record these words as code */
-    if (tb_page_addr0(dc->base.tb) == -1 ||
-        !translator_is_same_page(&dc->base, start) ||
-        !translator_is_same_page(&dc->base, start + 4 * (ARRAY_SIZE(w) - 1))) {
+    if (tb_page_addr0(dc->base.tb) == -1) {
         return;
     }
+    /*
+     * Only words on the call's page are read; the others are 0 (illtrap),
+     * which no layout has
+     */
     for (i = 0; i < ARRAY_SIZE(w); i++) {
-        w[i] = i == S64_IDLE_BEFORE ? insn :
-               translator_ldl_end(env, &dc->base, start + 4 * i, MO_BE);
+        if (i == S64_IDLE_BEFORE) {
+            w[i] = insn;
+        } else if (translator_is_same_page(&dc->base, start + 4 * i)) {
+            w[i] = translator_ldl_end(env, &dc->base, start + 4 * i, MO_BE);
+        } else {
+            w[i] = 0;
+        }
     }
 
     for (k = 0; k < ARRAY_SIZE(sparc64_idle_loops); k++) {
@@ -6637,9 +6752,14 @@ static void gen_sparc64_idle(DisasContext *dc, CPUSPARCState *env,
         translator_io_start(&dc->base);
         addr = tcg_temp_new();
         tcg_gen_addi_tl(addr, gen_load_gpr(dc, iw.reg), iw.off);
-        gen_helper_sparc64_idle(tcg_env, tcg_constant_tl(dc->pc), addr,
-                                tcg_constant_tl(iw.indirect),
-                                tcg_constant_tl(iw.off2));
+        if (l->irqs_off) {
+            gen_helper_sparc64_idle_linux(tcg_env, tcg_constant_tl(dc->pc),
+                                          addr);
+        } else {
+            gen_helper_sparc64_idle(tcg_env, tcg_constant_tl(dc->pc), addr,
+                                    tcg_constant_tl(iw.indirect),
+                                    tcg_constant_tl(iw.off2));
+        }
         return;
     }
 }
