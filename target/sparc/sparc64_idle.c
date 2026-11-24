@@ -31,7 +31,7 @@
  *           cpu_idle_cycle();                 <- here
  *     cpu_idle_cycle() does nothing on sun4u; the word is spc_whichqs.
  *
- *   Solaris 9 and 10, illumos (Tribblix) idle(), with one CPU:
+ *   Solaris 7 to 10, illumos (Tribblix) idle(), with one CPU:
  *       while (ncpus == 1) {
  *           if (CPU->cpu_disp->disp_nrunnable == 0) {
  *               (*idle_cpu)();                <- here

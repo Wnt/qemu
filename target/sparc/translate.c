@@ -6584,6 +6584,60 @@ static bool s64_idle_solaris(const uint32_t *w, target_ulong pc,
     return true;
 }
 
+/*
+ * Solaris 7 and 8, idle() with one CPU (w[S64_IDLE_BEFORE] is the call),
+ * as Sun's older compiler lays it out: the branch goes to the idle_cpu
+ * call when there is no work, and swtch() comes first:
+ *
+ *        ld    [%cpu + nrunnable], %x
+ *        cmp   %x, 0
+ *        be    idle
+ *         sethi %hi(idle_cpu), %y
+ *        call  swtch
+ *         nop
+ *        b     top
+ *         ...
+ *  idle: ldx   [%y + %lo(idle_cpu)], %z
+ *        call  %z                         <- here
+ *         nop
+ *        b     top
+ *
+ * The word is disp_nrunnable, in the CPU structure.
+ */
+static bool s64_idle_solaris7(const uint32_t *w, target_ulong pc,
+                              S64IdleWord *iw)
+{
+    const uint32_t *c = w + S64_IDLE_BEFORE;
+    target_ulong t, top, top2, sw;
+    int cpu, x, x2, y, a, z;
+    int32_t off, off2;
+
+    if (extract32(c[0], 30, 2) != 2 ||
+        !s64_lduw(c[-9], &cpu, &off, &x) ||
+        !s64_cmp0(c[-8], &x2) || x2 != x ||
+        !s64_bcc(c[-7], pc - 28, S64_BE, &t) || t != pc - 4 ||
+        !s64_call(c[-5], pc - 20, &sw) || c[-4] != S64_NOP ||
+        !s64_bcc(c[-3], pc - 12, S64_BA, &top) ||
+        !s64_ldx(c[-1], &a, &off2, &z) || S64_RS1(c[0]) != z ||
+        c[1] != S64_NOP || !s64_bcc(c[2], pc + 8, S64_BA, &top2) ||
+        top2 != top || top > pc - 36 || pc - top > 4 * 64) {
+        return false;
+    }
+    /* The delay slot: sethi %hi(idle_cpu), %y for the ldx */
+    if (extract32(c[-6], 22, 10) != (extract32(c[-6], 25, 5) << 3 | 4) ||
+        c[-6] == S64_NOP) {
+        return false;
+    }
+    y = S64_RD(c[-6]);
+    /* Nothing between the load and the call writes %cpu */
+    if (a != y || cpu == 0 || cpu == x || cpu == y || cpu == z) {
+        return false;
+    }
+    iw->reg = cpu;
+    iw->off = off;
+    return true;
+}
+
 /* cmp %rs1, 3 (subcc %rs1, 3, %g0) */
 static bool s64_cmp3(uint32_t w, int *rs1)
 {
@@ -6700,6 +6754,7 @@ static const Sparc64IdleLoop sparc64_idle_loops[] = {
     { "NetBSD", s64_idle_netbsd },
     { "OpenBSD", s64_idle_openbsd },
     { "Solaris", s64_idle_solaris },
+    { "Solaris 7/8", s64_idle_solaris7 },
     { "Linux", s64_idle_linux, true },
 };
 
