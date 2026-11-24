@@ -105,6 +105,7 @@ struct sun4m_hwdef {
     } vsimm[MAX_VSIMMS];
     hwaddr ecc_base;
     uint64_t max_mem;
+    uint64_t max_ram;   /* if set: the RAM the memory controller takes */
     uint32_t ecc_version;
     uint32_t iommu_version;
     uint16_t machine_id;
@@ -868,11 +869,12 @@ static void sun4m_hw_init(MachineState *machine)
     unsigned int max_cpus = machine->smp.max_cpus;
     HostMemoryBackend *ram_memdev = machine->memdev;
     MACAddr hostid;
+    uint64_t max_ram = hwdef->max_ram ? hwdef->max_ram : hwdef->max_mem;
 
-    if (machine->ram_size > hwdef->max_mem) {
+    if (machine->ram_size > max_ram) {
         error_report("Too much memory for this machine: %" PRId64 ","
                      " maximum %" PRId64,
-                     machine->ram_size / MiB, hwdef->max_mem / MiB);
+                     machine->ram_size / MiB, max_ram / MiB);
         exit(1);
     }
 
@@ -1424,6 +1426,7 @@ static void ss_lx_class_init(ObjectClass *oc, const void *data)
         .machine_id = lx_id,
         .iommu_version = 0x04000000,
         .max_mem = 0x10000000,
+        .max_ram = 0x08000000, /* microSPARC-I: 128 MB */
     };
 
     mc->desc = "Sun4m platform, SPARCstation LX";
@@ -1489,6 +1492,7 @@ static void scls_class_init(ObjectClass *oc, const void *data)
         .machine_id = scls_id,
         .iommu_version = 0x05000000,
         .max_mem = 0x10000000,
+        .max_ram = 0x08000000, /* microSPARC-I: 128 MB */
     };
 
     mc->desc = "Sun4m platform, SPARCClassic";
@@ -1521,6 +1525,7 @@ static void sbook_class_init(ObjectClass *oc, const void *data)
         .machine_id = sbook_id,
         .iommu_version = 0x05000000,
         .max_mem = 0x10000000,
+        .max_ram = 0x08000000, /* microSPARC-I: 128 MB */
     };
 
     mc->desc = "Sun4m platform, SPARCbook";
