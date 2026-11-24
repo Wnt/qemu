@@ -55,6 +55,7 @@
 #define CS_PEN          0x01
 #define CS_IRQSTAT      24
 #define CS_IRQ_PI       0x10
+#define CS_IRQ_ALL      0x70            /* PI, CI and TI */
 #define CS_INT          0x01            /* in CS_STATUS */
 
 /* The buffers in RAM and their DVMA addresses through the IOMMU */
@@ -593,7 +594,7 @@ static void test_migrate(void)
  * The codec's INT status bit and I24's PI come with the APC's playback
  * interrupts: Linux ignores an interrupt without INT. Writing I24 clears
  * the flags written as 0 and INT with the last one; writing the status
- * register clears INT. They do not drive the interrupt line: SunOS never
+ * register clears INT and all of I24's flags. They do not drive the interrupt line: SunOS never
  * clears them, and the line follows the APC CSR alone.
  */
 static void test_codec_int(void)
@@ -636,13 +637,17 @@ static void test_codec_int(void)
     g_assert_false(codec_int(qts));
     g_assert_cmphex(codec_read(qts, CS_IRQSTAT), ==, 0);
 
-    /* No next buffer: PMI sets them again; a status write clears INT */
+    /*
+     * No next buffer: PMI sets them again; a status write clears INT and
+     * I24's PI, CI and TI
+     */
     wait_csr(qts, APC_PMI, 300);
     g_assert_true(level_pending(qts, CS_LEVEL));
     g_assert_true(codec_int(qts));
     g_assert_cmphex(codec_read(qts, CS_IRQSTAT) & CS_IRQ_PI, ==, CS_IRQ_PI);
     qtest_writeb(qts, CS_STATUS, 0);
     g_assert_false(codec_int(qts));
+    g_assert_cmphex(codec_read(qts, CS_IRQSTAT) & CS_IRQ_ALL, ==, 0);
     /* the line still follows the APC */
     g_assert_true(level_pending(qts, CS_LEVEL));
     qtest_writel(qts, APC_CSR, APC_PMI | APC_ENABLES);
