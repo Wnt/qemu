@@ -1,0 +1,158 @@
+/*
+ * sun4u: halt the CPU in the idle loop of the guest kernel
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+/*
+ * On a real UltraSPARC-II or -IIi nothing stops the processor: none of
+ * the kernels that run on QEMU's sun4u has a way to do it there. Solaris
+ * and illumos only halt an idle CPU through cpu_halt_cpu(), which only the
+ * SPARC64-VI module provides; NetBSD and Linux only yield to the
+ * hypervisor on sun4v, and OpenBSD's sleep instruction is patched in only
+ * on CPUs with several strands. So an idle guest spins in its idle loop,
+ * and keeps a host core busy for as long as the VM runs.
+ *
+ * The translator recognises the idle loops of the guests below by the
+ * instructions around one call in them (gen_sparc64_idle() in
+ * translate.c), and takes from those instructions where the loop keeps
+ * the word that says that there is work:
+ *
+ *   NetBSD 9 and 11 idle_loop():
+ *       if (!sched_curcpu_runnable_p()) {
+ *           cpu_idle();                       <- here
+ *           if (!sched_curcpu_runnable_p() && !ci->ci_want_resched)
+ *               continue;
+ *       }
+ *     cpu_idle() does nothing on sun4u; the word is ci_want_resched.
+ *
+ *   OpenBSD sched_idle():
+ *       while (spc->spc_whichqs == 0)
+ *           cpu_idle_cycle();                 <- here
+ *     cpu_idle_cycle() does nothing on sun4u; the word is spc_whichqs.
+ *
+ *   Solaris 9 and 10, illumos (Tribblix) idle(), with one CPU:
+ *       while (ncpus == 1) {
+ *           if (CPU->cpu_disp->disp_nrunnable == 0) {
+ *               (*idle_cpu)();                <- here
+ *               continue;
+ *           }
+ *           swtch();
+ *       }
+ *     idle_cpu is generic_idle_cpu(), which just returns, on every sun4u
+ *     CPU module but SPARC64-VI's; the word is disp_nrunnable. Where the
+ *     compiler has overwritten the cpu_disp pointer by the time of the
+ *     call (gcc, Tribblix), the helper follows it again from the CPU
+ *     structure.
+ *
+ * At the call helper_sparc64_idle() halts the CPU when the word is 0,
+ * interrupts are enabled at level 0 and none is pending: the call is
+ * where the kernel would stop the processor if it could. QEMU's sun4u has
+ * one CPU, so only an interrupt handler can then give it work, and the
+ * kernel's clock (%tick or %stick compare) interrupts at least 100 times a
+ * second. The CPU goes on at the call after the next interrupt, so the
+ * guest runs its loop as before and counts its idle time the same way.
+ * The helper reads the word again, as an interrupt may have come since
+ * the loop looked at it.
+ *
+ * As in the sun4m idle loops, the loop spins on for 100 us before the
+ * first halt, as a disk request often completes that soon.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/timer.h"
+#include "hw/core/cpu.h"
+#include "cpu.h"
+#include "accel/tcg/cpu-loop.h"
+#include "accel/tcg/cpu-mmu-index.h"
+#include "accel/tcg/probe.h"
+#include "exec/cpu-common.h"
+#include "exec/helper-proto.h"
+#include "exec/tlb-flags.h"
+#include "trace.h"
+
+/*
+ * Spin on for this long after the loop first found no work. A round that
+ * comes more than SPARC64_IDLE_GAP_NS after the one before means that the
+ * guest left the loop between them.
+ */
+#define SPARC64_IDLE_POLL_NS  (100 * SCALE_US)
+#define SPARC64_IDLE_GAP_NS   (20 * SCALE_US)
+
+static bool sparc64_idle_polled(CPUSPARCState *env)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (now - env->idle_halt_last > SPARC64_IDLE_GAP_NS) {
+        env->idle_halt_since = now;
+    }
+    env->idle_halt_last = now;
+    return now - env->idle_halt_since >= SPARC64_IDLE_POLL_NS;
+}
+
+/*
+ * Read a 4- or 8-byte kernel word that the loop has just loaded; false if
+ * it is not mapped RAM. With one CPU nothing can take the TLB entry away
+ * between the load and here.
+ */
+static bool sparc64_idle_read(CPUSPARCState *env, target_ulong addr,
+                              int size, uint64_t *val)
+{
+    void *host;
+    int flags;
+
+    if (addr & (size - 1)) {
+        return false;
+    }
+    flags = probe_access_flags(env, addr, size, MMU_DATA_LOAD,
+                               cpu_mmu_index(env_cpu(env), false), true,
+                               &host, 0);
+    if ((flags & TLB_INVALID_MASK) || !host) {
+        return false;
+    }
+    *val = size == 8 ? ldq_be_p(host) : ldl_be_p(host);
+    return true;
+}
+
+/*
+ * The guest is at the call in its idle loop (pc) and the 4-byte word at
+ * addr, or with indirect at off past the pointer at addr, says whether
+ * there is work. Halt until the next interrupt when there is none, and go
+ * on at the call then.
+ */
+void HELPER(sparc64_idle)(CPUSPARCState *env, target_ulong pc,
+                          target_ulong addr, target_ulong indirect,
+                          target_ulong off)
+{
+    CPUState *cs = env_cpu(env);
+    uint64_t val;
+
+    /*
+     * Interrupts are enabled at level 0 and nothing is pending: no
+     * interrupt, interrupt vector or soft interrupt
+     */
+    if (!(env->pstate & PS_IE) || env->psrpil || env->tl ||
+        cpu_test_interrupt(cs, CPU_INTERRUPT_HARD) ||
+        (env->ivec_status & 0x20) || env->softint || env->pil_in) {
+        return;
+    }
+    if (indirect) {
+        if (!sparc64_idle_read(env, addr, 8, &val)) {
+            return;
+        }
+        addr = val + off;
+    }
+    if (!sparc64_idle_read(env, addr, 4, &val) || val) {
+        return;
+    }
+    if (!sparc64_idle_polled(env)) {
+        return;
+    }
+
+    trace_sparc64_idle(pc);
+    env->pc = pc;
+    env->npc = pc + 4;
+    cs->halted = 1;
+    cs->exception_index = EXCP_HLT;
+    cpu_loop_exit(cs);
+}

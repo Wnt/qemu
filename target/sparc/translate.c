@@ -195,6 +195,7 @@ typedef struct DisasContext {
     bool supervisor;
 #ifdef TARGET_SPARC64
     bool hypervisor;
+    bool idle_halt;
 #else
     bool fsr_qne;
     bool sunos_idle;
@@ -5852,6 +5853,8 @@ static void sparc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     dc->supervisor = (dc->base.tb->flags & TB_FLAG_SUPER) != 0;
 # ifdef TARGET_SPARC64
     dc->hypervisor = (dc->base.tb->flags & TB_FLAG_HYPER) != 0;
+    dc->idle_halt = cpu_env(cs)->idle_halt && dc->supervisor &&
+                    !(tb_cflags(dc->base.tb) & CF_SINGLE_STEP);
 # else
     dc->fsr_qne = (dc->base.tb->flags & TB_FLAG_FSR_QNE) != 0;
     dc->sunos_idle = cpu_env(cs)->sunos_idle && dc->supervisor &&
@@ -6264,6 +6267,384 @@ static void gen_solaris_idle_mp(DisasContext *dc, CPUSPARCState *env,
 }
 #endif
 
+#if !defined(CONFIG_USER_ONLY) && defined(TARGET_SPARC64)
+/*
+ * The idle loops of sun4u guests, see sparc64_idle.c. Each is recognised
+ * at one call in it by the words around the call, taken from the kernels
+ * as their compilers laid them out; registers, offsets and addresses are
+ * read from the words and checked against each other rather than masked
+ * into a fixed pattern.
+ */
+#define S64_NOP         0x01000000
+#define S64_IDLE_BEFORE 8       /* words read before the call */
+#define S64_IDLE_AFTER  12      /* and after it */
+
+#define S64_RD(w)       extract32(w, 25, 5)
+#define S64_RS1(w)      extract32(w, 14, 5)
+
+/* call disp30 */
+static bool s64_call(uint32_t w, target_ulong pc, target_ulong *target)
+{
+    if (extract32(w, 30, 2) != 1) {
+        return false;
+    }
+    *target = pc + ((target_long)sextract32(w, 0, 30) << 2);
+    return true;
+}
+
+/*
+ * A branch on the integer condition codes (Bicc, or BPcc on %icc or %xcc)
+ * with condition cond; its target.
+ */
+static bool s64_bcc(uint32_t w, target_ulong pc, int cond, target_ulong *t)
+{
+    if (extract32(w, 30, 2) != 0 || extract32(w, 25, 4) != cond) {
+        return false;
+    }
+    switch (extract32(w, 22, 3)) {
+    case 2:                                 /* Bicc */
+        *t = pc + ((target_long)sextract32(w, 0, 22) << 2);
+        return true;
+    case 1:                                 /* BPcc */
+        if (extract32(w, 20, 1)) {          /* only %icc (00) and %xcc (10) */
+            return false;
+        }
+        *t = pc + ((target_long)sextract32(w, 0, 19) << 2);
+        return true;
+    }
+    return false;
+}
+
+/* A branch on register rs1 (BPr) with rcond; its target */
+static bool s64_bpr(uint32_t w, target_ulong pc, int rcond, int rs1,
+                    target_ulong *t)
+{
+    if (extract32(w, 30, 2) != 0 || extract32(w, 22, 3) != 3 ||
+        extract32(w, 28, 1) || extract32(w, 25, 3) != rcond ||
+        S64_RS1(w) != rs1) {
+        return false;
+    }
+    *t = pc + ((target_long)((sextract32(w, 20, 2) << 14) |
+                             extract32(w, 0, 14)) << 2);
+    return true;
+}
+
+#define S64_BNE         9
+#define S64_BE          1
+#define S64_BA          8
+#define S64_RNZ         5       /* brnz */
+
+/* cmp %rs1, 0 (subcc %rs1, 0, %g0) */
+static bool s64_cmp0(uint32_t w, int *rs1)
+{
+    if ((w & 0xfff83fff) != 0x80a02000) {
+        return false;
+    }
+    *rs1 = S64_RS1(w);
+    return true;
+}
+
+/* lduw [%rs1 + simm13], %rd, or [%rs1] */
+static bool s64_lduw(uint32_t w, int *rs1, int32_t *off, int *rd)
+{
+    if (extract32(w, 30, 2) != 3 || extract32(w, 19, 6) != 0) {
+        return false;
+    }
+    if (extract32(w, 13, 1)) {
+        *off = sextract32(w, 0, 13);
+    } else if (extract32(w, 0, 5) == 0) {   /* [%rs1 + %g0] */
+        *off = 0;
+    } else {
+        return false;
+    }
+    *rs1 = S64_RS1(w);
+    *rd = S64_RD(w);
+    return true;
+}
+
+/*
+ * Where the loop keeps the word that says there is work: at %reg + off,
+ * or, when indirect, at off2 past the pointer at %reg + off
+ */
+typedef struct S64IdleWord {
+    int reg;
+    int32_t off;
+    bool indirect;
+    int32_t off2;
+} S64IdleWord;
+
+/*
+ * The test of a function's result before NetBSD's cpu_idle() call:
+ * "cmp %o0, 0; bne out; nop" or "brnz %o0, out; nop" at w[i]. Its length,
+ * or 0, and where it branches.
+ */
+static int s64_netbsd_test(const uint32_t *w, target_ulong pc,
+                           target_ulong *out)
+{
+    int r;
+
+    if (s64_bpr(w[0], pc, S64_RNZ, 8, out) && w[1] == S64_NOP) {
+        return 2;
+    }
+    if (s64_cmp0(w[0], &r) && r == 8 &&
+        s64_bcc(w[1], pc + 4, S64_BNE, out) && w[2] == S64_NOP) {
+        return 3;
+    }
+    return 0;
+}
+
+/*
+ * NetBSD 9 and 11, idle_loop() (w[S64_IDLE_BEFORE] is the call):
+ *
+ *        call  sched_curcpu_runnable_p
+ *         nop
+ *        cmp   %o0, 0; bne out; nop       (or brnz %o0, out; nop)
+ *        call  cpu_idle                   <- here
+ *         nop
+ *        call  sched_curcpu_runnable_p
+ *         nop
+ *        cmp   %o0, 0; bne out; nop       (or brnz %o0, out; nop)
+ *        ld    [%ci + want_resched], %x
+ *        cmp   %x, 0
+ *        be    top
+ *         nop
+ *
+ * The word is ci_want_resched.
+ */
+static bool s64_idle_netbsd(const uint32_t *w, target_ulong pc,
+                            S64IdleWord *iw)
+{
+    const uint32_t *c = w + S64_IDLE_BEFORE;
+    target_ulong r0, r1, out0, out1, top;
+    int n0, n1, i, x, y, ci;
+
+    /* The test before the call, and the call of runnable_p before it */
+    for (n0 = 3; n0 >= 2; n0--) {
+        if (s64_netbsd_test(c - n0, pc - 4 * n0, &out0) == n0) {
+            break;
+        }
+    }
+    if (n0 < 2 || c[-n0 - 1] != S64_NOP ||
+        !s64_call(c[-n0 - 2], pc - 4 * (n0 + 2), &r0)) {
+        return false;
+    }
+    /* nop; call runnable_p; nop; the test */
+    if (c[1] != S64_NOP || !s64_call(c[2], pc + 8, &r1) || r1 != r0 ||
+        c[3] != S64_NOP) {
+        return false;
+    }
+    n1 = s64_netbsd_test(c + 4, pc + 16, &out1);
+    if (!n1 || out1 != out0) {
+        return false;
+    }
+    /* ld [%ci + off], %x; cmp %x, 0; be top; nop */
+    i = 4 + n1;
+    if (!s64_lduw(c[i], &ci, &iw->off, &x) || !s64_cmp0(c[i + 1], &y) ||
+        y != x ||
+        !s64_bcc(c[i + 2], pc + 4 * (i + 2), S64_BE, &top) ||
+        c[i + 3] != S64_NOP || top >= pc || pc - top > 4 * 64) {
+        return false;
+    }
+    /* The calls keep only the local and in registers */
+    if (ci < 16 || ci == x) {
+        return false;
+    }
+    iw->reg = ci;
+    return true;
+}
+
+/*
+ * OpenBSD, sched_idle() (w[S64_IDLE_BEFORE] is the call):
+ *
+ *   top: ld    [%spc + whichqs], %x
+ *        cmp   %x, 0
+ *        bne   out
+ *         nop
+ *        call  cpu_idle_cycle             <- here
+ *         nop
+ *        b     top
+ *         nop
+ *   out:
+ *
+ * The word is spc_whichqs.
+ */
+static bool s64_idle_openbsd(const uint32_t *w, target_ulong pc,
+                             S64IdleWord *iw)
+{
+    const uint32_t *c = w + S64_IDLE_BEFORE;
+    target_ulong t;
+    int spc, x, y;
+
+    if (!s64_lduw(c[-4], &spc, &iw->off, &x) ||
+        !s64_cmp0(c[-3], &y) || y != x ||
+        !s64_bcc(c[-2], pc - 8, S64_BNE, &t) || t != pc + 16 ||
+        c[-1] != S64_NOP || c[1] != S64_NOP ||
+        !s64_bcc(c[2], pc + 8, S64_BA, &t) || t != pc - 16 ||
+        c[3] != S64_NOP) {
+        return false;
+    }
+    if (spc < 16 || spc == x) {
+        return false;
+    }
+    iw->reg = spc;
+    return true;
+}
+
+/* ldx [%rs1 + simm13], %rd, or [%rs1] */
+static bool s64_ldx(uint32_t w, int *rs1, int32_t *off, int *rd)
+{
+    if (extract32(w, 30, 2) != 3 || extract32(w, 19, 6) != 0x0b) {
+        return false;
+    }
+    if (extract32(w, 13, 1)) {
+        *off = sextract32(w, 0, 13);
+    } else if (extract32(w, 0, 5) == 0) {   /* [%rs1 + %g0] */
+        *off = 0;
+    } else {
+        return false;
+    }
+    *rs1 = S64_RS1(w);
+    *rd = S64_RD(w);
+    return true;
+}
+
+/*
+ * Solaris 9 and 10, illumos, idle() with one CPU (w[S64_IDLE_BEFORE] is
+ * the call). Sun's compiler (Solaris 9: disp_t in the CPU structure;
+ * Solaris 10: cpu_disp points to it):
+ *
+ *       [ldx   [%cpu + cpu_disp], %disp]
+ *        ld    [%disp + nrunnable], %x
+ *        cmp   %x, 0
+ *        bne   run
+ *         sethi %hi(idle_cpu), %y
+ *        ldx   [%y + %lo(idle_cpu)], %z
+ *        call  %z                         <- here
+ *         ...
+ *        b     top
+ *
+ * gcc (Tribblix), with the address of idle_cpu kept in a register:
+ *
+ *        ldx   [%cpu + cpu_disp], %disp
+ *        ld    [%disp + nrunnable], %x    (%x may be %disp)
+ *        cmp   %x, 0
+ *        bne   run
+ *         nop
+ *        ldx   [%a], %z
+ *        call  %z                         <- here
+ *         ...
+ *        b     top
+ *
+ * The word is disp_nrunnable: at %disp + nrunnable when nothing after
+ * the load writes %disp, else at nrunnable past the pointer at %cpu +
+ * cpu_disp.
+ */
+static bool s64_idle_solaris(const uint32_t *w, target_ulong pc,
+                             S64IdleWord *iw)
+{
+    const uint32_t *c = w + S64_IDLE_BEFORE;
+    target_ulong t;
+    int disp, x, x2, y = -1, a, z, cpu, d2;
+    int32_t off, off2;
+
+    if (extract32(c[0], 30, 2) != 2 ||
+        !s64_lduw(c[-5], &disp, &off, &x) ||
+        !s64_cmp0(c[-4], &x2) || x2 != x ||
+        !s64_bcc(c[-3], pc - 12, S64_BNE, &t) || t <= pc + 4 ||
+        !s64_ldx(c[-1], &a, &off2, &z) || S64_RS1(c[0]) != z ||
+        !s64_bcc(c[2], pc + 8, S64_BA, &t)) {
+        return false;
+    }
+    /* The delay slot: sethi %hi(idle_cpu), %y for the ldx, or a nop */
+    if (extract32(c[-2], 22, 10) == (extract32(c[-2], 25, 5) << 3 | 4) &&
+        c[-2] != S64_NOP) {
+        y = S64_RD(c[-2]);
+        if (a != y) {
+            return false;
+        }
+    } else if (c[-2] != S64_NOP) {
+        return false;
+    }
+
+    if (disp != 0 && disp != x && disp != y && disp != z) {
+        /* Nothing between the load and the call writes %disp */
+        iw->reg = disp;
+        iw->off = off;
+        return true;
+    }
+    /* ldx [%cpu + cpu_disp], %disp, and nothing after writes %cpu */
+    if (!s64_ldx(c[-6], &cpu, &off2, &d2) || d2 != disp || cpu == 0 ||
+        cpu == disp || cpu == x || cpu == y || cpu == z) {
+        return false;
+    }
+    iw->reg = cpu;
+    iw->off = off2;
+    iw->indirect = true;
+    iw->off2 = off;
+    return true;
+}
+
+typedef struct Sparc64IdleLoop {
+    const char *kernel;
+    bool (*match)(const uint32_t *w, target_ulong pc, S64IdleWord *iw);
+} Sparc64IdleLoop;
+
+static const Sparc64IdleLoop sparc64_idle_loops[] = {
+    { "NetBSD", s64_idle_netbsd },
+    { "OpenBSD", s64_idle_openbsd },
+    { "Solaris", s64_idle_solaris },
+};
+
+/*
+ * At a call (disp30 or through a register), if it is the call in the idle
+ * loop of a known kernel, let helper_sparc64_idle() halt the CPU there
+ */
+static void gen_sparc64_idle(DisasContext *dc, CPUSPARCState *env,
+                             uint32_t insn)
+{
+    target_ulong start = dc->pc - 4 * S64_IDLE_BEFORE;
+    uint32_t w[S64_IDLE_BEFORE + 1 + S64_IDLE_AFTER];
+    int k, i;
+    TCGv addr;
+
+    /* The call is not in a delay slot */
+    if (dc->npc != dc->pc + 4) {
+        return;
+    }
+    /* Off RAM, translator_ldl_end() would record these words as code */
+    if (tb_page_addr0(dc->base.tb) == -1 ||
+        !translator_is_same_page(&dc->base, start) ||
+        !translator_is_same_page(&dc->base, start + 4 * (ARRAY_SIZE(w) - 1))) {
+        return;
+    }
+    for (i = 0; i < ARRAY_SIZE(w); i++) {
+        w[i] = i == S64_IDLE_BEFORE ? insn :
+               translator_ldl_end(env, &dc->base, start + 4 * i, MO_BE);
+    }
+
+    for (k = 0; k < ARRAY_SIZE(sparc64_idle_loops); k++) {
+        const Sparc64IdleLoop *l = &sparc64_idle_loops[k];
+        S64IdleWord iw = { 0 };
+
+        if (!l->match(w, dc->pc, &iw)) {
+            continue;
+        }
+
+        trace_sparc64_idle_match(l->kernel, dc->pc, iw.reg, iw.off,
+                                 iw.indirect ? iw.off2 : -1);
+
+        /* The helper reads the clock */
+        translator_io_start(&dc->base);
+        addr = tcg_temp_new();
+        tcg_gen_addi_tl(addr, gen_load_gpr(dc, iw.reg), iw.off);
+        gen_helper_sparc64_idle(tcg_env, tcg_constant_tl(dc->pc), addr,
+                                tcg_constant_tl(iw.indirect),
+                                tcg_constant_tl(iw.off2));
+        return;
+    }
+}
+#endif
+
 static void sparc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
 {
     DisasContext *dc = container_of(dcbase, DisasContext, base);
@@ -6282,6 +6663,14 @@ static void sparc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     if ((insn & SOLARIS_CALL_DISP_MASK) == SOLARIS_CALL_DISP &&
         dc->solaris_idle_mp) {
         gen_solaris_idle_mp(dc, cpu_env(cs), insn);
+    }
+#endif
+#if !defined(CONFIG_USER_ONLY) && defined(TARGET_SPARC64)
+    /* call disp30, or call %rs1 (jmpl %rs1 + %g0 or + 0, %o7) */
+    if (dc->idle_halt && (extract32(insn, 30, 2) == 1 ||
+                          (insn & 0xfff83fff) == 0x9fc00000 ||
+                          (insn & 0xfff83fff) == 0x9fc02000)) {
+        gen_sparc64_idle(dc, cpu_env(cs), insn);
     }
 #endif
 

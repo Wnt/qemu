@@ -558,6 +558,12 @@ struct CPUArchState {
     /* Interrupt vector registers */
     uint64_t ivec_status;
     uint64_t ivec_data[3];
+#if !defined(CONFIG_USER_ONLY)
+    /* Halt in the idle loop of a sun4u guest, see sparc64_idle.c */
+    bool idle_halt;
+    int64_t idle_halt_since;    /* when the loop first found no work */
+    int64_t idle_halt_last;     /* when the loop last found no work */
+#endif
     uint32_t softint;
 #define SOFTINT_TIMER   1
 #define SOFTINT_STIMER  (1 << 16)
