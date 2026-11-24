@@ -59,6 +59,14 @@
  * and a process in AUDIO_DRAIN (SimCity's audiomixer) sleeps for ever.
  * Taking a short buffer ahead would raise both at once.
  *
+ * The codec's own interrupt flags, INT in the status register and PI in
+ * I24, are set with the APC's playback interrupts (PI and PMI), not by
+ * the codec's playback counter (I14/I15, IEN in I10), which is not
+ * modelled. Linux reads INT before it looks at the APC CSR and ignores
+ * the interrupt without it; it clears the flags by writing I24. SunOS
+ * and Solaris never clear them, so they do not drive the interrupt
+ * line, which follows the APC CSR only.
+ *
  * Capture is not done: its registers keep what is written, and the
  * capture pipe always reads as empty.
  */
@@ -129,9 +137,13 @@
 #define CS_PFMT     8       /* playback format and rate */
 #define CS_ICONF    9       /* interface configuration */
 #define CS_MODE     12      /* mode and ID */
+#define CS_IRQSTAT  24      /* alternate feature status: PI, CI, TI */
 #define CS_DAC_MUTE 0x80
 #define CS_PEN      0x01    /* playback on (in CS_ICONF) */
 #define CS_MODE2    0x40
+#define CS_IRQ_PI   0x10    /* playback interrupt (in CS_IRQSTAT) */
+#define CS_IRQ_ALL  0x70    /* PI, CI and TI */
+#define CS_INT      0x01    /* an interrupt flag is set (in CS_STATUS) */
 
 /* Playback formats, bits 7-5 of CS_PFMT */
 #define CS_FMT_U8       0
@@ -252,6 +264,13 @@ static uint64_t cs_play_rate(CSState *s)
     return s->play_freq / (s->play_fmt == CS_FMT_ADPCM ? 2 : 1);
 }
 
+/* The codec's flags for an APC playback interrupt; see the top */
+static void cs_codec_play_irq(CSState *s)
+{
+    s->dregs[CS_IRQSTAT] |= CS_IRQ_PI;
+    s->regs[CS_STATUS] |= CS_INT;
+}
+
 /* Raise the PI and PMI that are due, and set the timer for the others */
 static void cs_play_irqs(CSState *s)
 {
@@ -265,6 +284,7 @@ static void cs_play_irqs(CSState *s)
         if (s->pi_at >= 0) {
             if (now >= s->pi_at) {
                 s->regs[CS_CSR] |= APC_PI;
+                cs_codec_play_irq(s);
                 s->pi_at = -1;
             } else {
                 next = s->pi_at;
@@ -278,6 +298,7 @@ static void cs_play_irqs(CSState *s)
         if (s->pmi_at >= 0 && !pi_pending && !s->play_next) {
             if (now >= s->pmi_at) {
                 s->regs[CS_CSR] |= APC_PMI;
+                cs_codec_play_irq(s);
                 s->pmi_at = -1;
                 trace_cs4231_play_empty();
             } else {
@@ -661,12 +682,21 @@ static void cs_mem_write(void *opaque, hwaddr addr,
             s->dregs[CS_RAP(s)] = val;
             cs_play_update(s);
             break;
+        case CS_IRQSTAT:
+            /* 0s clear the flags; INT goes when none is left */
+            s->dregs[CS_IRQSTAT] &= val;
+            if (!(s->dregs[CS_IRQSTAT] & CS_IRQ_ALL)) {
+                s->regs[CS_STATUS] &= ~CS_INT;
+            }
+            break;
         default:
             s->dregs[CS_RAP(s)] = val;
             break;
         }
         break;
-    case CS_STATUS: // Read only
+    case CS_STATUS:
+        /* a write clears INT; the other bits are read only */
+        s->regs[CS_STATUS] &= ~CS_INT;
         break;
     case CS_CSR:
         csr = s->regs[CS_CSR];
