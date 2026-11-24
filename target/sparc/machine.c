@@ -201,6 +201,26 @@ static const VMStateDescription vmstate_fq = {
     },
 };
 
+static bool fp_pending_needed(void *opaque)
+{
+    SPARCCPU *cpu = opaque;
+    return cpu->env.fp_pending;
+}
+
+/* fp_exception_pending: the FQ is filled while qne is still 0. */
+static const VMStateDescription vmstate_fp_pending = {
+    .name = "cpu/fp_pending",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = fp_pending_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(env.fp_pending, SPARCCPU),
+        VMSTATE_UINT32(env.fq.s.addr, SPARCCPU),
+        VMSTATE_UINT32(env.fq.s.insn, SPARCCPU),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 /*
  * A CPU halted in the multiprocessor idle loop of Solaris waits for a kick
  * or a timer that the destination doesn't have: wake it there, it looks
@@ -364,6 +384,7 @@ const VMStateDescription vmstate_sparc_cpu = {
 #ifndef TARGET_SPARC64
     .subsections = (const VMStateDescription * const []) {
         &vmstate_fq,
+        &vmstate_fp_pending,
         &vmstate_solaris_idle_mp,
         NULL
     },

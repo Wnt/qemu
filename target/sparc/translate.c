@@ -197,6 +197,7 @@ typedef struct DisasContext {
     bool hypervisor;
 #else
     bool fsr_qne;
+    bool fp_pending;
     bool sunos_idle;
     bool solaris_idle;
     bool solaris_idle_mp;
@@ -1504,8 +1505,35 @@ static bool gen_trap_ifnofpu(DisasContext *dc)
     return false;
 }
 
+/*
+ * In fp_exception_pending state, any floating-point instruction (FPop,
+ * FBfcc, floating-point load or store including STFSR and STDFQ) takes
+ * the deferred fp_exception trap.  addr and align are for the alignment
+ * check of a load or store, which has the higher trap priority.  That
+ * check follows V8: a doubleword access must be 8-byte aligned (the
+ * accesses themselves only check 4 bytes, MO_ALIGN_4).
+ */
+static bool gen_trap_iffppending(DisasContext *dc, TCGv addr, int align)
+{
+#if !defined(TARGET_SPARC64) && !defined(CONFIG_USER_ONLY)
+    if (dc->fp_pending) {
+        finishing_insn(dc);
+        save_state(dc);
+        gen_helper_fp_deferred_trap(tcg_env,
+                                    addr ? addr : tcg_constant_tl(0),
+                                    tcg_constant_i32(align));
+        dc->base.is_jmp = DISAS_NORETURN;
+        return true;
+    }
+#endif
+    return false;
+}
+
 static bool gen_trap_iffpexception(DisasContext *dc)
 {
+    if (gen_trap_iffppending(dc, NULL, 0)) {
+        return true;
+    }
 #if !defined(TARGET_SPARC64) && !defined(CONFIG_USER_ONLY)
     /*
      * There are 3 states for the sparc32 fpu:
@@ -1519,10 +1547,10 @@ static bool gen_trap_iffpexception(DisasContext *dc)
      * return to fp_exception_pending state, set FSR.FTT to sequence_error,
      * and the insn will not be entered into the FQ.
      *
-     * In QEMU, we do not model the fp_exception_pending state and
-     * instead populate FQ and raise the exception immediately.
-     * But we can still honor fp_exception state by noticing when
-     * the FQ is not empty.
+     * In QEMU, an IEEE 754 exception enters fp_exception_pending
+     * (gen_trap_iffppending above).  Other exceptions populate FQ and
+     * raise the exception immediately.  fp_exception state is noticed
+     * by the FQ not being empty.
      */
     if (dc->fsr_qne) {
         gen_op_fpexception_im(dc, FSR_FTT_SEQ_ERROR);
@@ -4642,7 +4670,9 @@ static bool do_ld_fpr(DisasContext *dc, arg_r_r_ri_asi *a, MemOp sz)
     if (addr == NULL) {
         return false;
     }
-    if (gen_trap_if_nofpu_fpexception(dc)) {
+    if (gen_trap_ifnofpu(dc) ||
+        gen_trap_iffppending(dc, addr, memop_size(sz) - 1) ||
+        gen_trap_iffpexception(dc)) {
         return true;
     }
     if (sz == MO_128 && gen_trap_float128(dc)) {
@@ -4670,8 +4700,12 @@ static bool do_st_fpr(DisasContext *dc, arg_r_r_ri_asi *a, MemOp sz)
     if (addr == NULL) {
         return false;
     }
-    /* Store insns are ok in fp_exception_pending state. */
-    if (gen_trap_ifnofpu(dc)) {
+    /*
+     * Store insns are ok in fp_exception state, but take the trap in
+     * fp_exception_pending.
+     */
+    if (gen_trap_ifnofpu(dc) ||
+        gen_trap_iffppending(dc, addr, memop_size(sz) - 1)) {
         return true;
     }
     if (sz == MO_128 && gen_trap_float128(dc)) {
@@ -4705,7 +4739,7 @@ static bool trans_STDFQ(DisasContext *dc, arg_STDFQ *a)
         return raise_priv(dc);
     }
 #if !defined(TARGET_SPARC64) && !defined(CONFIG_USER_ONLY)
-    if (gen_trap_ifnofpu(dc)) {
+    if (gen_trap_ifnofpu(dc) || gen_trap_iffppending(dc, addr, 7)) {
         return true;
     }
     if (!dc->fsr_qne) {
@@ -4752,7 +4786,8 @@ static bool trans_LDFSR(DisasContext *dc, arg_r_r_ri *a)
     if (addr == NULL) {
         return false;
     }
-    if (gen_trap_if_nofpu_fpexception(dc)) {
+    if (gen_trap_ifnofpu(dc) || gen_trap_iffppending(dc, addr, 3) ||
+        gen_trap_iffpexception(dc)) {
         return true;
     }
 
@@ -4813,8 +4848,9 @@ static bool do_stfsr(DisasContext *dc, arg_r_r_ri *a, MemOp mop)
     if (addr == NULL) {
         return false;
     }
-    /* Store insns are ok in fp_exception_pending state. */
-    if (gen_trap_ifnofpu(dc)) {
+    /* Ok in fp_exception state, but takes the trap in _pending. */
+    if (gen_trap_ifnofpu(dc) ||
+        gen_trap_iffppending(dc, addr, memop_size(mop) - 1)) {
         return true;
     }
 
@@ -5854,6 +5890,7 @@ static void sparc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     dc->hypervisor = (dc->base.tb->flags & TB_FLAG_HYPER) != 0;
 # else
     dc->fsr_qne = (dc->base.tb->flags & TB_FLAG_FSR_QNE) != 0;
+    dc->fp_pending = (dc->base.tb->flags & TB_FLAG_FP_PENDING) != 0;
     dc->sunos_idle = cpu_env(cs)->sunos_idle && dc->supervisor &&
                      !(tb_cflags(dc->base.tb) & CF_SINGLE_STEP);
     dc->solaris_idle = cpu_env(cs)->solaris_idle && dc->supervisor &&

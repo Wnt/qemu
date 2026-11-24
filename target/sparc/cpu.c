@@ -754,6 +754,9 @@ static TCGTBCPUState sparc_get_tb_cpu_state(CPUState *cs)
     if (env->fsr_qne) {
         flags |= TB_FLAG_FSR_QNE;
     }
+    if (env->fp_pending) {
+        flags |= TB_FLAG_FP_PENDING;
+    }
 #endif /* !CONFIG_USER_ONLY */
 #endif /* TARGET_SPARC64 */
 

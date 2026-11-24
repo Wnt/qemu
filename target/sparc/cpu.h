@@ -446,6 +446,14 @@ struct CPUArchState {
      * packaged into the double-word with which it is stored.
      */
     uint32_t fsr_qne;                /* qne */
+    /*
+     * fp_exception_pending state: an FPop raised an enabled IEEE 754
+     * exception.  fq already holds it; the next floating-point
+     * instruction takes the fp_exception trap.
+     */
+    uint32_t fp_pending;
+    /* The fp_exception being raised is that deferred trap. */
+    uint32_t fp_deferred_trap;
     union {
         uint64_t d;
         struct {
@@ -781,6 +789,7 @@ trap_state* cpu_tsptr(CPUSPARCState* env);
 #define TB_FLAG_SUPER        (1 << 6)
 #define TB_FLAG_HYPER        (1 << 7)
 #define TB_FLAG_FSR_QNE      (1 << 8)
+#define TB_FLAG_FP_PENDING   (1 << 9)
 #define TB_FLAG_ASI_SHIFT    24
 
 static inline bool tb_fpu_enabled(int tb_flags)
