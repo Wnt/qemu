@@ -2,15 +2,21 @@
  * QTest: halting the CPU in the idle loop of a guest kernel on sun4u
  *
  * A boot PROM runs a loop laid out as the idle loop of NetBSD, OpenBSD,
- * Solaris 10 or Tribblix (illumos built with gcc) on sun4u, and counts
- * its rounds in RAM in the function the loop calls. With the word that
- * says there is work at 0, interrupts enabled at level 0 and none
- * pending, QEMU halts the CPU at that call; with no interrupt to come,
- * the count stops. It must keep going with idle-halt=off, with work,
- * with interrupts disabled and at interrupt level 15. With a tick
+ * Solaris 10, Tribblix (illumos built with gcc) or Solaris 7 and 8 on sun4u,
+ * and counts its rounds in RAM in the function the loop calls. With the
+ * word that says there is work at 0, interrupts enabled at level 0 and
+ * none pending, QEMU halts the CPU at that call; with no interrupt to
+ * come, the count stops. It must keep going with idle-halt=off, with
+ * work, with interrupts disabled and at interrupt level 15. With a tick
  * interrupt every millisecond, each tick must wake the CPU, its handler
  * must run and the loop must go on after it, with far fewer rounds than
  * with idle-halt=off.
+ *
+ * Linux's arch_cpu_idle() (as Linux 7.3, 6.1 and 7.0 lay it out) is
+ * called with interrupts disabled at level 14: the CPU must halt there,
+ * not with need_resched() set, interrupts enabled or at level 15, and
+ * the tick must wake it at level 14 and be taken when the loop enables
+ * interrupts.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -32,6 +38,9 @@
 #define RAM_NRUNNABLE   0x824ULL        /* disp_t at RAM_WORD, + 0x24 */
 #define RAM_CPU         0x840ULL        /* cpu_disp at + 0 */
 #define RAM_IDLE_CPU    0x848ULL
+#define RAM_TI          0x860ULL        /* Linux's thread_info: %g6 */
+#define RAM_TI_FLAGS    0x868ULL        /* its flags, TIF_NEED_RESCHED 8 */
+#define RAM_TLB_TYPE    0x870ULL        /* Linux's tlb_type: 1, spitfire */
 
 /* PROM: reset at + 0x20, code at + 0x400, trap table at + 0x8000 */
 #define PROM_BASE_HI    0x1fff0000      /* << 12 = 0x1fff0000000 */
@@ -44,7 +53,9 @@
 
 #define NOP             0x01000000
 
-enum { NETBSD, OPENBSD, SOLARIS, TRIBBLIX };
+enum { NETBSD, OPENBSD, SOLARIS, TRIBBLIX, SOLARIS7, LINUX73, LINUX61, LINUX70 };
+
+#define IS_LINUX(k)     ((k) >= LINUX73)
 
 static uint32_t call_to(int from, int to)
 {
@@ -62,6 +73,18 @@ static uint32_t bpcc_xcc_to(int cond, int from, int to)
 {
     return (cond << 25) | (1 << 22) | (2 << 20) | (1 << 19) |
            ((to - from) & 0x7ffff);
+}
+
+/* BPcc on %icc with cond, predicted not taken */
+static uint32_t bpcc_icc_to(int cond, int from, int to)
+{
+    return (cond << 25) | (1 << 22) | ((to - from) & 0x7ffff);
+}
+
+/* BPcc on %xcc with cond, predicted not taken */
+static uint32_t bpcc_xcc_pn_to(int cond, int from, int to)
+{
+    return (cond << 25) | (1 << 22) | (2 << 20) | ((to - from) & 0x7ffff);
 }
 
 /* brnz %o0 */
@@ -90,10 +113,118 @@ typedef struct IdleCase {
 #define PS_PEF_PRIV_IE  0x16
 #define PS_PEF_PRIV     0x14
 
-/* Lay the loop of kernel k out at LOOP; returns its length */
-static int write_loop(uint32_t *p, int k)
+/*
+ * The sun4v branch of Linux's arch_cpu_idle() at p[0], from word index
+ * at; never taken here (tlb_type is 1). Returns its length.
+ */
+static int write_linux_sun4v(uint32_t *p, int at, bool pil14)
 {
     int n = 0;
+
+    p[n++] = 0x91902000;                /* wrpr %g0, 0, %pil */
+    p[n++] = 0x83518000;                /* rdpr %pstate, %g1 */
+    p[n++] = 0x82286002;                /* andn %g1, 2, %g1 */
+    p[n++] = 0x8d904000;                /* wrpr %g1, %pstate */
+    p[n++] = 0xc259a008;                /* ldx [%g6 + 8], %g1 */
+    p[n++] = 0x80886008;                /* btst 8, %g1 */
+    p[n] = bpcc_xcc_pn_to(BNE, at + n, at + n + 4); n++;
+    p[n++] = NOP;
+    p[n] = call_to(at + n, FUNC + 3); n++;      /* sun4v_cpu_yield */
+    p[n++] = NOP;
+    p[n++] = 0x83518000;                /* rdpr %pstate, %g1 */
+    p[n++] = 0x82106002;                /* or %g1, 2, %g1 */
+    p[n++] = 0x8d904000;                /* wrpr %g1, %pstate */
+    if (pil14) {
+        p[n++] = 0x9190200e;            /* wrpr %g0, 14, %pil */
+    }
+    p[n++] = 0x81cfe008;                /* return %i7 + 8 */
+    p[n++] = NOP;
+    return n;
+}
+
+/*
+ * Linux's idle loop at LOOP: interrupts disabled at pil (14, as
+ * local_irq_disable() does), arch_cpu_idle() at ACI, interrupts enabled
+ * (the tick is taken here). arch_cpu_idle() calls FUNC on sun4u, which
+ * counts the round; FUNC + 3 stands in for touch_softlockup_watchdog()
+ * and sun4v_cpu_yield().
+ */
+static int write_linux(uint32_t *p, int k, uint32_t pil)
+{
+    const int aci = 8;                  /* arch_cpu_idle() at LOOP + 8 */
+    uint32_t *a = p + aci;
+    int at = LOOP + aci;
+    int n = 0, t;
+
+    p[n++] = 0x91902000 | pil;          /* top: wrpr %g0, pil, %pil */
+    p[n] = call_to(LOOP + n, at); n++;
+    p[n++] = NOP;
+    p[n++] = 0x91902000;                /* wrpr %g0, 0, %pil */
+    p[n] = bcc_to(BA, LOOP + n, LOOP); n++;
+    p[n++] = NOP;
+
+    n = 0;
+    a[n++] = 0x9de3bf50;                /* save %sp, -176, %sp */
+    a[n++] = 0x03000002;                /* sethi %hi(0x800), %g1 */
+    a[n++] = 0xc2006070;                /* ld [%g1 + 0x70], %g1 tlb_type */
+    a[n++] = 0x80a06003;                /* cmp %g1, 3 (hypervisor) */
+    switch (k) {
+    case LINUX73:
+        /* be sun4v; nop; call arch_touch_nmi_watchdog; restore */
+        a[n] = bpcc_icc_to(BE, at + n, at + n + 4); n++;
+        a[n++] = NOP;
+        a[n] = call_to(at + n, FUNC); n++;
+        a[n++] = 0x81e80000;            /* restore */
+        n += write_linux_sun4v(a + n, at + n, true);
+        break;
+    case LINUX61:
+        /*
+         * be,pn sun4v; nop; call arch_touch_nmi_watchdog; nop;
+         * call touch_softlockup_watchdog; nop; enable interrupts; return
+         */
+        t = n;
+        n += 2;
+        a[n] = call_to(at + n, FUNC); n++;
+        a[n++] = NOP;
+        a[n] = call_to(at + n, FUNC + 3); n++;
+        a[n++] = NOP;
+        a[n++] = 0x91902000;            /* wrpr %g0, 0, %pil */
+        a[n++] = 0x81cfe008;            /* return %i7 + 8 */
+        a[n++] = NOP;
+        a[t] = bpcc_icc_to(BE, at + t, at + n);
+        a[t + 1] = NOP;
+        n += write_linux_sun4v(a + n, at + n, false);
+        break;
+    case LINUX70:
+        /*
+         * bne,pn sun4u; nop; the sun4v branch; sun4u: call
+         * arch_touch_nmi_watchdog; nop; call touch_softlockup_watchdog;
+         * nop; return
+         */
+        t = n;
+        n += 2;
+        n += write_linux_sun4v(a + n, at + n, true);
+        a[t] = bpcc_icc_to(BNE, at + t, at + n);
+        a[t + 1] = NOP;
+        a[n] = call_to(at + n, FUNC); n++;
+        a[n++] = NOP;
+        a[n] = call_to(at + n, FUNC + 3); n++;
+        a[n++] = NOP;
+        a[n++] = 0x81cfe008;            /* return %i7 + 8 */
+        a[n++] = NOP;
+        break;
+    }
+    return aci + n;
+}
+
+/* Lay the loop of kernel k out at LOOP; returns its length */
+static int write_loop(uint32_t *p, int k, uint32_t pil)
+{
+    int n = 0;
+
+    if (IS_LINUX(k)) {
+        return write_linux(p, k, pil);
+    }
 
     switch (k) {
     case NETBSD:
@@ -159,6 +290,25 @@ static int write_loop(uint32_t *p, int k)
         p[n] = bpcc_xcc_to(BA, LOOP + n, LOOP); n++;    /* ba,pt %xcc */
         p[n++] = NOP;
         break;
+    case SOLARIS7:
+        /*
+         * Solaris 7 and 8 idle(): disp_nrunnable at %l4 + 0x24 in the CPU
+         * structure; with work, swtch() (FUNC) counts the round
+         */
+        p[n++] = 0xc8052024;            /* top: ld [%l4 + 0x24], %g4 */
+        p[n++] = 0x80a12000;            /* cmp %g4, 0 */
+        p[n] = bpcc_icc_to(BE, LOOP + n, LOOP + 8); n++;    /* be,pn */
+        p[n++] = 0x09000002;            /*  sethi %hi(0x800), %g4 */
+        p[n] = call_to(LOOP + n, FUNC); n++;         /* swtch */
+        p[n++] = NOP;
+        p[n] = bcc_to(BA, LOOP + n, LOOP); n++;
+        p[n++] = NOP;
+        p[n++] = 0xe0592048;            /* idle: ldx [%g4 + 0x48], %l0 */
+        p[n++] = 0x9fc40000;            /* call %l0 */
+        p[n++] = NOP;
+        p[n] = bcc_to(BA, LOOP + n, LOOP); n++;
+        p[n++] = NOP;
+        break;
     }
     /* out: the loop found work; count the round and go round again */
     p[n] = call_to(LOOP + n, FUNC); n++;
@@ -203,6 +353,15 @@ static char *write_prom(int k, const IdleCase *t)
     code[n++] = 0xa6102840;                         /* mov 0x840, %l3 */
     code[n++] = 0xa2102848;                         /* mov 0x848, %l1 */
     code[n++] = 0xaa102001;                         /* mov 1, %l5 */
+    /* Linux: thread_info flags, tlb_type; register windows */
+    code[n++] = 0x8f292003;                         /* sll %g4, 3, %g7 */
+    code[n++] = 0xce702868;                         /* stx %g7, [0x868] */
+    code[n++] = 0x8e102001;                         /* mov 1, %g7 */
+    code[n++] = 0xce202870;                         /* st %g7, [0x870] */
+    code[n++] = 0x95902006;                         /* wrpr %g0, 6, %cansave */
+    code[n++] = 0x97902000;                         /* wrpr %g0, 0, %canrestore */
+    code[n++] = 0x9b902000;                         /* wrpr %g0, 0, %otherwin */
+    code[n++] = 0x99902007;                         /* wrpr %g0, 7, %cleanwin */
     if (t->tick) {
         for (i = 0; i < ARRAY_SIZE(arm_tick); i++) {
             code[n++] = arm_tick[i];
@@ -210,14 +369,15 @@ static char *write_prom(int k, const IdleCase *t)
     }
     code[n++] = 0x8f902000;                         /* wrpr %g0, 0, %tl */
     code[n++] = 0x91902000 | t->pil;                /* wrpr %g0, pil, %pil */
+    /* Then %g6 (thread_info) in the normal globals, with PSTATE.AG off */
     code[n++] = 0x8d902000 | t->pstate;             /* wrpr .., %pstate */
     code[n] = bcc_to(BA, CODE + n, LOOP); n++;
-    code[n++] = NOP;
+    code[n++] = 0x8c102860;                         /*  mov 0x860, %g6 */
     for (i = 0; i < n; i++) {
         be[CODE + i] = code[i];
     }
 
-    n = write_loop(be + LOOP, k);
+    n = write_loop(be + LOOP, k, t->pil);
     g_assert_cmpint(LOOP + n, <=, FUNC);
 
     /* FUNC: count the round; FUNC + 3: return 0 (runnable_p) */
@@ -315,7 +475,8 @@ static void test_idle(const void *data)
 int main(int argc, char **argv)
 {
     static const char *const kernels[] = {
-        "netbsd", "openbsd", "solaris", "tribblix"
+        "netbsd", "openbsd", "solaris", "tribblix", "solaris7",
+        "linux-7.3", "linux-6.1", "linux-7.0"
     };
     static const IdleCase cases[] = {
         { "idle", "sun4u", 0, PS_PEF_PRIV_IE, 0, false, true },
@@ -325,20 +486,38 @@ int main(int argc, char **argv)
         { "pil15", "sun4u", 0, PS_PEF_PRIV_IE, 15, false, false },
         { "tick", "sun4u", 0, PS_PEF_PRIV_IE, 0, true, true },
     };
-    static IdleTest tests[ARRAY_SIZE(kernels) * ARRAY_SIZE(cases)];
-    int k, i;
+    /*
+     * Linux: pil is what the idle loop disables interrupts to (14); work
+     * is TIF_NEED_RESCHED. The loop must not halt with interrupts enabled
+     * (pil 0) or at pil 15. With the tick, the tick wakes the CPU at pil
+     * 14 and is taken when the loop enables interrupts.
+     */
+    static const IdleCase linux_cases[] = {
+        { "idle", "sun4u", 0, PS_PEF_PRIV_IE, 14, false, true },
+        { "off", "sun4u,idle-halt=off", 0, PS_PEF_PRIV_IE, 14, false, false },
+        { "work", "sun4u", 1, PS_PEF_PRIV_IE, 14, false, false },
+        { "noint", "sun4u", 0, PS_PEF_PRIV, 14, false, false },
+        { "pil0", "sun4u", 0, PS_PEF_PRIV_IE, 0, false, false },
+        { "pil15", "sun4u", 0, PS_PEF_PRIV_IE, 15, false, false },
+        { "tick", "sun4u", 0, PS_PEF_PRIV_IE, 14, true, true },
+    };
+    static IdleTest tests[ARRAY_SIZE(kernels) * ARRAY_SIZE(linux_cases)];
+    int k, i, n = 0;
 
     g_test_init(&argc, &argv, NULL);
 
     if (qtest_has_accel("tcg")) {
         for (k = 0; k < ARRAY_SIZE(kernels); k++) {
-            for (i = 0; i < ARRAY_SIZE(cases); i++) {
-                IdleTest *t = &tests[k * ARRAY_SIZE(cases) + i];
+            const IdleCase *c = IS_LINUX(k) ? linux_cases : cases;
+            int nc = IS_LINUX(k) ? ARRAY_SIZE(linux_cases) : ARRAY_SIZE(cases);
+
+            for (i = 0; i < nc; i++) {
+                IdleTest *t = &tests[n++];
                 g_autofree char *name = g_strdup_printf("sun4u-idle/%s/%s",
                                                         kernels[k],
-                                                        cases[i].name);
+                                                        c[i].name);
                 t->kernel = k;
-                t->c = &cases[i];
+                t->c = &c[i];
                 qtest_add_data_func(name, t, test_idle);
             }
         }
