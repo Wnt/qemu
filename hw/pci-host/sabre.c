@@ -308,7 +308,14 @@ static void pci_sabre_set_irq(void *opaque, int irq_num, int level)
     if (irq_num < 32) {
         if (level) {
             s->pci_irq_in |= 1ULL << irq_num;
-            if (s->pci_irq_map[irq_num >> 2] & PBM_PCI_IMR_ENABLED) {
+            /*
+             * One request at a time, as for the OBIO interrupts: replacing
+             * a request the guest hasn't cleared yet loses one of the two.
+             * A pending interrupt is requested when the guest clears the
+             * current one (sabre_check_irqs()).
+             */
+            if ((s->irq_request == NO_IRQ_REQUEST)
+                && (s->pci_irq_map[irq_num >> 2] & PBM_PCI_IMR_ENABLED)) {
                 sabre_set_request(s, irq_num);
             }
         } else {
