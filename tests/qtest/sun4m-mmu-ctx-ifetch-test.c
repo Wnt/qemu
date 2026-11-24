@@ -59,7 +59,7 @@ static char *write_prom(bool traps_on)
         0x01000000,             /* nop */
         0x01000000,             /* nop */
         0x01000000,             /* nop */
-        0xd4800080,             /* lda   [%g0] 4, %o2        MMU control register */
+        0x94102000,             /* mov   0, %o2              boot mode off */
         0x9412a001,             /* or    %o2, 1, %o2         MMU on */
         0xd4a00080,             /* sta   %o2, [%g0] 4 */
         0x07004004,             /* sethi %hi(0x01001000), %g3 */

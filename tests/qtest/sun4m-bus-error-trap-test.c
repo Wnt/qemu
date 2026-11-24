@@ -82,7 +82,7 @@ static char *write_prom(const TestCase *t)
         0x81902000,             /* wr    %g0, 0, %wim */
         0x81882f80,             /* wr    %g0, 0xf80, %psr    S, PIL 15 */
         NOP, NOP, NOP,
-        0xd4800080,             /* lda   [%g0] 4, %o2        MMU control register */
+        0x94102000,             /* mov   0, %o2              boot mode off */
         0x9412a001,             /* or    %o2, 1, %o2         MMU on */
         0xd4a00080,             /* sta   %o2, [%g0] 4 */
         0x81882fa0,             /* wr    %g0, 0xfa0, %psr    traps on */
