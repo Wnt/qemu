@@ -353,6 +353,14 @@ static void sabre_reset(DeviceState *d)
     s->irq_request = NO_IRQ_REQUEST;
     s->pci_irq_in = 0ULL;
 
+    /*
+     * The PCI control/status registers as a power-on leaves them. They
+     * kept what the guest last wrote, and Solaris writes its error bits
+     * back there: after a reset its next boot warned "pcipsy0: SERR
+     * asserted on pci bus".
+     */
+    memset(s->pci_control, 0, sizeof(s->pci_control));
+
     if (s->nr_resets++ == 0) {
         /* Power on reset */
         s->reset_control = POR;
