@@ -563,7 +563,11 @@ struct CPUArchState {
     bool idle_halt;
     int64_t idle_halt_since;    /* when the loop first found no work */
     int64_t idle_halt_last;     /* when the loop last found no work */
+    bool idle_halted;           /* halted there (SPARC64_IDLE_NO_POLL) */
 #endif
+/* What helper_sparc64_idle() is told about the kernel (sparc64_idle.c) */
+#define SPARC64_IDLE_TL1        1   /* it runs its idle loop at TL 1 */
+#define SPARC64_IDLE_NO_POLL    2   /* its loop has polled before the call */
     uint32_t softint;
 #define SOFTINT_TIMER   1
 #define SOFTINT_STIMER  (1 << 16)

@@ -9,9 +9,10 @@
  * the kernels that run on QEMU's sun4u has a way to do it there. Solaris
  * and illumos only halt an idle CPU through cpu_halt_cpu(), which only the
  * SPARC64-VI module provides; NetBSD and Linux only yield to the
- * hypervisor on sun4v, and OpenBSD's sleep instruction is patched in only
- * on CPUs with several strands. So an idle guest spins in its idle loop,
- * and keeps a host core busy for as long as the VM runs.
+ * hypervisor on sun4v, OpenBSD's sleep instruction is patched in only
+ * on CPUs with several strands, and FreeBSD's cpu_idle() is empty on
+ * sparc64. So an idle guest spins in its idle loop, and keeps a host core
+ * busy for as long as the VM runs.
  *
  * The translator recognises the idle loops of the guests below by the
  * instructions around one call in them (gen_sparc64_idle() in
@@ -44,6 +45,21 @@
  *     compiler has overwritten the cpu_disp pointer by the time of the
  *     call (gcc, Tribblix), the helper follows it again from the CPU
  *     structure.
+ *
+ *   FreeBSD 12 sched_idletd() (ULE), with one CPU:
+ *       if (tdq->tdq_load == 0) {
+ *           tdq->tdq_cpu_idle = 1;
+ *           if (tdq->tdq_load == 0)
+ *               cpu_idle(busy);               <- here
+ *           tdq->tdq_cpu_idle = 0;
+ *       }
+ *     cpu_idle() does nothing on sparc64; the word is tdq_load. FreeBSD's
+ *     kernel runs at TL 1 (the user's context stays in the primary
+ *     context register), so the loop is halted there at TL 1. Between two
+ *     calls the loop looks for work to steal and may spin for it itself
+ *     (sched_idlespins), more than the 20 us that sparc64_idle_polled()
+ *     allows between rounds, so it is halted at the first call; woken,
+ *     the call and one round of the loop run before the next halt.
  *
  * At the call helper_sparc64_idle() halts the CPU when the word is 0,
  * interrupts are enabled at level 0 and none is pending: the call is
@@ -145,11 +161,13 @@ static bool sparc64_idle_read(CPUSPARCState *env, target_ulong addr,
  * The guest is at the call in its idle loop (pc) and the 4-byte word at
  * addr, or with indirect at off past the pointer at addr, says whether
  * there is work. Halt until the next interrupt when there is none, and go
- * on at the call then.
+ * on at the call then. kernel: SPARC64_IDLE_TL1 when the kernel runs its
+ * idle loop at TL 1 rather than 0, SPARC64_IDLE_NO_POLL when the loop has
+ * polled for work itself before the call (FreeBSD both).
  */
 void HELPER(sparc64_idle)(CPUSPARCState *env, target_ulong pc,
                           target_ulong addr, target_ulong indirect,
-                          target_ulong off)
+                          target_ulong off, target_ulong kernel)
 {
     CPUState *cs = env_cpu(env);
     uint64_t val;
@@ -158,7 +176,8 @@ void HELPER(sparc64_idle)(CPUSPARCState *env, target_ulong pc,
      * Interrupts are enabled at level 0 and nothing is pending: no
      * interrupt, interrupt vector or soft interrupt
      */
-    if (!(env->pstate & PS_IE) || env->psrpil || env->tl ||
+    if (!(env->pstate & PS_IE) || env->psrpil ||
+        env->tl > !!(kernel & SPARC64_IDLE_TL1) ||
         cpu_test_interrupt(cs, CPU_INTERRUPT_HARD) ||
         (env->ivec_status & 0x20) || env->softint || env->pil_in) {
         return;
@@ -172,7 +191,14 @@ void HELPER(sparc64_idle)(CPUSPARCState *env, target_ulong pc,
     if (!sparc64_idle_read(env, addr, 4, &val) || val) {
         return;
     }
-    if (!sparc64_idle_polled(env)) {
+    if (kernel & SPARC64_IDLE_NO_POLL) {
+        /* Woken: the call and the loop run once before the next halt */
+        if (env->idle_halted) {
+            env->idle_halted = false;
+            return;
+        }
+        env->idle_halted = true;
+    } else if (!sparc64_idle_polled(env)) {
         return;
     }
 

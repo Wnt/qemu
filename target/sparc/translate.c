@@ -6638,6 +6638,71 @@ static bool s64_idle_solaris7(const uint32_t *w, target_ulong pc,
     return true;
 }
 
+/* stw %rd, [%rs1 + simm13] */
+static bool s64_stw(uint32_t w, int *rs1, int32_t *off, int *rd)
+{
+    if (extract32(w, 30, 2) != 3 || extract32(w, 19, 6) != 4 ||
+        !extract32(w, 13, 1)) {
+        return false;
+    }
+    *rs1 = S64_RS1(w);
+    *off = sextract32(w, 0, 13);
+    *rd = S64_RD(w);
+    return true;
+}
+
+/*
+ * FreeBSD 12, sched_idletd() (ULE) as gcc 4.2 lays it out
+ * (w[S64_IDLE_BEFORE] is the call):
+ *
+ *        st    %a, [%tdq + cpu_idle]          tdq_cpu_idle = 1
+ *        membar ...
+ *        ld    [%tdq + load], %x
+ *        cmp   %x, 0
+ *        be    idle
+ *         ...
+ *        clr   [%tdq + cpu_idle]
+ *        b     top
+ *         nop
+ *  idle: five words that compute cpu_idle()'s argument
+ *        call  cpu_idle                       <- here
+ *         ...
+ *        clr   [%tdq + cpu_idle]
+ *
+ * The word is tdq_load.
+ */
+static bool s64_idle_freebsd(const uint32_t *w, target_ulong pc,
+                             S64IdleWord *iw)
+{
+    const uint32_t *c = w + S64_IDLE_BEFORE;
+    target_ulong t, top;
+    int tdq, r, x, x2, i;
+    int32_t flag, off2;
+
+    if (extract32(c[0], 30, 2) != 1 ||
+        !s64_stw(c[-14], &tdq, &flag, &r) || r == 0 ||
+        (c[-13] & 0xffffff80) != 0x8143e000 ||          /* membar */
+        !s64_lduw(c[-12], &r, &iw->off, &x) || r != tdq ||
+        !s64_cmp0(c[-11], &x2) || x2 != x ||
+        !s64_bcc(c[-10], pc - 40, S64_BE, &t) || t != pc - 20 ||
+        !s64_stw(c[-8], &r, &off2, &x2) || r != tdq || off2 != flag ||
+        x2 != 0 ||
+        !s64_bcc(c[-7], pc - 28, S64_BA, &top) || c[-6] != S64_NOP ||
+        top >= pc - 56 || pc - top > 4 * 512 ||
+        !s64_stw(c[2], &r, &off2, &x2) || r != tdq || off2 != flag ||
+        x2 != 0 || tdq == 0) {
+        return false;
+    }
+    /* Nothing between the test and the call writes %tdq */
+    for (i = -9; i < 0; i++) {
+        if ((i == -9 || i >= -5) && S64_RD(c[i]) == tdq) {
+            return false;
+        }
+    }
+    iw->reg = tdq;
+    return true;
+}
+
 /* cmp %rs1, 3 (subcc %rs1, 3, %g0) */
 static bool s64_cmp3(uint32_t w, int *rs1)
 {
@@ -6797,6 +6862,7 @@ typedef struct Sparc64IdleLoop {
     bool (*match)(const uint32_t *w, target_ulong pc, S64IdleWord *iw);
     bool linux_loop;    /* helper_sparc64_idle_linux(), at %pil pil */
     int pil;
+    int flags;          /* SPARC64_IDLE_TL1, SPARC64_IDLE_NO_POLL */
 } Sparc64IdleLoop;
 
 static const Sparc64IdleLoop sparc64_idle_loops[] = {
@@ -6804,6 +6870,8 @@ static const Sparc64IdleLoop sparc64_idle_loops[] = {
     { "OpenBSD", s64_idle_openbsd },
     { "Solaris", s64_idle_solaris },
     { "Solaris 7/8", s64_idle_solaris7 },
+    { "FreeBSD", s64_idle_freebsd, false, 0,
+      SPARC64_IDLE_TL1 | SPARC64_IDLE_NO_POLL },
     { "Linux", s64_idle_linux, true, 14 },
     { "Linux 3.2", s64_idle_linux32, true, 0 },
 };
@@ -6863,7 +6931,8 @@ static void gen_sparc64_idle(DisasContext *dc, CPUSPARCState *env,
         } else {
             gen_helper_sparc64_idle(tcg_env, tcg_constant_tl(dc->pc), addr,
                                     tcg_constant_tl(iw.indirect),
-                                    tcg_constant_tl(iw.off2));
+                                    tcg_constant_tl(iw.off2),
+                                    tcg_constant_tl(l->flags));
         }
         return;
     }
