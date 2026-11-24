@@ -420,9 +420,16 @@ static void dump_asi(const char *txt, target_ulong addr, int asi, int size,
 
 #ifndef CONFIG_USER_ONLY
 #ifndef TARGET_SPARC64
+/*
+ * A failed physical access (a bus error: nothing at the address, or an error
+ * acknowledge). is_asi is set for an access through an ASI the CPU doesn't
+ * implement, is_bypass for a physical access that doesn't go through the
+ * MMU: the MMU bypass ASIs 0x20-0x2f and the MXCC stream registers.
+ */
 static void sparc_raise_mmu_fault(CPUState *cs, hwaddr addr,
                                   bool is_write, bool is_exec, int is_asi,
-                                  unsigned size, uintptr_t retaddr)
+                                  bool is_bypass, unsigned size,
+                                  uintptr_t retaddr)
 {
     CPUSPARCState *env = cpu_env(cs);
     int fault_type;
@@ -469,6 +476,22 @@ static void sparc_raise_mmu_fault(CPUState *cs, hwaddr addr,
 
     if ((env->mmuregs[0] & MMU_E) && !(env->mmuregs[0] & MMU_NF)) {
         int tt = is_exec ? TT_CODE_ACCESS : TT_DATA_ACCESS;
+
+        /*
+         * The SuperSPARC takes a bus error (a timeout or an error
+         * acknowledge) on a load or an instruction fetch as a data or
+         * instruction access exception (trap 0x09 or 0x01), with the cause
+         * in the SFSR (FT=5) as above. SunOS 4.1.3's trap() sends only
+         * trap 0x09 to its nofault handler: with trap 0x29 its generic
+         * sun4m kernel panics ("BAD TRAP") when it probes for the VME
+         * controllers an SS-10 doesn't have. Stores and physical accesses
+         * that bypass the MMU keep trap 0x29.
+         */
+        if ((env->def.features & CPU_FEATURE_BUSERR_ACCESS_EXC) &&
+            !is_write && !is_asi && !is_bypass) {
+            tt = is_exec ? TT_TFAULT : TT_DFAULT;
+            trace_sparc_bus_error_access_exc(addr, tt);
+        }
         cpu_raise_exception_ra(env, tt, retaddr);
     }
 
@@ -724,7 +747,7 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
 
         if (result != MEMTX_OK) {
             sparc_raise_mmu_fault(cs, access_addr, false, false, false,
-                                  size, GETPC());
+                                  true, size, GETPC());
         }
         break;
     }
@@ -770,7 +793,8 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
         ret = env->mmubpaction;
         break;
     default:
-        sparc_raise_mmu_fault(cs, addr, false, false, asi, size, GETPC());
+        sparc_raise_mmu_fault(cs, addr, false, false, asi, false, size,
+                              GETPC());
         ret = 0;
         break;
 
@@ -886,7 +910,7 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, uint64_t val,
                 if (result != MEMTX_OK) {
                     /* TODO: investigate whether this is the right behaviour */
                     sparc_raise_mmu_fault(cs, access_addr, false, false,
-                                          false, size, GETPC());
+                                          false, true, size, GETPC());
                 }
             }
             break;
@@ -913,7 +937,7 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, uint64_t val,
                 if (result != MEMTX_OK) {
                     /* TODO: investigate whether this is the right behaviour */
                     sparc_raise_mmu_fault(cs, access_addr, true, false,
-                                          false, size, GETPC());
+                                          false, true, size, GETPC());
                 }
             }
             break;
@@ -1104,7 +1128,7 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, uint64_t val,
             }
             if (result != MEMTX_OK) {
                 sparc_raise_mmu_fault(cs, access_addr, true, false, false,
-                                      size, GETPC());
+                                      true, size, GETPC());
             }
         }
         break;
@@ -1153,7 +1177,8 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, uint64_t val,
     case ASI_USERTXT: /* User code access, XXX */
     case ASI_KERNELTXT: /* Supervisor code access, XXX */
     default:
-        sparc_raise_mmu_fault(cs, addr, true, false, asi, size, GETPC());
+        sparc_raise_mmu_fault(cs, addr, true, false, asi, false, size,
+                              GETPC());
         break;
 
     case ASI_USERDATA: /* User data access */
@@ -1982,7 +2007,13 @@ void sparc_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr,
     bool is_exec = access_type == MMU_INST_FETCH;
     bool is_asi = false;
 
+#ifndef TARGET_SPARC64
+    /* ASI 0x20 loads and stores are made inline in the physical MMU index */
+    sparc_raise_mmu_fault(cs, physaddr, is_write, is_exec, is_asi,
+                          mmu_idx == MMU_PHYS_IDX, size, retaddr);
+#else
     sparc_raise_mmu_fault(cs, physaddr, is_write, is_exec,
                           is_asi, size, retaddr);
+#endif
 }
 #endif

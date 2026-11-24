@@ -17,3 +17,4 @@ FEATURE(VIS3)
 FEATURE(IMA)
 FEATURE(VIS4)
 FEATURE(CRYPTO)
+FEATURE(BUSERR_ACCESS_EXC) /* Bus error on a load or fetch: access exception */

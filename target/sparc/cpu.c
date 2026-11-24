@@ -449,7 +449,7 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_sfsr_mask = 0xffffffff,
         .mmu_trcr_mask = 0xffffffff,
         .nwindows = 8,
-        .features = CPU_DEFAULT_FEATURES,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_BUSERR_ACCESS_EXC,
     },
     {
         .name = "TI-SuperSparc-50", /* STP1020PGA */
@@ -462,7 +462,7 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_sfsr_mask = 0xffffffff,
         .mmu_trcr_mask = 0xffffffff,
         .nwindows = 8,
-        .features = CPU_DEFAULT_FEATURES,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_BUSERR_ACCESS_EXC,
     },
     {
         .name = "TI-SuperSparc-51",
@@ -476,7 +476,7 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_trcr_mask = 0xffffffff,
         .mxcc_version = 0x00000104,
         .nwindows = 8,
-        .features = CPU_DEFAULT_FEATURES,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_BUSERR_ACCESS_EXC,
     },
     {
         .name = "TI-SuperSparc-60", /* STP1020APGA */
@@ -489,7 +489,7 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_sfsr_mask = 0xffffffff,
         .mmu_trcr_mask = 0xffffffff,
         .nwindows = 8,
-        .features = CPU_DEFAULT_FEATURES,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_BUSERR_ACCESS_EXC,
     },
     {
         .name = "TI-SuperSparc-61",
@@ -503,7 +503,7 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_trcr_mask = 0xffffffff,
         .mxcc_version = 0x00000104,
         .nwindows = 8,
-        .features = CPU_DEFAULT_FEATURES,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_BUSERR_ACCESS_EXC,
     },
     {
         .name = "TI-SuperSparc-II",
@@ -517,7 +517,7 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_trcr_mask = 0xffffffff,
         .mxcc_version = 0x00000104,
         .nwindows = 8,
-        .features = CPU_DEFAULT_FEATURES,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_BUSERR_ACCESS_EXC,
     },
     {
         .name = "LEON2",
@@ -568,6 +568,7 @@ static const char * const feature_name[] = {
     [CPU_FEATURE_BIT_MUL] = "mul",
     [CPU_FEATURE_BIT_DIV] = "div",
     [CPU_FEATURE_BIT_FSMULD] = "fsmuld",
+    [CPU_FEATURE_BIT_BUSERR_ACCESS_EXC] = "buserr-access-exc",
 #endif
 };
 
@@ -997,6 +998,8 @@ static const Property sparc_cpu_properties[] = {
                     CPU_FEATURE_BIT_DIV, false),
     DEFINE_PROP_BIT("fsmuld",   SPARCCPU, env.def.features,
                     CPU_FEATURE_BIT_FSMULD, false),
+    DEFINE_PROP_BIT("buserr-access-exc", SPARCCPU, env.def.features,
+                    CPU_FEATURE_BIT_BUSERR_ACCESS_EXC, false),
 #endif
     DEFINE_PROP_UNSIGNED("iu-version", SPARCCPU, env.def.iu_version, 0,
                          qdev_prop_uint64, target_ulong),
