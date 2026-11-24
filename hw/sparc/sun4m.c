@@ -1178,9 +1178,16 @@ static void sun4m_hw_init(MachineState *machine)
         memory_region_add_subregion_overlap(get_system_memory(),
                                             hwdef->dbri_base + 0x1000,
                                             dbri_prom, -1000);
-        /* reg space */
-        create_unimplemented_device("sun-DBRI",
-                                    hwdef->dbri_base + 0x10000, 0x100);
+        /*
+         * Its registers, which take the command queue and nothing more:
+         * the drivers find no codec (sun4m_dbri.c).
+         */
+        dev = qdev_new("sun-DBRI");
+        object_property_set_link(OBJECT(dev), "iommu", OBJECT(iommu),
+                                 &error_abort);
+        s = SYS_BUS_DEVICE(dev);
+        sysbus_realize_and_unref(s, &error_fatal);
+        sysbus_mmio_map_overlap(s, 0, hwdef->dbri_base + 0x10000, -1000);
     }
 
     if (hwdef->cg6_base) {
