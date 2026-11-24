@@ -155,10 +155,23 @@ static void nvram_init(Nvram *nvram, uint8_t *macaddr,
                        int width, int height, int depth,
                        int nvram_machine_id, const char *arch)
 {
-    unsigned int i;
+    unsigned int i, start;
     int sysp_end;
     uint8_t image[0x1ff0];
     NvramClass *k = NVRAM_GET_CLASS(nvram);
+
+    /*
+     * An NVRAM kept in an image (the M48T08's "drive") that isn't blank
+     * holds what the firmware left there: a Sun PROM's own configuration,
+     * or OpenBIOS's variables. Leave it, and write only the IDPROM, the
+     * machine's identity, which comes from the command line (machine type,
+     * MAC address) on every start. With -prom-env the OpenBIOS partitions
+     * are written on every start too, as without an image.
+     */
+    start = 0;
+    if (m48t59_nvram_restored(nvram) && nb_prom_envs == 0) {
+        start = 0x1fd8;
+    }
 
     memset(image, '\0', sizeof(image));
 
@@ -171,7 +184,7 @@ static void nvram_init(Nvram *nvram, uint8_t *macaddr,
     Sun_init_header((struct Sun_nvram *)&image[0x1fd8], macaddr,
                     nvram_machine_id);
 
-    for (i = 0; i < sizeof(image); i++) {
+    for (i = start; i < sizeof(image); i++) {
         (k->write)(nvram, i, image[i]);
     }
 }
@@ -1080,6 +1093,8 @@ static void sun4m_hw_init(MachineState *machine)
 
     dev = qdev_new("sysbus-m48t08");
     qdev_prop_set_int32(dev, "base-year", 1968);
+    /* a fixed path, by which query-block names the device of its drive */
+    object_property_add_child(OBJECT(machine), "nvram", OBJECT(dev));
     s = SYS_BUS_DEVICE(dev);
     sysbus_realize_and_unref(s, &error_fatal);
     sysbus_connect_irq(s, 0, slavio_irq[0]);
