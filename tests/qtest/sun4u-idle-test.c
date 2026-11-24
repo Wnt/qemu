@@ -2,15 +2,15 @@
  * QTest: halting the CPU in the idle loop of a guest kernel on sun4u
  *
  * A boot PROM runs a loop laid out as the idle loop of NetBSD, OpenBSD,
- * Solaris 10, Tribblix (illumos built with gcc) or Solaris 7 and 8 on sun4u,
- * and counts its rounds in RAM in the function the loop calls. With the
- * word that says there is work at 0, interrupts enabled at level 0 and
- * none pending, QEMU halts the CPU at that call; with no interrupt to
- * come, the count stops. It must keep going with idle-halt=off, with
- * work, with interrupts disabled and at interrupt level 15. With a tick
- * interrupt every millisecond, each tick must wake the CPU, its handler
- * must run and the loop must go on after it, with far fewer rounds than
- * with idle-halt=off.
+ * Solaris 10, Tribblix (illumos built with gcc), Solaris 7 and 8 or
+ * FreeBSD 12 (at TL 1, as its kernel runs) on sun4u, and counts its rounds
+ * in RAM in the function the loop calls. With the word that says there is
+ * work at 0, interrupts enabled at level 0 and none pending, QEMU halts
+ * the CPU at that call; with no interrupt to come, the count stops. It must
+ * keep going with idle-halt=off, with work, with interrupts disabled and
+ * at interrupt level 15. With a tick interrupt every millisecond, each
+ * tick must wake the CPU, its handler must run and the loop must go on
+ * after it, with far fewer rounds than with idle-halt=off.
  *
  * Linux's arch_cpu_idle() (as Linux 7.3, 6.1 and 7.0 lay it out) is
  * called with interrupts disabled at level 14: the CPU must halt there,
@@ -53,12 +53,12 @@
 #define FUNC            (CODE + 0x1f0)  /* the called functions */
 #define TBA             (0x8000 / 4)
 #define TT_TICK         0x4e            /* interrupt level 14 */
-#define PROM_WORDS      (TBA + 0x200 * 8)
+#define PROM_WORDS      (TBA + 0x400 * 8)   /* the TL 0 and TL>0 tables */
 
 #define NOP             0x01000000
 
-enum { NETBSD, OPENBSD, SOLARIS, TRIBBLIX, SOLARIS7, LINUX32, LINUX73, LINUX61,
-       LINUX70 };
+enum { NETBSD, OPENBSD, SOLARIS, TRIBBLIX, SOLARIS7, FREEBSD, LINUX32, LINUX73,
+       LINUX61, LINUX70 };
 
 #define IS_LINUX(k)     ((k) >= LINUX73)
 
@@ -122,7 +122,14 @@ typedef struct IdleCase {
     uint32_t pil;
     bool tick;          /* a tick interrupt every millisecond */
     bool halts;
+    bool tl_up;         /* the loop one trap level above its kernel's */
 } IdleCase;
+
+/* The trap level a kernel idles at: FreeBSD's kernel runs at TL 1 */
+static int kernel_tl(int k)
+{
+    return k == FREEBSD;
+}
 
 #define PS_PEF_PRIV_IE  0x16
 #define PS_PEF_PRIV     0x14
@@ -360,6 +367,41 @@ static int write_loop(uint32_t *p, int k, uint32_t pil)
         p[n] = bcc_to(BA, LOOP + n, LOOP); n++;
         p[n++] = NOP;
         break;
+    case FREEBSD:
+        /*
+         * FreeBSD 12 sched_idletd(): the tdq at %l4, tdq_load at + 0,
+         * tdq_cpu_idle at + 0x8c; with work, b top goes through out:,
+         * which counts the round. cpu_idle() at FUNC counts it too. The
+         * CPU halts at the first idle call (no poll first), so a round is
+         * counted before the loop: the test waits for one.
+         */
+        p[n] = call_to(LOOP + n, FUNC); n++;
+        p[n++] = NOP;
+        p[n] = bcc_to(BA, LOOP + n, LOOP + 6); n++;
+        p[n++] = NOP;
+        p[n] = call_to(LOOP + n, FUNC); n++;         /* out: */
+        p[n++] = NOP;
+        p[n++] = 0x82102001;            /* top: mov 1, %g1 */
+        p[n++] = 0xc225208c;            /* st %g1, [%l4 + 0x8c] */
+        p[n++] = 0x8143e00f;            /* membar #Sync-ish (0xf) */
+        p[n++] = 0xc2052000;            /* ld [%l4], %g1 tdq_load */
+        p[n++] = 0x80a06000;            /* cmp %g1, 0 */
+        p[n] = bpcc_icc_to(BE, LOOP + n, LOOP + 16); n++;   /* be,pn */
+        p[n++] = 0x852c2002;            /*  sll %l0, 2, %g2 */
+        p[n++] = 0xc025208c;            /* clr [%l4 + 0x8c] */
+        p[n] = bpcc_xcc_to(BA, LOOP + n, LOOP + 4); n++;    /* b top */
+        p[n++] = NOP;
+        p[n++] = 0x86102800;            /* idle: mov 0x800, %g3 */
+        p[n++] = 0xc200e010;            /* ld [%g3 + 0x10], %g1 */
+        p[n++] = 0x80a08001;            /* cmp %g2, %g1 */
+        p[n++] = 0x90102000;            /* clr %o0 */
+        p[n++] = 0x9166a001;            /* movg %xcc, 1, %o0 */
+        p[n] = call_to(LOOP + n, FUNC); n++;         /* cpu_idle */
+        p[n++] = 0x913a2000;            /*  sra %o0, 0, %o0 */
+        p[n++] = 0xc025208c;            /* clr [%l4 + 0x8c] */
+        p[n] = bcc_to(BA, LOOP + n, LOOP + 6); n++;
+        p[n++] = NOP;
+        break;
     }
     /* out: the loop found work; count the round and go round again */
     p[n] = call_to(LOOP + n, FUNC); n++;
@@ -382,7 +424,7 @@ static char *write_prom(int k, const IdleCase *t)
     uint32_t *be = g_new0(uint32_t, PROM_WORDS);
     uint32_t code[64];
     char *path = NULL;
-    int fd, i, n = 0;
+    int fd, i, j, n = 0;
 
     /* Power-on reset at + 0x20: ba CODE */
     be[8] = bcc_to(BA, 8, CODE);
@@ -418,7 +460,7 @@ static char *write_prom(int k, const IdleCase *t)
             code[n++] = arm_tick[i];
         }
     }
-    code[n++] = 0x8f902000;                         /* wrpr %g0, 0, %tl */
+    code[n++] = 0x8f902000 | (kernel_tl(k) + t->tl_up); /* wrpr %g0, tl, %tl */
     code[n++] = 0x91902000 | t->pil;                /* wrpr %g0, pil, %pil */
     /* Then %g6 (thread_info) in the normal globals, with PSTATE.AG off */
     code[n++] = 0x8d902000 | t->pstate;             /* wrpr .., %pstate */
@@ -438,23 +480,31 @@ static char *write_prom(int k, const IdleCase *t)
     be[FUNC + 3] = 0x81c3e008;                      /* retl */
     be[FUNC + 4] = 0x90102000;                      /*  mov 0, %o0 */
 
-    /* Trap table at TL 0: store the trap type at RAM_TRAP and stop */
-    for (i = 0; i < 0x200; i++) {
+    /*
+     * Trap tables at TL 0 and TL>0: store the trap type (+ 0x200 at TL>0)
+     * at RAM_TRAP and stop
+     */
+    for (i = 0; i < 0x400; i++) {
         be[TBA + 8 * i] = 0x84102000 | i;           /* mov tt, %g2 */
         be[TBA + 8 * i + 1] = 0xc4702818;           /* stx %g2, [0x818] */
         be[TBA + 8 * i + 2] = 0x10800000;           /* b . */
         be[TBA + 8 * i + 3] = NOP;
     }
-    /* The tick: count it, clear TICK_INT, arm the next, retry */
-    i = TBA + 8 * TT_TICK;
-    be[i++] = 0xc2582810;                           /* ldx [0x810], %g1 */
-    be[i++] = 0x82006001;                           /* inc %g1 */
-    be[i++] = 0xc2702810;                           /* stx %g1, [0x810] */
-    be[i++] = 0xab802001;                           /* wr 1, %clear_softint */
-    for (n = 0; n < ARRAY_SIZE(arm_tick); n++) {
-        be[i++] = arm_tick[n];
+    /*
+     * The tick, taken at TL 0 or (FreeBSD) TL 1: count it, clear TICK_INT,
+     * arm the next, retry
+     */
+    for (j = 0; j < 2; j++) {
+        i = TBA + 8 * (TT_TICK + 0x200 * j);
+        be[i++] = 0xc2582810;                       /* ldx [0x810], %g1 */
+        be[i++] = 0x82006001;                       /* inc %g1 */
+        be[i++] = 0xc2702810;                       /* stx %g1, [0x810] */
+        be[i++] = 0xab802001;                       /* wr 1, %clear_softint */
+        for (n = 0; n < ARRAY_SIZE(arm_tick); n++) {
+            be[i++] = arm_tick[n];
+        }
+        be[i++] = 0x83f00000;                       /* retry */
     }
-    be[i++] = 0x83f00000;                           /* retry */
 
     for (i = 0; i < PROM_WORDS; i++) {
         be[i] = cpu_to_be32(be[i]);
@@ -526,8 +576,8 @@ static void test_idle(const void *data)
 int main(int argc, char **argv)
 {
     static const char *const kernels[] = {
-        "netbsd", "openbsd", "solaris", "tribblix", "solaris7", "linux-3.2",
-        "linux-7.3", "linux-6.1", "linux-7.0"
+        "netbsd", "openbsd", "solaris", "tribblix", "solaris7", "freebsd",
+        "linux-3.2", "linux-7.3", "linux-6.1", "linux-7.0"
     };
     static const IdleCase cases[] = {
         { "idle", "sun4u", 0, PS_PEF_PRIV_IE, 0, false, true },
@@ -536,6 +586,8 @@ int main(int argc, char **argv)
         { "noint", "sun4u", 0, PS_PEF_PRIV, 0, false, false },
         { "pil15", "sun4u", 0, PS_PEF_PRIV_IE, 15, false, false },
         { "tick", "sun4u", 0, PS_PEF_PRIV_IE, 0, true, true },
+        /* not one trap level above where the kernel idles (TL 1, or 2) */
+        { "tl-up", "sun4u", 0, PS_PEF_PRIV_IE, 0, false, false, true },
     };
     /*
      * Linux: pil is what the idle loop disables interrupts to (14); work
