@@ -6744,10 +6744,59 @@ static bool s64_idle_linux(const uint32_t *w, target_ulong pc,
     return false;
 }
 
+#define S64_MOV14_O0    0x9010200e      /* mov 14, %o0 (TIF_POLLING_NRFLAG) */
+#define S64_ADD8_O1     0x92026008      /* add %o1, 8, %o1 (&ti->flags) */
+
+/*
+ * Linux 3.2 cpu_idle() (Debian 7's sparc64 and sparc64-smp kernels, gcc
+ * 4.6; w[S64_IDLE_BEFORE] is the call). It spins with interrupts enabled
+ * at %pil 0, sparc64_yield() inlined:
+ *
+ *     while (!need_resched() && !cpu_is_offline(cpu)) {
+ *         if (tlb_type != hypervisor)
+ *             touch_nmi_watchdog();       <- here
+ *         else {
+ *             clear_thread_flag(TIF_POLLING_NRFLAG); ... sun4v_cpu_yield();
+ *         }
+ *     }
+ *
+ *        cmp   %r, 3                      (hypervisor; tlb_type loaded
+ *        be,pn %icc sun4v                  before, or in another block)
+ *         mov  14, %o0                    (TIF_POLLING_NRFLAG)
+ *        call  touch_nmi_watchdog         <- here
+ *         nop
+ *        b     top
+ *         nop
+ *  sun4v: call clear_bit
+ *         add  %o1, 8, %o1                (&current_thread_info()->flags)
+ *
+ * The word is need_resched()'s, as in later kernels.
+ */
+static bool s64_idle_linux32(const uint32_t *w, target_ulong pc,
+                             S64IdleWord *iw)
+{
+    const uint32_t *c = w + S64_IDLE_BEFORE;
+    target_ulong t, top, bit;
+    int r;
+
+    if (!s64_cmp3(c[-3], &r) ||
+        !s64_bcc(c[-2], pc - 8, S64_BE, &t) || t != pc + 16 ||
+        c[-1] != S64_MOV14_O0 || !s64_call(c[0], pc, &t) ||
+        c[1] != S64_NOP || !s64_bcc(c[2], pc + 8, S64_BA, &top) ||
+        top == pc + 8 || c[3] != S64_NOP ||
+        !s64_call(c[4], pc + 16, &bit) || c[5] != S64_ADD8_O1) {
+        return false;
+    }
+    iw->reg = 6;
+    iw->off = 8;
+    return true;
+}
+
 typedef struct Sparc64IdleLoop {
     const char *kernel;
     bool (*match)(const uint32_t *w, target_ulong pc, S64IdleWord *iw);
-    bool irqs_off;      /* at %pil 14: helper_sparc64_idle_linux() */
+    bool linux_loop;    /* helper_sparc64_idle_linux(), at %pil pil */
+    int pil;
 } Sparc64IdleLoop;
 
 static const Sparc64IdleLoop sparc64_idle_loops[] = {
@@ -6755,7 +6804,8 @@ static const Sparc64IdleLoop sparc64_idle_loops[] = {
     { "OpenBSD", s64_idle_openbsd },
     { "Solaris", s64_idle_solaris },
     { "Solaris 7/8", s64_idle_solaris7 },
-    { "Linux", s64_idle_linux, true },
+    { "Linux", s64_idle_linux, true, 14 },
+    { "Linux 3.2", s64_idle_linux32, true, 0 },
 };
 
 /*
@@ -6807,9 +6857,9 @@ static void gen_sparc64_idle(DisasContext *dc, CPUSPARCState *env,
         translator_io_start(&dc->base);
         addr = tcg_temp_new();
         tcg_gen_addi_tl(addr, gen_load_gpr(dc, iw.reg), iw.off);
-        if (l->irqs_off) {
+        if (l->linux_loop) {
             gen_helper_sparc64_idle_linux(tcg_env, tcg_constant_tl(dc->pc),
-                                          addr);
+                                          addr, tcg_constant_tl(l->pil));
         } else {
             gen_helper_sparc64_idle(tcg_env, tcg_constant_tl(dc->pc), addr,
                                     tcg_constant_tl(iw.indirect),

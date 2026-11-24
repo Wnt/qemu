@@ -956,7 +956,8 @@ static void sun4u_class_init(ObjectClass *oc, const void *data)
                                    sun4u_set_idle_halt);
     object_class_property_set_description(oc, "idle-halt",
         "Halt the CPU while a known guest kernel (NetBSD, OpenBSD, Solaris, "
-        "illumos, Linux) is idle, instead of spinning (default: on)");
+        "illumos, Linux 3.2 and later) is idle, instead of spinning "
+        "(default: on)");
 }
 
 static const TypeInfo sun4u_type = {
