@@ -18,6 +18,10 @@
  * the tick must wake it at level 14 and be taken when the loop enables
  * interrupts.
  *
+ * Linux 3.2's cpu_idle() (Debian 7) spins with interrupts enabled at
+ * level 0, as the BSDs do: the CPU must halt there, not at level 14 or
+ * 15, not with need_resched() set or interrupts disabled.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -53,7 +57,8 @@
 
 #define NOP             0x01000000
 
-enum { NETBSD, OPENBSD, SOLARIS, TRIBBLIX, SOLARIS7, LINUX73, LINUX61, LINUX70 };
+enum { NETBSD, OPENBSD, SOLARIS, TRIBBLIX, SOLARIS7, LINUX32, LINUX73, LINUX61,
+       LINUX70 };
 
 #define IS_LINUX(k)     ((k) >= LINUX73)
 
@@ -93,6 +98,15 @@ static uint32_t brnz_o0_to(int from, int to)
     int d = to - from;
 
     return (5 << 25) | (3 << 22) | (8 << 14) |
+           (((d >> 14) & 3) << 20) | (d & 0x3fff);
+}
+
+/* brz %g1 */
+static uint32_t brz_g1_to(int from, int to)
+{
+    int d = to - from;
+
+    return (1 << 25) | (3 << 22) | (1 << 14) |
            (((d >> 14) & 3) << 20) | (d & 0x3fff);
 }
 
@@ -217,6 +231,40 @@ static int write_linux(uint32_t *p, int k, uint32_t pil)
     return aci + n;
 }
 
+/*
+ * Linux 3.2's cpu_idle() at LOOP, as gcc 4.6 lays out Debian 7's kernel,
+ * at the interrupt level the PROM set (0 in Linux): FUNC stands in for
+ * touch_nmi_watchdog() and counts the round, and for schedule() when
+ * need_resched() is set; FUNC + 3 for clear_bit() in the sun4v branch
+ */
+static int write_linux32(uint32_t *p)
+{
+    int n = 0;
+
+    p[n++] = 0xc259a008;                /* top: ldx [%g6 + 8], %g1 */
+    p[n++] = 0x82086008;                /* and %g1, 8, %g1 */
+    p[n] = brz_g1_to(LOOP + n, LOOP + 8); n++;
+    p[n++] = 0x92100006;                /*  mov %g6, %o1 */
+    p[n] = call_to(LOOP + n, FUNC); n++;         /* schedule() */
+    p[n++] = NOP;
+    p[n] = bcc_to(BA, LOOP + n, LOOP); n++;
+    p[n++] = NOP;
+    p[n++] = 0x03000002;                /* sethi %hi(0x800), %g1 */
+    p[n++] = 0xc2006070;                /* ld [%g1 + 0x70], %g1 tlb_type */
+    p[n++] = 0x80a06003;                /* cmp %g1, 3 (hypervisor) */
+    p[n] = bpcc_icc_to(BE, LOOP + n, LOOP + n + 6); n++;     /* be,pn */
+    p[n++] = 0x9010200e;                /*  mov 14, %o0 */
+    p[n] = call_to(LOOP + n, FUNC); n++;         /* touch_nmi_watchdog */
+    p[n++] = NOP;
+    p[n] = bpcc_xcc_to(BA, LOOP + n, LOOP); n++;
+    p[n++] = NOP;
+    p[n] = call_to(LOOP + n, FUNC + 3); n++;     /* sun4v: clear_bit */
+    p[n++] = 0x92026008;                /*  add %o1, 8, %o1 */
+    p[n] = bcc_to(BA, LOOP + n, LOOP); n++;
+    p[n++] = NOP;
+    return n;
+}
+
 /* Lay the loop of kernel k out at LOOP; returns its length */
 static int write_loop(uint32_t *p, int k, uint32_t pil)
 {
@@ -224,6 +272,9 @@ static int write_loop(uint32_t *p, int k, uint32_t pil)
 
     if (IS_LINUX(k)) {
         return write_linux(p, k, pil);
+    }
+    if (k == LINUX32) {
+        return write_linux32(p);
     }
 
     switch (k) {
@@ -475,7 +526,7 @@ static void test_idle(const void *data)
 int main(int argc, char **argv)
 {
     static const char *const kernels[] = {
-        "netbsd", "openbsd", "solaris", "tribblix", "solaris7",
+        "netbsd", "openbsd", "solaris", "tribblix", "solaris7", "linux-3.2",
         "linux-7.3", "linux-6.1", "linux-7.0"
     };
     static const IdleCase cases[] = {
@@ -501,6 +552,19 @@ int main(int argc, char **argv)
         { "pil15", "sun4u", 0, PS_PEF_PRIV_IE, 15, false, false },
         { "tick", "sun4u", 0, PS_PEF_PRIV_IE, 14, true, true },
     };
+    /*
+     * Linux 3.2 runs its idle loop at pil 0, as the BSDs do; work is
+     * TIF_NEED_RESCHED. Not at pil 14, where later kernels halt.
+     */
+    static const IdleCase linux32_cases[] = {
+        { "idle", "sun4u", 0, PS_PEF_PRIV_IE, 0, false, true },
+        { "off", "sun4u,idle-halt=off", 0, PS_PEF_PRIV_IE, 0, false, false },
+        { "work", "sun4u", 1, PS_PEF_PRIV_IE, 0, false, false },
+        { "noint", "sun4u", 0, PS_PEF_PRIV, 0, false, false },
+        { "pil14", "sun4u", 0, PS_PEF_PRIV_IE, 14, false, false },
+        { "pil15", "sun4u", 0, PS_PEF_PRIV_IE, 15, false, false },
+        { "tick", "sun4u", 0, PS_PEF_PRIV_IE, 0, true, true },
+    };
     static IdleTest tests[ARRAY_SIZE(kernels) * ARRAY_SIZE(linux_cases)];
     int k, i, n = 0;
 
@@ -508,8 +572,11 @@ int main(int argc, char **argv)
 
     if (qtest_has_accel("tcg")) {
         for (k = 0; k < ARRAY_SIZE(kernels); k++) {
-            const IdleCase *c = IS_LINUX(k) ? linux_cases : cases;
-            int nc = IS_LINUX(k) ? ARRAY_SIZE(linux_cases) : ARRAY_SIZE(cases);
+            const IdleCase *c = IS_LINUX(k) ? linux_cases :
+                                k == LINUX32 ? linux32_cases : cases;
+            int nc = IS_LINUX(k) ? ARRAY_SIZE(linux_cases) :
+                     k == LINUX32 ? ARRAY_SIZE(linux32_cases) :
+                     ARRAY_SIZE(cases);
 
             for (i = 0; i < nc; i++) {
                 IdleTest *t = &tests[n++];
