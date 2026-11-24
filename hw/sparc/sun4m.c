@@ -49,6 +49,7 @@
 #include "hw/char/escc.h"
 #include "hw/misc/empty_slot.h"
 #include "hw/misc/unimp.h"
+#include "system/address-spaces.h"
 #include "hw/core/irq.h"
 #include "hw/core/or-irq.h"
 #include "hw/core/loader.h"
@@ -845,6 +846,69 @@ static DeviceState *cpu_devinit(const char *cpu_type, unsigned int id,
     return cpudev;
 }
 
+/*
+ * The DBRI's own FCode PROM, which the boot PROMs of the SS-10, SS-20 and
+ * LX load from offset 0x1000 of its slot. Without FCode there they make
+ * the DBRI's SBus node without a "name", and SunOS 4 and Solaris 2.1 and
+ * 2.2 panic on it. This FCode makes the node a DBRI has: its name, its
+ * registers at offset 0x10000 and its interrupt at SBus level 5. With no
+ * DBRI behind the registers the drivers find no codec and go without
+ * sound.
+ */
+static const uint8_t dbri_fcode[] = {
+    0xf1, 0x08,                     /* start1, format */
+    0x06, 0x28,                     /* checksum of the bytes after the header */
+    0x00, 0x00, 0x00, 0x38,         /* length, with the header */
+    /* " SUNW,DBRIe" encode-string " name" property */
+    0x12, 0x0a, 'S', 'U', 'N', 'W', ',', 'D', 'B', 'R', 'I', 'e',
+    0x01, 0x14,
+    0x12, 0x04, 'n', 'a', 'm', 'e',
+    0x01, 0x10,
+    /* my-address 10000 + my-space 100 reg */
+    0x01, 0x02,
+    0x10, 0x00, 0x01, 0x00, 0x00,
+    0x1e,
+    0x01, 0x03,
+    0x10, 0x00, 0x00, 0x01, 0x00,
+    0x01, 0x16,
+    /* 5 0 intr */
+    0x10, 0x00, 0x00, 0x00, 0x05,
+    0xa5,
+    0x01, 0x17,
+    0x00,                           /* end0 */
+};
+
+#define DBRI_PROM_SIZE 0x40
+
+static uint64_t dbri_prom_read(void *opaque, hwaddr addr, unsigned size)
+{
+    uint64_t val = 0;
+    unsigned i;
+
+    for (i = 0; i < size; i++) {
+        val <<= 8;
+        if (addr + i < sizeof(dbri_fcode)) {
+            val |= dbri_fcode[addr + i];
+        }
+    }
+    return val;
+}
+
+static void dbri_prom_write(void *opaque, hwaddr addr, uint64_t val,
+                            unsigned size)
+{
+}
+
+static const MemoryRegionOps dbri_prom_ops = {
+    .read = dbri_prom_read,
+    .write = dbri_prom_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+};
+
 static void dummy_fdc_tc(void *opaque, int irq, int level)
 {
 }
@@ -1106,8 +1170,14 @@ static void sun4m_hw_init(MachineState *machine)
     if (hwdef->dbri_base) {
         /* ISDN chip with attached CS4215 audio codec */
         /* prom space */
-        create_unimplemented_device("sun-DBRI.prom",
-                                    hwdef->dbri_base + 0x1000, 0x30);
+        MemoryRegion *dbri_prom = g_new(MemoryRegion, 1);
+
+        memory_region_init_io(dbri_prom, NULL, &dbri_prom_ops, NULL,
+                              "sun-DBRI.prom", DBRI_PROM_SIZE);
+        /* below a frame buffer that -vga puts in the same slot (LX) */
+        memory_region_add_subregion_overlap(get_system_memory(),
+                                            hwdef->dbri_base + 0x1000,
+                                            dbri_prom, -1000);
         /* reg space */
         create_unimplemented_device("sun-DBRI",
                                     hwdef->dbri_base + 0x10000, 0x100);
