@@ -63,9 +63,10 @@
  * I24, are set with the APC's playback interrupts (PI and PMI), not by
  * the codec's playback counter (I14/I15, IEN in I10), which is not
  * modelled. Linux reads INT before it looks at the APC CSR and ignores
- * the interrupt without it; it clears the flags by writing I24. SunOS
- * and Solaris never clear them, so they do not drive the interrupt
- * line, which follows the APC CSR only.
+ * the interrupt without it; it clears the flags by writing I24, and a
+ * write to the status register clears them all. SunOS and Solaris never
+ * clear them, so they do not drive the interrupt line, which follows
+ * the APC CSR only.
  *
  * Capture is not done: its registers keep what is written, and the
  * capture pipe always reads as empty.
@@ -695,7 +696,11 @@ static void cs_mem_write(void *opaque, hwaddr addr,
         }
         break;
     case CS_STATUS:
-        /* a write clears INT; the other bits are read only */
+        /*
+         * A write clears INT and PI, CI and TI in I24, as the datasheet
+         * says; the other bits are read only
+         */
+        s->dregs[CS_IRQSTAT] &= ~CS_IRQ_ALL;
         s->regs[CS_STATUS] &= ~CS_INT;
         break;
     case CS_CSR:
