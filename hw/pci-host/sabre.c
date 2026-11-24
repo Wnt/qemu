@@ -130,11 +130,17 @@ static void sabre_config_write(void *opaque, hwaddr addr,
         break;
     case 0xc00 ... 0xc3f: /* PCI interrupt control */
         if (addr & 4) {
-            unsigned int ino = (addr & 0x3f) >> 3;
-            s->pci_irq_map[ino] &= PBM_PCI_IMR_MASK;
-            s->pci_irq_map[ino] |= val & ~PBM_PCI_IMR_MASK;
-            if ((s->irq_request == ino) && !(val & ~PBM_PCI_IMR_MASK)) {
-                sabre_clear_request(s, ino);
+            unsigned int slot = (addr & 0x3f) >> 3;
+            s->pci_irq_map[slot] &= PBM_PCI_IMR_MASK;
+            s->pci_irq_map[slot] |= val & ~PBM_PCI_IMR_MASK;
+            /*
+             * One register for the slot's four inos: a request of any of
+             * them goes when the guest disables the slot, as the guest
+             * won't clear the request of an interrupt it has disabled.
+             */
+            if (s->irq_request < 32 && (s->irq_request >> 2) == slot
+                && !(val & ~PBM_PCI_IMR_MASK)) {
+                sabre_clear_request(s, s->irq_request);
             }
             sabre_check_irqs(s);
         }
