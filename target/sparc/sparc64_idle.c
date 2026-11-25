@@ -100,9 +100,18 @@
  * stick compare interrupts and the interrupt vector wake a halted CPU
  * whatever %pil (hw/sparc64/sparc64.c), and the CPU goes on at the call;
  * the interrupt is taken when the idle loop enables interrupts again.
+ *
+ * At %pil 14 a tick or stick interrupt raises no CPU_INTERRUPT_HARD, so
+ * nothing but cs->halted records that it came: the helper checks for it
+ * and halts under the BQL, which tick_irq() and stick_irq() hold. At
+ * %pil 0 (the BSDs, Solaris, Linux 3.2) the tick raises
+ * CPU_INTERRUPT_HARD, which the vCPU thread checks under the BQL before
+ * it sleeps, so a tick between helper_sparc64_idle()'s check and its halt
+ * still wakes the CPU there.
  */
 
 #include "qemu/osdep.h"
+#include "qemu/main-loop.h"
 #include "qemu/timer.h"
 #include "hw/core/cpu.h"
 #include "cpu.h"
@@ -212,6 +221,13 @@ void HELPER(sparc64_idle)(CPUSPARCState *env, target_ulong pc,
 
 #define LINUX_TIF_NEED_RESCHED  (1 << 3)
 
+/* An interrupt, interrupt vector or soft interrupt (the tick) is pending */
+static bool sparc64_idle_pending(CPUSPARCState *env)
+{
+    return cpu_test_interrupt(env_cpu(env), CPU_INTERRUPT_HARD) ||
+           (env->ivec_status & 0x20) || env->softint || env->pil_in;
+}
+
 /*
  * Linux, at the call in arch_cpu_idle() or, in 3.2, cpu_idle() (pc);
  * flags_addr is current_thread_info()->flags. Halt until the next
@@ -227,8 +243,7 @@ void HELPER(sparc64_idle_linux)(CPUSPARCState *env, target_ulong pc,
     uint64_t flags;
 
     if (!(env->pstate & PS_IE) || env->psrpil != pil ||
-        env->tl || cpu_test_interrupt(cs, CPU_INTERRUPT_HARD) ||
-        (env->ivec_status & 0x20) || env->softint || env->pil_in) {
+        env->tl || sparc64_idle_pending(env)) {
         return;
     }
     if (!sparc64_idle_read(env, flags_addr, 8, &flags) ||
@@ -240,9 +255,23 @@ void HELPER(sparc64_idle_linux)(CPUSPARCState *env, target_ulong pc,
     }
 
     trace_sparc64_idle(pc);
+    /*
+     * A tick that fires from the check above on is masked at %pil 14: it
+     * sets cs->halted to 0 and raises no interrupt request, so the CPU
+     * would sleep through it if it halted after it. Check again and halt
+     * under the BQL that the tick holds. (sun4u-idle-test holds the CPU
+     * in the trace above until a tick has fired.)
+     */
+    bql_lock();
+    if (sparc64_idle_pending(env)) {
+        bql_unlock();
+        return;
+    }
+    cs->halted = 1;
+    bql_unlock();
+
     env->pc = pc;
     env->npc = pc + 4;
-    cs->halted = 1;
     cs->exception_index = EXCP_HLT;
     cpu_loop_exit(cs);
 }
