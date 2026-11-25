@@ -277,7 +277,8 @@ qtests_sparc = ['prom-env-test', 'm48t59-test', 'boot-serial-test',
                 'sun4m-onboard-sbus-test',
                 'sun4m-ledma-test',
                 'sun4m-dbri-test',
-                'sun4m-nvram-test'] + \
+                'sun4m-nvram-test',
+                'sun4m-escc-break-test'] + \
   qtests_filter
 
 qtests_sparc64 = \
