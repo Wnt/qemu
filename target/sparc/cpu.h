@@ -513,6 +513,15 @@ struct CPUArchState {
     uint32_t mmubpctrv, mmubpctrc, mmubpctrs;
     uint64_t mmubpaction;
     uint64_t mmubpregs[4];
+    /*
+     * SuperSPARC store buffer diagnostic registers (CPU_FEATURE_SBUF_DIAG):
+     * the eight tags (ASI 0x30) and data doublewords (ASI 0x31) and the
+     * control register (ASI 0x32). Only kept for the guest to read back;
+     * QEMU has no store buffer behind them.
+     */
+    uint64_t sbuf_tag[8];
+    uint64_t sbuf_data[8];
+    uint32_t sbuf_ctrl;
     uint64_t prom_addr;
     /*
      * The TLB holds an entry that sparc_cpu_tlb_fill made for a failed

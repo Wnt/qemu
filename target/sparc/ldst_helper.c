@@ -604,6 +604,62 @@ static uint64_t leon3_cache_control_ld(CPUSPARCState *env, target_ulong addr,
     return ret;
 }
 
+/*
+ * SuperSPARC store buffer diagnostic registers: eight doubleword tags
+ * (ASI 0x30) and data entries (ASI 0x31) at addresses 0x00-0x38, and the
+ * control register (ASI 0x32). The masks are the bits Sun's boot PROMs
+ * write and read back in their store buffer tests.
+ */
+#define SBUF_TAG_MASK   0x000007ffffffffffULL
+#define SBUF_CTRL_MASK  0x3f
+
+static uint64_t sbuf_diag_ld(CPUSPARCState *env, int asi, target_ulong addr,
+                             int size)
+{
+    uint64_t val;
+
+    switch (asi) {
+    case 0x30:
+        val = env->sbuf_tag[(addr >> 3) & 7];
+        break;
+    case 0x31:
+        val = env->sbuf_data[(addr >> 3) & 7];
+        break;
+    default:
+        return env->sbuf_ctrl;
+    }
+    if (size < 8) { /* a word of the doubleword: the high one first */
+        val = (addr & 4) ? (uint32_t)val : val >> 32;
+    }
+    return val;
+}
+
+static void sbuf_diag_st(CPUSPARCState *env, int asi, target_ulong addr,
+                         int size, uint64_t val)
+{
+    uint64_t *reg;
+
+    switch (asi) {
+    case 0x30:
+        reg = &env->sbuf_tag[(addr >> 3) & 7];
+        break;
+    case 0x31:
+        reg = &env->sbuf_data[(addr >> 3) & 7];
+        break;
+    default:
+        env->sbuf_ctrl = val & SBUF_CTRL_MASK;
+        return;
+    }
+    if (size < 8) {
+        if (addr & 4) {
+            val = deposit64(*reg, 0, 32, val);
+        } else {
+            val = deposit64(*reg, 32, 32, val);
+        }
+    }
+    *reg = asi == 0x30 ? val & SBUF_TAG_MASK : val;
+}
+
 uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
                        int asi, uint32_t memop)
 {
@@ -751,9 +807,17 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
         }
         break;
     }
-    case 0x30: /* Turbosparc secondary cache diagnostic */
-    case 0x31: /* Turbosparc RAM snoop */
-    case 0x32: /* Turbosparc page table descriptor diagnostic */
+    case 0x30: /* SuperSPARC store buffer tags, or Turbosparc secondary
+                  cache diagnostic */
+    case 0x31: /* SuperSPARC store buffer data, or Turbosparc RAM snoop */
+    case 0x32: /* SuperSPARC store buffer control, or Turbosparc page table
+                  descriptor diagnostic */
+        if (env->def.features & CPU_FEATURE_SBUF_DIAG) {
+            ret = sbuf_diag_ld(env, asi, addr, size);
+        } else {
+            ret = 0;
+        }
+        break;
     case 0x39: /* data cache diagnostic register */
         ret = 0;
         break;
@@ -1137,6 +1201,10 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, uint64_t val,
                   Turbosparc snoop RAM */
     case 0x32: /* store buffer control or Turbosparc page table
                   descriptor diagnostic */
+        if (env->def.features & CPU_FEATURE_SBUF_DIAG) {
+            sbuf_diag_st(env, asi, addr, size, val);
+        }
+        break;
     case 0x36: /* I-cache flash clear */
     case 0x37: /* D-cache flash clear */
         break;

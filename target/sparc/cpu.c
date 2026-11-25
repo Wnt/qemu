@@ -450,7 +450,7 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_trcr_mask = 0xffffffff,
         .nwindows = 8,
         .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_BUSERR_ACCESS_EXC |
-                    CPU_FEATURE_BOOT_MODE_IFETCH,
+                    CPU_FEATURE_BOOT_MODE_IFETCH | CPU_FEATURE_SBUF_DIAG,
     },
     {
         .name = "TI-SuperSparc-50", /* STP1020PGA */
@@ -464,7 +464,7 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_trcr_mask = 0xffffffff,
         .nwindows = 8,
         .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_BUSERR_ACCESS_EXC |
-                    CPU_FEATURE_BOOT_MODE_IFETCH,
+                    CPU_FEATURE_BOOT_MODE_IFETCH | CPU_FEATURE_SBUF_DIAG,
     },
     {
         .name = "TI-SuperSparc-51",
@@ -479,7 +479,7 @@ static const sparc_def_t sparc_defs[] = {
         .mxcc_version = 0x00000104,
         .nwindows = 8,
         .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_BUSERR_ACCESS_EXC |
-                    CPU_FEATURE_BOOT_MODE_IFETCH,
+                    CPU_FEATURE_BOOT_MODE_IFETCH | CPU_FEATURE_SBUF_DIAG,
     },
     {
         .name = "TI-SuperSparc-60", /* STP1020APGA */
@@ -493,7 +493,7 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_trcr_mask = 0xffffffff,
         .nwindows = 8,
         .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_BUSERR_ACCESS_EXC |
-                    CPU_FEATURE_BOOT_MODE_IFETCH,
+                    CPU_FEATURE_BOOT_MODE_IFETCH | CPU_FEATURE_SBUF_DIAG,
     },
     {
         .name = "TI-SuperSparc-61",
@@ -508,7 +508,7 @@ static const sparc_def_t sparc_defs[] = {
         .mxcc_version = 0x00000104,
         .nwindows = 8,
         .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_BUSERR_ACCESS_EXC |
-                    CPU_FEATURE_BOOT_MODE_IFETCH,
+                    CPU_FEATURE_BOOT_MODE_IFETCH | CPU_FEATURE_SBUF_DIAG,
     },
     {
         .name = "TI-SuperSparc-II",
@@ -523,7 +523,7 @@ static const sparc_def_t sparc_defs[] = {
         .mxcc_version = 0x00000104,
         .nwindows = 8,
         .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_BUSERR_ACCESS_EXC |
-                    CPU_FEATURE_BOOT_MODE_IFETCH,
+                    CPU_FEATURE_BOOT_MODE_IFETCH | CPU_FEATURE_SBUF_DIAG,
     },
     {
         .name = "LEON2",
@@ -576,6 +576,7 @@ static const char * const feature_name[] = {
     [CPU_FEATURE_BIT_FSMULD] = "fsmuld",
     [CPU_FEATURE_BIT_BUSERR_ACCESS_EXC] = "buserr-access-exc",
     [CPU_FEATURE_BIT_BOOT_MODE_IFETCH] = "boot-mode-ifetch",
+    [CPU_FEATURE_BIT_SBUF_DIAG] = "sbuf-diag",
 #endif
 };
 
@@ -1020,6 +1021,8 @@ static const Property sparc_cpu_properties[] = {
                     CPU_FEATURE_BIT_BUSERR_ACCESS_EXC, false),
     DEFINE_PROP_BIT("boot-mode-ifetch", SPARCCPU, env.def.features,
                     CPU_FEATURE_BIT_BOOT_MODE_IFETCH, false),
+    DEFINE_PROP_BIT("sbuf-diag", SPARCCPU, env.def.features,
+                    CPU_FEATURE_BIT_SBUF_DIAG, false),
 #endif
     DEFINE_PROP_UNSIGNED("iu-version", SPARCCPU, env.def.iu_version, 0,
                          qdev_prop_uint64, target_ulong),

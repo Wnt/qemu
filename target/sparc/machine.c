@@ -242,6 +242,38 @@ static int solaris_idle_mp_post_load(void *opaque, int version_id)
     return 0;
 }
 
+/*
+ * The SuperSPARC store buffer diagnostic registers: sent only when the
+ * guest has written them (Sun's boot PROMs do, OpenBIOS and the operating
+ * systems don't), so that other streams still load on older QEMU.
+ */
+static bool sbuf_diag_needed(void *opaque)
+{
+    SPARCCPU *cpu = opaque;
+    CPUSPARCState *env = &cpu->env;
+    int i;
+
+    for (i = 0; i < 8; i++) {
+        if (env->sbuf_tag[i] || env->sbuf_data[i]) {
+            return true;
+        }
+    }
+    return env->sbuf_ctrl != 0;
+}
+
+static const VMStateDescription vmstate_sbuf_diag = {
+    .name = "cpu/sbuf_diag",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = sbuf_diag_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64_ARRAY(env.sbuf_tag, SPARCCPU, 8),
+        VMSTATE_UINT64_ARRAY(env.sbuf_data, SPARCCPU, 8),
+        VMSTATE_UINT32(env.sbuf_ctrl, SPARCCPU),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription vmstate_solaris_idle_mp = {
     .name = "cpu/solaris_idle_mp",
     .version_id = 1,
@@ -386,6 +418,7 @@ const VMStateDescription vmstate_sparc_cpu = {
         &vmstate_fq,
         &vmstate_fp_pending,
         &vmstate_solaris_idle_mp,
+        &vmstate_sbuf_diag,
         NULL
     },
 #endif
