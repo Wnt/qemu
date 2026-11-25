@@ -1230,9 +1230,26 @@ static void sun4m_hw_init(MachineState *machine)
                graphic_width, graphic_height, graphic_depth,
                hwdef->nvram_machine_id, "Sun4m");
 
-    if (hwdef->ecc_base)
-        ecc_init(hwdef->ecc_base, slavio_irq[28],
-                 hwdef->ecc_version);
+    if (hwdef->ecc_base) {
+        uint32_t ecc_version = hwdef->ecc_version;
+        g_autofree char *prom = g_path_get_basename(machine->firmware ?:
+                                                    PROM_FILENAME);
+
+        /*
+         * The SS-10's EMC and the SS-20's SMC decode eight SIMM slots of
+         * 64 MB, 512 MB in all, and Solaris counts a page above that as no
+         * memory on them: with more RAM it panics in startup.  The
+         * SS-600MP's MCC has no such limit, so present that one when the
+         * machine has more than 512 MB and runs OpenBIOS.  The Sun PROMs
+         * know only the machine's own controller: with the MCC the SS-20
+         * PROM stops after its CPU probe, with the SMC it uses 512 MB.
+         */
+        if (machine->ram_size > 512 * MiB &&
+            g_str_has_prefix(prom, "openbios")) {
+            ecc_version = 0x00000000; /* MCC: version 0, implementation 0 */
+        }
+        ecc_init(hwdef->ecc_base, slavio_irq[28], ecc_version);
+    }
 
     dev = qdev_new(TYPE_FW_CFG_MEM);
     fw_cfg = FW_CFG(dev);
