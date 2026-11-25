@@ -94,6 +94,18 @@ struct SLAVIO_TIMERState {
 #define TIMER_PERIOD       500ULL // 500ns
 #define LIMIT_TO_PERIODS(l) (((l) >> 9) - 1)
 #define PERIODS_TO_LIMIT(l) (((l) + 1) << 9)
+/*
+ * The user timer counts up to TIMER_MAX_COUNT64, sets the limit bit
+ * (bit 63, bit 31 of the MSW) there and wraps. Its ptimer counts the
+ * ticks left to TIMER_MAX_COUNT64 exactly: a counter written while
+ * stopped reads back as written (TIMER_MAX_COUNT64 too), and one started
+ * at TIMER_MAX_COUNT64 sets the limit bit at once. (LIMIT_TO_PERIODS()
+ * gives -1 there, and the timer never expired.)
+ */
+#define USER_TO_PERIODS(l)  ((l) >> 9)
+#define PERIODS_TO_USER(l)  ((l) << 9)
+/* the timer configuration register has a bit for each of 4 CPU slots */
+#define TIMER_MODE_MASK     0xf
 
 static int slavio_timer_is_user(TimerContext *tc)
 {
@@ -114,7 +126,11 @@ static void slavio_timer_get_out(CPUTimerState *t)
     } else {
         limit = t->limit;
     }
-    count = limit - PERIODS_TO_LIMIT(ptimer_get_count(t->timer));
+    if (t->limit == TIMER_MAX_COUNT64) { /* user timer */
+        count = limit - PERIODS_TO_USER(ptimer_get_count(t->timer));
+    } else {
+        count = limit - PERIODS_TO_LIMIT(ptimer_get_count(t->timer));
+    }
 
     trace_slavio_timer_get_out(t->limit, t->counthigh, t->count);
     t->count = count & TIMER_COUNT_MASK32;
@@ -223,7 +239,7 @@ static void slavio_timer_mem_writel(void *opaque, hwaddr addr,
             t->reached = 0;
             count = ((uint64_t)t->counthigh << 32) | t->count;
             trace_slavio_timer_mem_writel_limit(timer_index, count);
-            ptimer_set_count(t->timer, LIMIT_TO_PERIODS(t->limit - count));
+            ptimer_set_count(t->timer, USER_TO_PERIODS(t->limit - count));
         } else {
             // set limit, reset counter
             qemu_irq_lower(t->irq);
@@ -248,7 +264,7 @@ static void slavio_timer_mem_writel(void *opaque, hwaddr addr,
             count = ((uint64_t)t->counthigh) << 32 | t->count;
             trace_slavio_timer_mem_writel_limit(timer_index, count);
             ptimer_transaction_begin(t->timer);
-            ptimer_set_count(t->timer, LIMIT_TO_PERIODS(t->limit - count));
+            ptimer_set_count(t->timer, USER_TO_PERIODS(t->limit - count));
             ptimer_transaction_commit(t->timer);
         } else {
             trace_slavio_timer_mem_writel_counter_invalid();
@@ -282,6 +298,7 @@ static void slavio_timer_mem_writel(void *opaque, hwaddr addr,
         break;
     case TIMER_MODE:
         if (timer_index == 0) {
+            uint32_t present = (1u << s->num_cpus) - 1;
             unsigned int i;
 
             for (i = 0; i < s->num_cpus; i++) {
@@ -317,6 +334,12 @@ static void slavio_timer_mem_writel(void *opaque, hwaddr addr,
                 }
                 ptimer_transaction_commit(curr_timer->timer);
             }
+            /*
+             * The bits of the slots without a CPU are kept too, as on
+             * the board; there is no timer behind them.
+             */
+            s->cputimer_mode = (s->cputimer_mode & present) |
+                               (val & TIMER_MODE_MASK & ~present);
         } else {
             trace_slavio_timer_mem_writel_mode_invalid();
         }
