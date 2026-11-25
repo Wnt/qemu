@@ -686,6 +686,22 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
                                          " address, size: %d\n", addr, size);
             }
             break;
+        case 0x01c00000: /* MXCC stream data registers 0-3, and again */
+        case 0x01c00008: /* at 0x01c00020-0x01c00038 */
+        case 0x01c00010:
+        case 0x01c00018:
+        case 0x01c00020:
+        case 0x01c00028:
+        case 0x01c00030:
+        case 0x01c00038:
+            if (size == 8 && env->def.mxcc_version) {
+                ret = env->mxccdata[(addr >> 3) & 3];
+            } else {
+                qemu_log_mask(LOG_UNIMP,
+                              "%08x: unimplemented access size: %d\n", addr,
+                              size);
+            }
+            break;
         case 0x01c00a00: /* MXCC control register */
             if (size == 8) {
                 ret = env->mxccregs[3];
@@ -915,36 +931,16 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, uint64_t val,
             }
             break;
 
-        case 0x01c00000: /* MXCC stream data register 0 */
+        case 0x01c00000: /* MXCC stream data registers 0-3, and again */
+        case 0x01c00008: /* at 0x01c00020-0x01c00038 */
+        case 0x01c00010:
+        case 0x01c00018:
+        case 0x01c00020:
+        case 0x01c00028:
+        case 0x01c00030:
+        case 0x01c00038:
             if (size == 8) {
-                env->mxccdata[0] = val;
-            } else {
-                qemu_log_mask(LOG_UNIMP,
-                              "%08x: unimplemented access size: %d\n", addr,
-                              size);
-            }
-            break;
-        case 0x01c00008: /* MXCC stream data register 1 */
-            if (size == 8) {
-                env->mxccdata[1] = val;
-            } else {
-                qemu_log_mask(LOG_UNIMP,
-                              "%08x: unimplemented access size: %d\n", addr,
-                              size);
-            }
-            break;
-        case 0x01c00010: /* MXCC stream data register 2 */
-            if (size == 8) {
-                env->mxccdata[2] = val;
-            } else {
-                qemu_log_mask(LOG_UNIMP,
-                              "%08x: unimplemented access size: %d\n", addr,
-                              size);
-            }
-            break;
-        case 0x01c00018: /* MXCC stream data register 3 */
-            if (size == 8) {
-                env->mxccdata[3] = val;
+                env->mxccdata[(addr >> 3) & 3] = val;
             } else {
                 qemu_log_mask(LOG_UNIMP,
                               "%08x: unimplemented access size: %d\n", addr,
