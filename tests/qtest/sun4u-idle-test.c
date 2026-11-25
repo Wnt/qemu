@@ -22,6 +22,13 @@
  * level 0, as the BSDs do: the CPU must halt there, not at level 14 or
  * 15, not with need_resched() set or interrupts disabled.
  *
+ * A tick that fires between QEMU's last check for a pending interrupt and
+ * the halt must not be slept through: QEMU writes the trace of the halt
+ * (sparc64_idle) between the two, to a FIFO the test has filled, so the
+ * CPU stops there with no interrupt pending until the test reads the
+ * FIFO, and a tick fires meanwhile. At level 14 (Linux) it raises no
+ * interrupt request, only clears the halted state.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -573,6 +580,102 @@ static void test_idle(const void *data)
     }
 }
 
+#ifndef _WIN32
+/* Read what QEMU has written to the FIFO */
+static void drain(int fd)
+{
+    char buf[4096];
+
+    while (read(fd, buf, sizeof(buf)) > 0) {
+        /* nothing */
+    }
+}
+
+/*
+ * The tick case with the CPU held between the helper's check and the
+ * halt until a tick has fired there: it must take the tick and go on,
+ * waking for each tick after it.
+ */
+static void test_tick_race(const void *data)
+{
+    const IdleTest *t = data;
+    g_autofree char *prom = write_prom(t->kernel, t->c);
+    g_autofree char *dir = g_dir_make_tmp("sun4u-idle-XXXXXX", NULL);
+    g_autofree char *fifo = g_build_filename(dir, "trace", NULL);
+    gint64 end = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND;
+    char buf[4096] = { 0 };
+    QTestState *qts;
+    uint64_t r0, k0, rounds, ticks;
+    bool held;
+    int fd, i;
+
+    g_assert_nonnull(dir);
+    g_assert_cmpint(mkfifo(fifo, 0600), ==, 0);
+    fd = open(fifo, O_RDWR | O_NONBLOCK);
+    g_assert_cmpint(fd, >=, 0);
+    /* Full: the first write of the trace waits for the test to read */
+    while (write(fd, buf, sizeof(buf)) > 0) {
+        /* nothing */
+    }
+    while (write(fd, buf, 1) > 0) {
+        /* nothing */
+    }
+
+    qts = qtest_initf("-machine %s -accel tcg -nodefaults -bios %s "
+                      "-trace sparc64_idle -D %s", t->c->machine, prom, fifo);
+    while (qtest_readq(qts, RAM_ROUNDS) == 0) {
+        g_assert_cmpint(g_get_monotonic_time(), <, end);
+        g_usleep(1000);
+    }
+    /*
+     * Held: no round and no tick for 50 ms, in which the tick (every
+     * millisecond) fires
+     */
+    end = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+    r0 = qtest_readq(qts, RAM_ROUNDS);
+    k0 = qtest_readq(qts, RAM_TICKS);
+    do {
+        g_usleep(50 * 1000);
+        rounds = qtest_readq(qts, RAM_ROUNDS);
+        ticks = qtest_readq(qts, RAM_TICKS);
+        held = rounds == r0 && ticks == k0;
+        r0 = rounds;
+        k0 = ticks;
+    } while (!held && g_get_monotonic_time() < end);
+
+    /* Let it go on, and count the ticks it takes after that */
+    for (i = 0; i < 300; i++) {
+        drain(fd);
+        g_usleep(1000);
+    }
+    r0 = qtest_readq(qts, RAM_ROUNDS);
+    k0 = qtest_readq(qts, RAM_TICKS);
+    for (i = 0; i < 300; i++) {
+        drain(fd);
+        g_usleep(1000);
+    }
+    rounds = qtest_readq(qts, RAM_ROUNDS) - r0;
+    ticks = qtest_readq(qts, RAM_TICKS) - k0;
+    g_assert_cmphex(qtest_readq(qts, RAM_TRAP), ==, 0);
+    drain(fd);
+    close(fd);
+    qtest_quit(qts);
+    unlink(fifo);
+    rmdir(dir);
+    unlink(prom);
+    g_test_message("held %d, then %" PRIu64 " rounds, %" PRIu64
+                   " ticks in 300 ms", held, rounds, ticks);
+
+    if (!held) {
+        /* The trace didn't wait (QEMU built without the log backend) */
+        g_test_skip("the trace of sparc64_idle did not hold the CPU");
+        return;
+    }
+    g_assert_cmpuint(ticks, >, 50);
+    g_assert_cmpuint(rounds, >, 0);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     static const char *const kernels[] = {
@@ -618,6 +721,7 @@ int main(int argc, char **argv)
         { "tick", "sun4u", 0, PS_PEF_PRIV_IE, 0, true, true },
     };
     static IdleTest tests[ARRAY_SIZE(kernels) * ARRAY_SIZE(linux_cases)];
+    static IdleTest race_tests[ARRAY_SIZE(kernels)];
     int k, i, n = 0;
 
     g_test_init(&argc, &argv, NULL);
@@ -638,6 +742,15 @@ int main(int argc, char **argv)
                 t->kernel = k;
                 t->c = &c[i];
                 qtest_add_data_func(name, t, test_idle);
+#ifndef _WIN32
+                if (c[i].tick) {
+                    g_autofree char *race = g_strdup_printf(
+                        "sun4u-idle/%s/tick-race", kernels[k]);
+
+                    race_tests[k] = *t;
+                    qtest_add_data_func(race, &race_tests[k], test_tick_race);
+                }
+#endif
             }
         }
     }

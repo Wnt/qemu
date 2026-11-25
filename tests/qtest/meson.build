@@ -15,6 +15,7 @@ slow_qtests = {
   'pxe-test': 610,
   'prom-env-test': 360,
   'boot-serial-test': 360,
+  'sun4u-idle-test': 240,
   'qos-test': 120,
   'vmgenid-test': 610,
 }
