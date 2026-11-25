@@ -20,3 +20,4 @@ FEATURE(CRYPTO)
 FEATURE(BUSERR_ACCESS_EXC) /* Bus error on a load or fetch: access exception */
 FEATURE(BOOT_MODE_IFETCH) /* Boot mode sends fetches to the PROM, MMU on or off */
 FEATURE(SBUF_DIAG) /* SuperSPARC store buffer diagnostic registers */
+FEATURE(CACHE_DIAG) /* SuperSPARC cache tag and data RAMs (ASI 0x0c-0x0f) */

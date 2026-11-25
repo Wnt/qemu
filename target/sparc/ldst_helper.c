@@ -660,6 +660,94 @@ static void sbuf_diag_st(CPUSPARCState *env, int asi, target_ulong addr,
     *reg = asi == 0x30 ? val & SBUF_TAG_MASK : val;
 }
 
+/*
+ * SuperSPARC cache tag and data RAMs through the diagnostic ASIs (as in
+ * Linux's asm/viking.h and SunOS's Viking module code): the way in bits
+ * 28-26, the set in bits 11-6 (I-cache) or 11-5 (D-cache), the doubleword
+ * of the line in the bits below it (data); bit 31 selects the physical
+ * tag and bit 30 the set tag. The masks are the bits Sun's boot PROMs
+ * write and read back in their cache RAM tests. Returns NULL for an
+ * address that selects no entry.
+ */
+#define ICACHE_STAG_MASK    0x0000000000001f1eULL
+#define ICACHE_PTAG_MASK    0x0300000000ffffffULL
+#define DCACHE_STAG_MASK    0x0000000000000f0eULL
+#define DCACHE_PTAG_MASK    0x0101010000ffffffULL
+
+static uint64_t *cache_diag_entry(CPUSPARCState *env, int asi,
+                                  target_ulong addr, uint64_t *mask)
+{
+    unsigned int way = extract32(addr, 26, 3);
+    unsigned int iline = way * SPARC_ICACHE_SETS + extract32(addr, 6, 6);
+    unsigned int dline = way * SPARC_DCACHE_SETS + extract32(addr, 5, 7);
+
+    *mask = ~0ULL;
+    switch (asi) {
+    case ASI_M_TXTC_TAG:
+        if (way >= SPARC_ICACHE_WAYS) {
+            return NULL;
+        } else if (addr & 0x80000000) {
+            *mask = ICACHE_PTAG_MASK;
+            return &env->icache_ptag[iline];
+        } else if (addr & 0x40000000) {
+            *mask = ICACHE_STAG_MASK;
+            return &env->icache_stag[iline];
+        }
+        return NULL;
+    case ASI_M_TXTC_DATA:
+        if (way >= SPARC_ICACHE_WAYS) {
+            return NULL;
+        }
+        return &env->icache_data[iline * SPARC_ICACHE_DWORDS +
+                                 extract32(addr, 3, 3)];
+    case ASI_M_DATAC_TAG:
+        if (way >= SPARC_DCACHE_WAYS) {
+            return NULL;
+        } else if (addr & 0x80000000) {
+            *mask = DCACHE_PTAG_MASK;
+            return &env->dcache_ptag[dline];
+        } else if (addr & 0x40000000) {
+            *mask = DCACHE_STAG_MASK;
+            return &env->dcache_stag[dline];
+        }
+        return NULL;
+    default: /* ASI_M_DATAC_DATA */
+        if (way >= SPARC_DCACHE_WAYS) {
+            return NULL;
+        }
+        return &env->dcache_data[dline * SPARC_DCACHE_DWORDS +
+                                 extract32(addr, 3, 2)];
+    }
+}
+
+static uint64_t cache_diag_ld(CPUSPARCState *env, int asi, target_ulong addr,
+                              int size)
+{
+    uint64_t mask;
+    uint64_t *entry = cache_diag_entry(env, asi, addr, &mask);
+    uint64_t val = entry ? *entry : 0;
+
+    if (size < 8) { /* a word of the doubleword: the high one first */
+        val = (addr & 4) ? (uint32_t)val : val >> 32;
+    }
+    return val;
+}
+
+static void cache_diag_st(CPUSPARCState *env, int asi, target_ulong addr,
+                          int size, uint64_t val)
+{
+    uint64_t mask;
+    uint64_t *entry = cache_diag_entry(env, asi, addr, &mask);
+
+    if (!entry) {
+        return;
+    }
+    if (size < 8) {
+        val = deposit64(*entry, (addr & 4) ? 0 : 32, 32, val);
+    }
+    *entry = val & mask;
+}
+
 uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
                        int asi, uint32_t memop)
 {
@@ -791,6 +879,9 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
     case ASI_M_TXTC_DATA:  /* SparcStation 5 I-cache data */
     case ASI_M_DATAC_TAG:  /* SparcStation 5 D-cache tag */
     case ASI_M_DATAC_DATA: /* SparcStation 5 D-cache data */
+        if (env->def.features & CPU_FEATURE_CACHE_DIAG) {
+            ret = cache_diag_ld(env, asi, addr, size);
+        }
         break;
     case 0x21 ... 0x2f: /* MMU passthrough, 0x100000000 to 0xfffffffff */
     {
@@ -1156,6 +1247,10 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, uint64_t val,
     case ASI_M_TXTC_DATA:  /* I-cache data */
     case ASI_M_DATAC_TAG:  /* D-cache tag */
     case ASI_M_DATAC_DATA: /* D-cache data */
+        if (env->def.features & CPU_FEATURE_CACHE_DIAG) {
+            cache_diag_st(env, asi, addr, size, val);
+        }
+        break;
     case ASI_M_FLUSH_PAGE:   /* I/D-cache flush page */
     case ASI_M_FLUSH_SEG:    /* I/D-cache flush segment */
     case ASI_M_FLUSH_REGION: /* I/D-cache flush region */

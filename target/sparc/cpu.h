@@ -522,6 +522,28 @@ struct CPUArchState {
     uint64_t sbuf_tag[8];
     uint64_t sbuf_data[8];
     uint32_t sbuf_ctrl;
+    /*
+     * SuperSPARC (TMS390Z50) cache tag and data RAMs as the diagnostic
+     * ASIs 0x0c-0x0f see them (CPU_FEATURE_CACHE_DIAG): the I-cache has 5
+     * ways of 64 sets with 64-byte lines, the D-cache 4 ways of 128 sets
+     * with 32-byte lines; each line has a set tag and a physical tag.
+     * Indexed [way][set] (and [doubleword]). Only kept for the guest to
+     * read back; QEMU doesn't cache through them.
+     */
+#define SPARC_ICACHE_WAYS   5
+#define SPARC_ICACHE_SETS   64
+#define SPARC_ICACHE_DWORDS 8
+#define SPARC_DCACHE_WAYS   4
+#define SPARC_DCACHE_SETS   128
+#define SPARC_DCACHE_DWORDS 4
+    uint64_t icache_stag[SPARC_ICACHE_WAYS * SPARC_ICACHE_SETS];
+    uint64_t icache_ptag[SPARC_ICACHE_WAYS * SPARC_ICACHE_SETS];
+    uint64_t icache_data[SPARC_ICACHE_WAYS * SPARC_ICACHE_SETS *
+                         SPARC_ICACHE_DWORDS];
+    uint64_t dcache_stag[SPARC_DCACHE_WAYS * SPARC_DCACHE_SETS];
+    uint64_t dcache_ptag[SPARC_DCACHE_WAYS * SPARC_DCACHE_SETS];
+    uint64_t dcache_data[SPARC_DCACHE_WAYS * SPARC_DCACHE_SETS *
+                         SPARC_DCACHE_DWORDS];
     uint64_t prom_addr;
     /*
      * The TLB holds an entry that sparc_cpu_tlb_fill made for a failed
