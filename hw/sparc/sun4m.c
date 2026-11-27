@@ -111,6 +111,7 @@ struct sun4m_hwdef {
     uint32_t iommu_version;
     uint16_t machine_id;
     uint8_t nvram_machine_id;
+    bool timer_read_ahead;      /* a counter read moves on (slavio_timer) */
 };
 
 struct Sun4mMachineClass {
@@ -389,7 +390,8 @@ static DeviceState *slavio_intctl_init(hwaddr addr,
 #define CPU_TIMER_OFFSET(cpu) (0x1000ULL * cpu)
 
 static void slavio_timer_init_all(hwaddr addr, qemu_irq master_irq,
-                                  qemu_irq *cpu_irqs, unsigned int num_cpus)
+                                  qemu_irq *cpu_irqs, unsigned int num_cpus,
+                                  bool read_ahead)
 {
     DeviceState *dev;
     SysBusDevice *s;
@@ -397,6 +399,7 @@ static void slavio_timer_init_all(hwaddr addr, qemu_irq master_irq,
 
     dev = qdev_new("slavio_timer");
     qdev_prop_set_uint32(dev, "num_cpus", num_cpus);
+    qdev_prop_set_bit(dev, "read-ahead", read_ahead);
     s = SYS_BUS_DEVICE(dev);
     sysbus_realize_and_unref(s, &error_fatal);
     sysbus_connect_irq(s, 0, master_irq);
@@ -1101,7 +1104,8 @@ static void sun4m_hw_init(MachineState *machine)
     sysbus_mmio_map(s, 0, hwdef->nvram_base);
     nvram = NVRAM(dev);
 
-    slavio_timer_init_all(hwdef->counter_base, slavio_irq[19], slavio_cpu_irq, smp_cpus);
+    slavio_timer_init_all(hwdef->counter_base, slavio_irq[19], slavio_cpu_irq,
+                          smp_cpus, hwdef->timer_read_ahead);
 
     /* Slavio TTYA (base+4, Linux ttyS0) is the first QEMU serial device
        Slavio TTYB (base+0, Linux ttyS1) is the second QEMU serial device */
@@ -1426,6 +1430,12 @@ static void ss600mp_class_init(ObjectClass *oc, const void *data)
         .ecc_version  = 0x00000000, /* version 0, implementation 0 */
         .nvram_machine_id = 0x71,
         .machine_id = ss600mp_id,
+        /*
+         * Its boot PROM reads a running counter twice a few instructions
+         * apart and wants the second value greater, as it is on the board,
+         * where a read takes longer than the 500 ns tick.
+         */
+        .timer_read_ahead = true,
         .iommu_version = 0x01000000,
         .max_mem = 0xf00000000ULL,
     };
