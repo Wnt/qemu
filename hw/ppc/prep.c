@@ -378,9 +378,15 @@ static void ibm_40p_init(MachineState *machine)
 
     /*
      * The IBM firmware tells the OS in the residual data that the bus runs
-     * at 60 MHz with 4 bus clocks per time-base tick, so 15 MHz.
+     * at 60 MHz with 4 bus clocks per time-base tick, so 15 MHz. The 601
+     * RTC and decrementer count nanoseconds, so it runs on a 1 GHz time
+     * base instead.
      */
-    cpu_ppc_tb_init(env, 60UL * 1000UL * 1000UL / 4);
+    if (env->flags & POWERPC_FLAG_601) {
+        cpu_ppc_tb_init(env, NANOSECONDS_PER_SECOND);
+    } else {
+        cpu_ppc_tb_init(env, 60UL * 1000UL * 1000UL / 4);
+    }
     qemu_register_reset(ppc_prep_reset, cpu);
 
     /* allocate and load firmware */
