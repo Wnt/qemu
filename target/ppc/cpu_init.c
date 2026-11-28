@@ -3290,7 +3290,7 @@ static void register_601_sprs(CPUPPCState *env)
                  0x00000000);
     spr_register(env, SPR_HID0, "HID0",
                  SPR_NOACCESS, SPR_NOACCESS,
-                 &spr_read_generic, &spr_write_generic,
+                 &spr_read_generic, &spr_write_601_hid0,
                  0x80010080);
     spr_register(env, SPR_HID1, "HID1",
                  SPR_NOACCESS, SPR_NOACCESS,

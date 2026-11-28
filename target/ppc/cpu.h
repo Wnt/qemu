@@ -2445,6 +2445,8 @@ void ppc_compat_add_property(Object *obj, const char *name,
 #define E500_L2CSR0_L2LFC   (1 << 10)   /* L2 cache lock flash clear */
 
 /* HID0 bits */
+/* Bit 28 in IBM numbering: LE mode (LM) on the 601, and the latch-driven
+ * endian munge on the 6xx. */
 #define HID0_6XX_LE_MUNGE   (1 << 3)
 #define HID0_DEEPNAP        (1 << 24)           /* pre-2.06 */
 #define HID0_DOZE           (1 << 23)           /* pre-2.06 */
@@ -3113,6 +3115,9 @@ static inline bool ppc_interrupts_little_endian(const PowerPCCPU *cpu, bool hv)
             ile = !!(env->spr[SPR_HID0] & HID0_HILE);
         }
 
+    } else if (env->flags & POWERPC_FLAG_601) {
+        /* The 601 has no MSR[ILE]: it is little-endian iff HID0[LM] is set */
+        ile = !!(env->spr[SPR_HID0] & HID0_6XX_LE_MUNGE);
     } else if (env->platform_le) {
         ile = true;
     } else if (pcc->lpcr_mask & LPCR_ILE) {

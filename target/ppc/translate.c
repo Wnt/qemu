@@ -831,7 +831,23 @@ void spr_write_tbu40(DisasContext *ctx, int sprn, int gprn)
 #endif
 
 #if !defined(CONFIG_USER_ONLY)
-/* PowerPC 601 RTC and unified BATs */
+/* PowerPC 601 RTC, unified BATs and HID0 */
+void spr_write_601_hid0(DisasContext *ctx, int sprn, int gprn)
+{
+    /*
+     * HID0[LM] may have changed. The 601 fetches instructions in 64-byte
+     * blocks, and the block this mtspr is in was fetched before the change,
+     * so what is left of it still executes in the old order; firmware pads
+     * it with syncs for that reason. Give the helper that many instructions.
+     */
+    int off = (ctx->cia + 4) & 63;
+    int shadow = off ? (64 - off) >> 2 : 0;
+
+    gen_helper_store_hid0_601(tcg_env, cpu_gpr[gprn],
+                              tcg_constant_i32(shadow));
+    ctx->base.is_jmp = DISAS_EXIT_UPDATE;
+}
+
 void spr_read_601_rtcl(DisasContext *ctx, int gprn, int sprn)
 {
     translator_io_start(&ctx->base);

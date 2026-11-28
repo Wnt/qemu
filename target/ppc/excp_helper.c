@@ -677,7 +677,12 @@ static void powerpc_excp_6xx(PowerPCCPU *cpu, int excp)
         break;
     }
 
-    if (ppc_interrupts_little_endian(cpu, !!(new_msr & MSR_HVB))) {
+    /*
+     * The 601 has no MSR[LE]: it takes its endian mode from HID0[LM], which
+     * an exception does not change, so the bit must not be set here.
+     */
+    if ((env->msr_mask & (1ull << MSR_LE)) &&
+        ppc_interrupts_little_endian(cpu, !!(new_msr & MSR_HVB))) {
         new_msr |= (target_ulong)1 << MSR_LE;
     }
     env->spr[SPR_SRR0] = env->nip;
