@@ -835,10 +835,10 @@ void spr_write_tbu40(DisasContext *ctx, int sprn, int gprn)
 void spr_write_601_hid0(DisasContext *ctx, int sprn, int gprn)
 {
     /*
-     * HID0[LM] may have changed. The 601 fetches instructions in 64-byte
-     * blocks, and the block this mtspr is in was fetched before the change,
-     * so what is left of it still executes in the old order; firmware pads
-     * it with syncs for that reason. Give the helper that many instructions.
+     * HID0[LM] may have changed. Going little-endian, the 601 keeps fetching
+     * in the old order until the end of the 64-byte block this mtspr is in,
+     * because that block was fetched before the change; firmware pads it with
+     * syncs for that reason. Give the helper that many instructions.
      */
     int off = (ctx->cia + 4) & 63;
     int shadow = off ? (64 - off) >> 2 : 0;

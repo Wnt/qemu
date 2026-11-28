@@ -885,16 +885,27 @@ void ppc_set_platform_le(CPUPPCState *env, bool le)
 void HELPER(store_hid0_601)(CPUPPCState *env, target_ulong val, uint32_t shadow)
 {
     bool old_le = env->hflags & (1 << HFLAGS_LE);
+    bool new_le;
 
     env->spr[SPR_HID0] = (uint32_t)val;
     ppc_set_platform_le(env, env->platform_le);
+    new_le = env->hflags & (1 << HFLAGS_LE);
+    if (old_le == new_le) {
+        return;
+    }
     /*
-     * The block that this mtspr is in was fetched before the mode changed,
-     * so the instructions left in it still execute in the old order: the
-     * 601 UM's switch sequence pads them with syncs.
+     * Going big-endian to little-endian, only what is left of the 64-byte
+     * fetch block this mtspr is in still executes in the old order: the
+     * translator works that window out, since only it knows where the
+     * mtspr is, and firmware pads the block with syncs for it.
+     *
+     * Going the other way the 601 keeps fetching in the old (little-endian)
+     * order until the instruction stream is flushed, which is how firmware
+     * reaches the rfi that leaves the mode with little-endian-encoded
+     * syncs in front of it.
      */
-    if (shadow > 0 && old_le != !!(env->hflags & (1 << HFLAGS_LE))) {
-        env->fetch_shadow = shadow;
+    env->fetch_shadow = old_le ? PPC_FETCH_SHADOW_601_LEAVE : shadow;
+    if (env->fetch_shadow > 0) {
         env->fetch_shadow_le = old_le;
         hreg_compute_hflags(env);
     }
@@ -910,9 +921,9 @@ void ppc_fetch_order_switched(CPUPPCState *env, bool old_le)
     /*
      * The 6xx keeps executing what it prefetched in the old order, up to
      * PPC_FETCH_SHADOW instructions or until a branch, sc, rfi or isync.
-     * The 601 instead finishes the 64-byte instruction block that the
-     * mtspr to HID0[LM] is in: HELPER(store_hid0_601) sets that window,
-     * since only the translator knows where the mtspr is.
+     * The 601 sets its own window in HELPER(store_hid0_601) when HID0[LM]
+     * actually changes, because the window depends on the direction of the
+     * switch.
      */
     if (!(env->flags & POWERPC_FLAG_601)) {
         env->fetch_shadow = PPC_FETCH_SHADOW;

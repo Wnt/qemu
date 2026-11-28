@@ -1701,6 +1701,12 @@ void ppc_store_dawrx1(CPUPPCState *env, uint32_t value);
 void ppc_store_msr(CPUPPCState *env, target_ulong value);
 void ppc_set_platform_le(CPUPPCState *env, bool le);
 #define PPC_FETCH_SHADOW 6
+/*
+ * The 601 keeps fetching little-endian until the instruction stream is
+ * flushed when HID0[LM] is cleared, so the window spans the switch
+ * sequence up to the branch, sc, rfi or isync that ends it.
+ */
+#define PPC_FETCH_SHADOW_601_LEAVE 64
 void ppc_fetch_order_switched(CPUPPCState *env, bool old_le);
 
 /* Time-base and decrementer management */
