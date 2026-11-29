@@ -835,16 +835,11 @@ void spr_write_tbu40(DisasContext *ctx, int sprn, int gprn)
 void spr_write_601_hid0(DisasContext *ctx, int sprn, int gprn)
 {
     /*
-     * HID0[LM] may have changed. Going little-endian, the 601 keeps fetching
-     * in the old order until the end of the 64-byte block this mtspr is in,
-     * because that block was fetched before the change; firmware pads it with
-     * syncs for that reason. Give the helper that many instructions.
+     * HID0[LM] may have changed. The 601 keeps fetching what it has already
+     * prefetched in the old order and only switches when that stream is
+     * refetched, so the helper holds the old order until then.
      */
-    int off = (ctx->cia + 4) & 63;
-    int shadow = off ? (64 - off) >> 2 : 0;
-
-    gen_helper_store_hid0_601(tcg_env, cpu_gpr[gprn],
-                              tcg_constant_i32(shadow));
+    gen_helper_store_hid0_601(tcg_env, cpu_gpr[gprn]);
     ctx->base.is_jmp = DISAS_EXIT_UPDATE;
 }
 

@@ -882,7 +882,7 @@ void ppc_set_platform_le(CPUPPCState *env, bool le)
 }
 
 /* The 601 switches big- and little-endian mode with HID0[LM]. */
-void HELPER(store_hid0_601)(CPUPPCState *env, target_ulong val, uint32_t shadow)
+void HELPER(store_hid0_601)(CPUPPCState *env, target_ulong val)
 {
     bool old_le = env->hflags & (1 << HFLAGS_LE);
     bool new_le;
@@ -894,21 +894,19 @@ void HELPER(store_hid0_601)(CPUPPCState *env, target_ulong val, uint32_t shadow)
         return;
     }
     /*
-     * Going big-endian to little-endian, only what is left of the 64-byte
-     * fetch block this mtspr is in still executes in the old order: the
-     * translator works that window out, since only it knows where the
-     * mtspr is, and firmware pads the block with syncs for it.
+     * Either way the 601 keeps executing what it has already prefetched in
+     * the old order: 128 bytes of fetches, and only switches sooner when the
+     * instruction stream is refetched by a branch, sc, rfi or isync, which
+     * HELPER(fetch_shadow_step) uses to end the window.
      *
-     * Going the other way the 601 keeps fetching in the old (little-endian)
-     * order until the instruction stream is flushed, which is how firmware
-     * reaches the rfi that leaves the mode with little-endian-encoded
-     * syncs in front of it.
+     * Firmware depends on that. It writes HID0 and then runs a stretch of
+     * instructions encoded in the old order, such as the syncs and the PReP
+     * latch store that follow the write here, up to the synchronization that
+     * turns the new order on.
      */
-    env->fetch_shadow = old_le ? PPC_FETCH_SHADOW_601_LEAVE : shadow;
-    if (env->fetch_shadow > 0) {
-        env->fetch_shadow_le = old_le;
-        hreg_compute_hflags(env);
-    }
+    env->fetch_shadow = PPC_FETCH_SHADOW_601;
+    env->fetch_shadow_le = old_le;
+    hreg_compute_hflags(env);
 }
 
 void ppc_fetch_order_switched(CPUPPCState *env, bool old_le)
@@ -921,9 +919,8 @@ void ppc_fetch_order_switched(CPUPPCState *env, bool old_le)
     /*
      * The 6xx keeps executing what it prefetched in the old order, up to
      * PPC_FETCH_SHADOW instructions or until a branch, sc, rfi or isync.
-     * The 601 sets its own window in HELPER(store_hid0_601) when HID0[LM]
-     * actually changes, because the window depends on the direction of the
-     * switch.
+     * The 601 sets its own, longer window in HELPER(store_hid0_601) when
+     * HID0[LM] actually changes.
      */
     if (!(env->flags & POWERPC_FLAG_601)) {
         env->fetch_shadow = PPC_FETCH_SHADOW;

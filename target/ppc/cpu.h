@@ -1702,11 +1702,13 @@ void ppc_store_msr(CPUPPCState *env, target_ulong value);
 void ppc_set_platform_le(CPUPPCState *env, bool le);
 #define PPC_FETCH_SHADOW 6
 /*
- * The 601 keeps fetching little-endian until the instruction stream is
- * flushed when HID0[LM] is cleared, so the window spans the switch
- * sequence up to the branch, sc, rfi or isync that ends it.
+ * When HID0[LM] changes the 601 still has 128 bytes, 32 instructions, of
+ * fetches in flight, and runs them in the old order. A branch, sc, rfi or
+ * isync ends the window sooner. Both the PReP firmware and the Solaris Open
+ * Firmware pad that distance with endian-neutral instructions, so the code
+ * after the padding must already use the new order.
  */
-#define PPC_FETCH_SHADOW_601_LEAVE 64
+#define PPC_FETCH_SHADOW_601 32
 void ppc_fetch_order_switched(CPUPPCState *env, bool old_le);
 
 /* Time-base and decrementer management */
