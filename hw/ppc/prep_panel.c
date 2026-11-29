@@ -342,6 +342,8 @@ static void panel_disk_light(void *opaque, int n, int level)
 #define RES_HEAP        0x2a0c
 #define RES_HEAP_SIZE   0x4000
 #define RES_SEARCH      (256 * KiB)
+/* the firmware keeps them below 128 MiB, even with more RAM */
+#define RES_TOP_MAX     (128 * MiB)
 #define RES_POLL_MS     10
 #define RES_POLL_FOR_MS 10000
 
@@ -427,7 +429,7 @@ static void panel_res_poll(CPUState *cpu, run_on_cpu_data data)
 {
     PrepPanelState *s = data.host_ptr;
     int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
-    hwaddr top = current_machine->ram_size;
+    hwaddr top = MIN(current_machine->ram_size, RES_TOP_MAX);
     hwaddr start = top > RES_SEARCH ? top - RES_SEARCH : 0;
     g_autofree uint8_t *buf = g_malloc(top - start);
     uint8_t *res = NULL;
