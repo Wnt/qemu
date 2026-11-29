@@ -1702,13 +1702,15 @@ void ppc_store_msr(CPUPPCState *env, target_ulong value);
 void ppc_set_platform_le(CPUPPCState *env, bool le);
 #define PPC_FETCH_SHADOW 6
 /*
- * When HID0[LM] changes the 601 still has 128 bytes, 32 instructions, of
- * fetches in flight, and runs them in the old order. A branch, sc, rfi or
- * isync ends the window sooner. Both the PReP firmware and the Solaris Open
- * Firmware pad that distance with endian-neutral instructions, so the code
- * after the padding must already use the new order.
+ * The 601's instruction queue holds eight instructions, one 32-byte cache
+ * sector, and fills from the cache in a single cycle. When HID0[LM] changes,
+ * the instructions already queued still run in the old order; the switch only
+ * affects the fetch after them. A branch, sc, rfi or isync refetches and ends
+ * the window sooner. Both the PReP firmware and OS/2 pad exactly that distance
+ * with instructions encoded in the old order, followed by endian-neutral
+ * ones, so the code after the padding must already use the new order.
  */
-#define PPC_FETCH_SHADOW_601 32
+#define PPC_FETCH_SHADOW_601 8
 void ppc_fetch_order_switched(CPUPPCState *env, bool old_le);
 
 /* Time-base and decrementer management */

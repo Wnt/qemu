@@ -894,10 +894,11 @@ void HELPER(store_hid0_601)(CPUPPCState *env, target_ulong val)
         return;
     }
     /*
-     * Either way the 601 keeps executing what it has already prefetched in
-     * the old order: 128 bytes of fetches, and only switches sooner when the
-     * instruction stream is refetched by a branch, sc, rfi or isync, which
-     * HELPER(fetch_shadow_step) uses to end the window.
+     * Either way the 601 keeps executing what it has already queued in the
+     * old order: the eight instructions of its instruction queue, and only
+     * switches sooner when the instruction stream is refetched by a branch,
+     * sc, rfi or isync, which HELPER(fetch_shadow_step) uses to end the
+     * window.
      *
      * Firmware depends on that. It writes HID0 and then runs a stretch of
      * instructions encoded in the old order, such as the syncs and the PReP
