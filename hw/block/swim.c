@@ -23,7 +23,7 @@
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
 #include "qemu/timer.h"
-#include "qemu/log.h"
+#include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "system/block-backend.h"
 #include "hw/core/sysbus.h"
@@ -167,8 +167,8 @@ static bool drive_resize(FDrive *d, SwimLayout l)
         blk_set_perm(d->blk, perm, shared, NULL);
     }
     if (ret < 0) {
-        qemu_log_mask(LOG_UNIMP, "swim: cannot make the image %s: %s\n",
-                      swim_layout_name(l), error_get_pretty(err));
+        error_report("swim: drive %d: cannot make the image %s: %s",
+                     d->unit, swim_layout_name(l), error_get_pretty(err));
         error_free(err);
         return false;
     }
@@ -208,18 +208,25 @@ static SwimLayout drive_wanted_layout(FDrive *d, const SwimSector *secs,
     return SWIM_LAYOUT_MFM720;
 }
 
-/* Store the sectors of a track the guest wrote */
+/*
+ * Store the sectors of a track the guest wrote.  When they can't be stored
+ * (the image can't be resized, or a write fails), the track is dropped, so
+ * that the next read of it, such as the guest's verify, finds what the
+ * image holds and fails, as it would with bad media.
+ */
 static void drive_flush(FDrive *d)
 {
     g_autofree SwimSector *secs = NULL;
     SwimLayout want;
     int n, stored = 0;
+    bool failed = false;
 
     if (!d->track_dirty) {
         return;
     }
     d->track_dirty = false;
     if (!drive_writable(d)) {
+        d->track_valid = false;
         return;
     }
 
@@ -233,10 +240,9 @@ static void drive_flush(FDrive *d)
     }
 
     want = drive_wanted_layout(d, secs, n);
-    if (want != d->layout && !drive_resize(d, want)) {
-        return;
-    }
-    if (swim_layout_enc(d->layout) != d->track_enc) {
+    if ((want != d->layout && !drive_resize(d, want)) ||
+        swim_layout_enc(d->layout) != d->track_enc) {
+        d->track_valid = false;
         return;
     }
 
@@ -253,22 +259,26 @@ static void drive_flush(FDrive *d)
             continue;
         }
         if (blk_pwrite(d->blk, off, SWIM_SECTOR, secs[i].data, 0) < 0) {
-            qemu_log_mask(LOG_GUEST_ERROR,
-                          "swim: write error at %" PRId64 "\n", off);
+            error_report("swim: drive %d: cannot write the image at %" PRId64,
+                         d->unit, off);
+            failed = true;
             continue;
         }
         stored++;
     }
     trace_swim_track_flush(d->unit, d->track_cyl, d->track_head, stored,
                            swim_layout_name(d->layout));
+    if (failed) {
+        d->track_valid = false;
+    }
 }
 
 /* Make the track under the head the one in the buffer */
 static void drive_load_track(FDrive *d, bool head)
 {
     g_autofree uint8_t *data = NULL;
-    SwimEnc enc = swim_layout_enc(d->layout);
-    int spt = swim_layout_spt(d->layout, d->cyl);
+    SwimEnc enc;
+    int spt;
     int old_len = d->track_len;
     int64_t off;
 
@@ -281,7 +291,10 @@ static void drive_load_track(FDrive *d, bool head)
     if (d->track_valid && d->track_cyl == d->cyl && d->track_head == head) {
         return;
     }
+    /* The flush can resize the image: take the layout after it */
     drive_flush(d);
+    enc = swim_layout_enc(d->layout);
+    spt = swim_layout_spt(d->layout, d->cyl);
 
     d->stop_valid = false;
     d->track_valid = true;
@@ -320,6 +333,7 @@ static void drive_reformat_track(FDrive *d, SwimEnc enc)
 
     d->track_enc = enc;
     d->track_len = swim_track_blank(d->track, enc, d->hd, d->cyl);
+    d->stop_valid = false;
     d->pos = old_len > 0 ?
              (uint64_t)d->pos * d->track_len / old_len % d->track_len : 0;
 }
@@ -727,7 +741,8 @@ static void swim_start(SWIMCtrl *s, bool write)
          * header and then writes its data field, and under TCG it can be
          * later than the gap after the header allows.
          */
-        if (d->stop_valid && now - d->stop_time < drive_rev_ns(d)) {
+        if (d->stop_valid && d->stop_pos < d->track_len &&
+            now - d->stop_time < drive_rev_ns(d)) {
             d->pos = d->stop_pos;
             d->pos_time = now;
         } else {
@@ -988,16 +1003,13 @@ static bool swim_is_tray_open(void *opaque)
     return drive->tray_open;
 }
 
-/* The host ejects the disk: the paper clip in the hole */
-static void swim_eject_request_cb(void *opaque, bool force)
-{
-    drive_eject(opaque);
-}
-
+/*
+ * The medium is never locked, so an eject from the host (the paper clip in
+ * the hole) takes the disk out at once, through swim_change_cb().
+ */
 static const BlockDevOps swim_block_ops = {
     .change_media_cb = swim_change_cb,
     .is_tray_open = swim_is_tray_open,
-    .eject_request_cb = swim_eject_request_cb,
 };
 
 static const Property swim_drive_properties[] = {
@@ -1030,6 +1042,11 @@ static void swim_drive_realize(DeviceState *qdev, Error **errp)
     drive = &bus->ctrl->drives[dev->unit];
     if (drive->blk) {
         error_setg(errp, "Floppy unit %d is in use", dev->unit);
+        if (dev->unit == 0) {
+            error_append_hint(errp, "Unit 0 is the internal drive of the "
+                              "machine: give its disk with "
+                              "-drive if=floppy,index=0.\n");
+        }
         return;
     }
 
@@ -1167,10 +1184,45 @@ static void sysbus_swim_realize(DeviceState *dev, Error **errp)
     swimctrl->bus.ctrl = swimctrl;
 }
 
+/* Refuse a state whose values would index past the arrays */
+static int fdrive_post_load(void *opaque, int version_id)
+{
+    FDrive *d = opaque;
+
+    if (d->cyl >= SWIM_CYLS || d->track_cyl >= SWIM_CYLS ||
+        d->track_head > 1 ||
+        d->layout < SWIM_LAYOUT_NONE || d->layout > SWIM_LAYOUT_MFM1440 ||
+        d->track_enc < SWIM_ENC_NONE || d->track_enc > SWIM_ENC_MFM ||
+        d->track_len < 0 || d->track_len > SWIM_TRACK_BUF) {
+        return -EINVAL;
+    }
+    if (d->track_len == 0) {
+        /* No track: pos and stop_pos wait for the next one to load */
+        return d->track_valid ? -EINVAL : 0;
+    }
+    if (d->track_enc == SWIM_ENC_NONE || d->pos >= d->track_len ||
+        (d->stop_valid && d->stop_pos >= d->track_len)) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static int swim_post_load(void *opaque, int version_id)
+{
+    SWIMCtrl *s = opaque;
+
+    if (s->fifo_pos > ARRAY_SIZE(s->fifo) ||
+        s->param_idx >= ARRAY_SIZE(s->param)) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_fdrive = {
     .name = "fdrive",
     .version_id = 2,
     .minimum_version_id = 2,
+    .post_load = fdrive_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(cyl, FDrive),
         VMSTATE_BOOL(dir, FDrive),
@@ -1201,6 +1253,7 @@ static const VMStateDescription vmstate_swim = {
     .name = "swim",
     .version_id = 2,
     .minimum_version_id = 2,
+    .post_load = swim_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(mode, SWIMCtrl),
         VMSTATE_UINT8(setup, SWIMCtrl),

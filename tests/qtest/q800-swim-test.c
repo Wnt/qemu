@@ -379,19 +379,12 @@ static void test_gcr_read(void)
     unlink(img);
 }
 
-/* Format track 0 of an 800K GCR disk as 720K MFM: the image shrinks */
-static void test_mfm_format_resizes(void)
+/* Format the track under the head as one of 720K MFM: 9 sectors */
+static void format_mfm720_track(QTestState *qts)
 {
-    g_autofree char *img = make_image(819200, 5);
-    g_autofree uint8_t *file = NULL;
-    QTestState *qts = start(img, false);
     uint8_t data[512];
-    gsize len;
 
-    spin_up(qts, true);
-    set_sel(qts, false);
     memset(data, 0xe5, sizeof(data));
-
     write_start(qts);
     write_byte(qts, R_DATA, 0x4e);
     write_byte(qts, R_DATA, 0x4e);
@@ -433,6 +426,34 @@ static void test_mfm_format_resizes(void)
         }
     }
     write_end(qts);
+}
+
+/* True when an MFM read finds any mark within two turns */
+static bool mfm_marks_seen(QTestState *qts)
+{
+    bool seen = false;
+
+    read_start(qts, false);
+    for (int i = 0; i < 2 * 12500 / 8 && !seen; i++) {
+        seen = swim_r(qts, R_HANDSHAKE) & HS_DAT1BYTE;
+        qtest_clock_step(qts, 8 * BYTE_NS);
+    }
+    xfer_stop(qts);
+    return seen;
+}
+
+/* Format track 0 of an 800K GCR disk as 720K MFM: the image shrinks */
+static void test_mfm_format_resizes(void)
+{
+    g_autofree char *img = make_image(819200, 5);
+    g_autofree uint8_t *file = NULL;
+    QTestState *qts = start(img, false);
+    gsize len;
+
+    spin_up(qts, true);
+    set_sel(qts, false);
+    format_mfm720_track(qts);
+    g_assert_true(mfm_marks_seen(qts));
     qtest_quit(qts);
 
     g_assert_true(g_file_get_contents(img, (char **)&file, &len, NULL));
@@ -445,6 +466,34 @@ static void test_mfm_format_resizes(void)
     unlink(img);
 }
 
+/*
+ * The same format on an image that can't be resized (a raw image with a
+ * fixed size): the track is dropped, so reading it back finds the GCR
+ * track the image still holds, and the image is unchanged.
+ */
+static void test_format_resize_fails(void)
+{
+    g_autofree char *img = make_image(819200, 6);
+    g_autofree uint8_t *file = NULL;
+    QTestState *qts;
+    gsize len;
+
+    qts = qtest_initf("-M q800 -drive if=floppy,format=raw,size=819200,"
+                      "file=%s", img);
+    spin_up(qts, true);
+    set_sel(qts, false);
+    format_mfm720_track(qts);
+    g_assert_false(mfm_marks_seen(qts));
+    qtest_quit(qts);
+
+    g_assert_true(g_file_get_contents(img, (char **)&file, &len, NULL));
+    g_assert_cmpint(len, ==, 819200);
+    for (int i = 0; i < 512 * 12; i++) {
+        g_assert_cmpint(file[i], ==, (i * 7 + i / 512 + 6) & 0xff);
+    }
+    unlink(img);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -453,6 +502,7 @@ int main(int argc, char **argv)
     qtest_add_func("/q800-swim/mfm-read-write", test_mfm_rw);
     qtest_add_func("/q800-swim/gcr-read", test_gcr_read);
     qtest_add_func("/q800-swim/mfm-format-resizes", test_mfm_format_resizes);
+    qtest_add_func("/q800-swim/format-resize-fails", test_format_resize_fails);
 
     return g_test_run();
 }
