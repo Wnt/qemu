@@ -123,9 +123,12 @@ The drive is always there; it starts empty unless a disk is given:
 
     -drive if=floppy,format=raw,file=disk.img
 
-`index=1` adds a second, external SuperDrive. Change disks with the
-`media` tool or the monitor (`change floppy0 disk.img raw`). Eject from
-the guest first (Put Away, or `eject /dev/rfloppy0` in A/UX): a Mac
+`index=1`, or `-device swim-drive`, adds a second, external SuperDrive.
+`-device swim-drive,unit=0` fails: unit 0 is the internal drive, made
+with the machine, and takes its disk from `-drive if=floppy`.
+
+Change disks with the `media` tool or the monitor
+(`change floppy0 disk.img raw`). Eject from the guest first (Put Away, or `eject /dev/rfloppy0` in A/UX): a Mac
 only looks for a new disk once its driver has ejected the old one.
 
 - **The images are raw.** Their size tells the drive what is on them:

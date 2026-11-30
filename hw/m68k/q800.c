@@ -521,9 +521,10 @@ static void q800_machine_init(MachineState *machine)
                                                        "headsel", 0));
 
     /*
-     * The internal SuperDrive is always there, empty or not; a second,
-     * external one only when -drive if=floppy,index=1 asks for it.
-     * -device swim-drive adds drives the same way.
+     * The internal SuperDrive (unit 0) is always there, empty or not, and
+     * takes its disk from -drive if=floppy.  A second, external one is
+     * there when -drive if=floppy,index=1 or -device swim-drive asks for
+     * it.
      */
     for (i = 0; i < SWIM_MAX_FD; i++) {
         dinfo = drive_get(IF_FLOPPY, 0, i);
