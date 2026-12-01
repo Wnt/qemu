@@ -8,6 +8,8 @@ Archaic, a web browser for WRP (github.com/tenox7/archaic): run WRP (github.com/
 Ctrl-A c switches to the QEMU monitor and back. Ctrl-A x stops QEMU at once.
 Network is QEMU user mode NAT. The i2000 has IBM's 10/100 Mbps Ethernet PCI Adapter here (AIX ent0), in the place of its Intel 82559, which AIX has no driver for. AIX has the fixed address 10.0.2.15 (hostname aix51), the gateway 10.0.2.2 (this computer) and the DNS server 10.0.2.3. telnet: 127.0.0.1 port 6523, on 127.0.0.1 only.
 Click in the window to use the mouse. Ctrl-Alt-G lets it go.
+The screen is 1280x1024. To change it, as root: chdev -l rage0 -a monitor_type=Other -a Other=1024x768@60Hz -P, then reboot. lsattr -Rl rage0 -a Other lists the sizes.
+Idle CPU: AIX never halts the CPU when it is idle. LEMU knows AIX's idle loop and halts the CPU there, so an idle AIX uses about 3% of a host core.
 /usr has 1.5 GB free. rootvg has more: chfs -a size=+1048576 /usr adds 512 MB.
 To halt, run shutdown -F as root. When AIX says "....Halt completed", press Ctrl-A x.
 The CD-ROM drive is empty. To use a CD: in the QEMU monitor, info block shows the drive's name; then change NAME file.iso.
