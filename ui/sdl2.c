@@ -235,11 +235,11 @@ static void sdl_update_caption(struct sdl2_console *scon)
     }
 
     if (qemu_name) {
-        snprintf(win_title, sizeof(win_title), "LEMU (%s-%d)%s", qemu_name,
+        snprintf(win_title, sizeof(win_title), "LEMU/SDL (%s-%d)%s", qemu_name,
                  scon->idx, status);
         snprintf(icon_title, sizeof(icon_title), "LEMU (%s)", qemu_name);
     } else {
-        snprintf(win_title, sizeof(win_title), "LEMU%s", status);
+        snprintf(win_title, sizeof(win_title), "LEMU/SDL%s", status);
         snprintf(icon_title, sizeof(icon_title), "LEMU");
     }
 

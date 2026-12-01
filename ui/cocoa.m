@@ -1078,9 +1078,9 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     COCOA_DEBUG("QemuCocoaView: grabMouse\n");
 
     if (qemu_name)
-        [[self window] setTitle:[NSString stringWithFormat:@"LEMU %s - (Press  " UC_CTRL_KEY " " UC_CMD_KEY "  to release Mouse)", qemu_name]];
+        [[self window] setTitle:[NSString stringWithFormat:@"LEMU/Cocoa %s - (Press  " UC_CTRL_KEY " " UC_CMD_KEY "  to release Mouse)", qemu_name]];
     else
-        [[self window] setTitle:@"LEMU - (Press  " UC_CTRL_KEY " " UC_CMD_KEY "  to release Mouse)"];
+        [[self window] setTitle:@"LEMU/Cocoa - (Press  " UC_CTRL_KEY " " UC_CMD_KEY "  to release Mouse)"];
     [self hideCursor];
     CGAssociateMouseAndMouseCursorPosition(isAbsoluteEnabled);
     isMouseGrabbed = TRUE; // while isMouseGrabbed = TRUE, QemuCocoaApp sends all events to [cocoaView handleEvent:]
@@ -1091,9 +1091,9 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     COCOA_DEBUG("QemuCocoaView: ungrabMouse\n");
 
     if (qemu_name)
-        [[self window] setTitle:[NSString stringWithFormat:@"LEMU %s", qemu_name]];
+        [[self window] setTitle:[NSString stringWithFormat:@"LEMU/Cocoa %s", qemu_name]];
     else
-        [[self window] setTitle:@"LEMU"];
+        [[self window] setTitle:@"LEMU/Cocoa"];
     [self unhideCursor];
     CGAssociateMouseAndMouseCursorPosition(TRUE);
     isMouseGrabbed = FALSE;
@@ -1202,7 +1202,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         }
         [window setAcceptsMouseMovedEvents:YES];
         [window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
-        [window setTitle:qemu_name ? [NSString stringWithFormat:@"LEMU %s", qemu_name] : @"LEMU"];
+        [window setTitle:qemu_name ? [NSString stringWithFormat:@"LEMU/Cocoa %s", qemu_name] : @"LEMU/Cocoa"];
         [window setContentView:cocoaView];
         [window makeKeyAndOrderFront:self];
         [window center];
