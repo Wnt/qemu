@@ -2654,10 +2654,7 @@ SRST
         of the video RAM, as it does on real boards: 1280x1024 with the
         default 8 MB and 1152x900 with ``-global sun-cg14.vram-size=4194304``.
         ``-g`` can select 1024x768, 1152x900, 1280x1024 or 1600x1280.
-
-    ``cg14``
-        (SPARCstation 10/20 only) Sun cgfourteen framebuffer with its SX
-        accelerator, at 1152x900 by default.
+        It needs a Sun boot ROM (``-bios``): OpenBIOS has no FCode for it.
 
     ``cg6``
         (sun4m only) Sun cgsix (GX) SBus framebuffer: 8-bit colour with a
