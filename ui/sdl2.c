@@ -900,13 +900,22 @@ static void sdl_mouse_define_now(struct sdl2_console *scon, QEMUCursor *c)
         SDL_FreeSurface(guest_sprite_surface);
     }
 
+    /*
+     * A copy of the image: sdl2_draw_cursor() makes its texture later, and
+     * by then the guest may have set another cursor and freed this one.
+     */
     guest_sprite_surface =
-        SDL_CreateRGBSurfaceFrom(c->data, c->width, c->height, 32, c->width * 4,
-                                 0xff0000, 0x00ff00, 0xff, 0xff000000);
+        SDL_CreateRGBSurface(0, c->width, c->height, 32,
+                             0xff0000, 0x00ff00, 0xff, 0xff000000);
 
     if (!guest_sprite_surface) {
         fprintf(stderr, "Failed to make rgb surface from %p\n", c);
         return;
+    }
+    for (int y = 0; y < c->height; y++) {
+        memcpy((uint8_t *)guest_sprite_surface->pixels +
+               y * guest_sprite_surface->pitch,
+               c->data + y * c->width, c->width * 4);
     }
     guest_hot_x = c->hot_x;
     guest_hot_y = c->hot_y;
