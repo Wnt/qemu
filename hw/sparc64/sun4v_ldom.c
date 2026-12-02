@@ -18,6 +18,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
+#include "qemu/datadir.h"
 #include "qemu/timer.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
@@ -25,6 +26,7 @@
 #include "hw/core/boards.h"
 #include "hw/core/qdev.h"
 #include "hw/core/loader.h"
+#include "elf.h"
 #include "hw/core/nmi.h"
 #include "hw/sparc/sparc64.h"
 #include "hw/sparc/sun4v_hv.h"
@@ -44,6 +46,14 @@
 OBJECT_DECLARE_SIMPLE_TYPE(Sun4vLdomMachineState, SUN4V_LDOM_MACHINE)
 
 #define SUN4V_LDOM_FIRMWARE "openbios-sun4v"
+/*
+ * The firmware is an ELF image linked at FW_VA (OpenBIOS arch/sun4v/sun4v.h),
+ * where it maps itself, but it is loaded and entered at the start of the
+ * partition RAM: it is relocated by that difference, as sun4u does with its
+ * PROM, and must fit in its 4 MB window.
+ */
+#define SUN4V_LDOM_FW_VADDR     0xffc00000ULL
+#define SUN4V_LDOM_FW_MAX       (4 * MiB)
 
 /* Identity published in the machine description */
 #define SUN4V_LDOM_MODEL        "QEMU,sun4v-ldom"
@@ -428,6 +438,45 @@ static void sun4v_ldom_heartbeat(void *opaque)
               qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + s->heartbeat_ms);
 }
 
+static uint64_t sun4v_ldom_fw_translate(void *opaque, uint64_t addr)
+{
+    uint64_t ra_base = *(uint64_t *)opaque;
+
+    return addr - SUN4V_LDOM_FW_VADDR + ra_base;
+}
+
+/*
+ * Load the firmware at the start of the partition RAM.  Its segments become
+ * ROM blobs, which the loader copies back at every reset; the uninitialised
+ * data is zeroed then as well.
+ */
+static void sun4v_ldom_load_firmware(Sun4vLdomMachineState *s,
+                                     const char *fw_name)
+{
+    g_autofree char *path = qemu_find_file(QEMU_FILE_TYPE_BIOS, fw_name);
+    uint64_t low = 0, high = 0;
+    ssize_t size;
+
+    if (!path) {
+        error_report("Unable to find firmware '%s' for -M sun4v-ldom", fw_name);
+        exit(1);
+    }
+
+    size = load_elf(path, NULL, sun4v_ldom_fw_translate, &s->ra_base, NULL,
+                    &low, &high, NULL, ELFDATA2MSB, EM_SPARCV9, 0, 0);
+    if (size < 0) {
+        error_report("Unable to load firmware '%s' for -M sun4v-ldom: %s",
+                     fw_name, load_elf_strerror(size));
+        exit(1);
+    }
+    if (low != s->ra_base || high > s->ra_base + SUN4V_LDOM_FW_MAX) {
+        error_report("Firmware '%s' must be linked at 0x%llx and fit in "
+                     "%llu MB", fw_name, SUN4V_LDOM_FW_VADDR,
+                     (unsigned long long)SUN4V_LDOM_FW_MAX / MiB);
+        exit(1);
+    }
+}
+
 static void sun4v_ldom_init(MachineState *machine)
 {
     Sun4vLdomMachineState *s = SUN4V_LDOM_MACHINE(machine);
@@ -488,10 +537,8 @@ static void sun4v_ldom_init(MachineState *machine)
     /* Partition RAM: real address == physical address */
     memory_region_add_subregion(get_system_memory(), s->ra_base, machine->ram);
 
-    /* The firmware image is copied to the start of RAM at every reset */
-    if (!qtest_enabled() && rom_add_file_fixed(fw_name, s->ra_base, -1)) {
-        error_report("Unable to load firmware '%s' for -M sun4v-ldom", fw_name);
-        exit(1);
+    if (!qtest_enabled()) {
+        sun4v_ldom_load_firmware(s, fw_name);
     }
 
     qemu_register_reset(sun4v_ldom_reset, s);
