@@ -339,8 +339,9 @@ device on the ``virtio`` bus ("does not support ejectable media").  It is
 declared on the ``scsi`` bus instead.  libvirt then generates two devices: an
 ``lsi`` SCSI controller (alias ``scsi0``) on the PCI bus the machine does not
 have, and a ``scsi-cd`` device (alias ``scsi0-0-<unit>``) for the image.  The
-overrides turn the controller into an inert device with no bus
-(``nvme-subsys``) and the CD into a ``sun4v-vdisk`` with ``cdrom=on``:
+overrides turn the controller into ``sun4v-null``, a device with no bus that
+does nothing and that the guest never sees, and the CD into a ``sun4v-vdisk``
+with ``cdrom=on``:
 
 .. code-block:: xml
 
@@ -357,7 +358,7 @@ and, inside ``<qemu:override>``:
 
    <qemu:device alias='scsi0'>
      <qemu:frontend>
-       <qemu:property name='driver' type='string' value='nvme-subsys'/>
+       <qemu:property name='driver' type='string' value='sun4v-null'/>
        <qemu:property name='bus' type='remove'/>
        <qemu:property name='addr' type='remove'/>
      </qemu:frontend>
