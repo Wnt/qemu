@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Windows Server 2003 Enterprise SP1 for Itanium on QEMU's Itanium 2 virtual PC:
+# Windows Server 2003 Enterprise SP2 for Itanium on QEMU's Itanium 2 virtual PC:
 # one CPU, 2 GB RAM, LSI 53C895A SCSI disk, VGA, Intel e1000 network, USB keyboard
 # and tablet.
 cd "$(dirname "$0")" || exit 1
