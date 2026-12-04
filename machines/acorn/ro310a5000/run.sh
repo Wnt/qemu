@@ -15,6 +15,8 @@ esac
 # settings of *Configure). The floppy drive is empty; the RISC OS 3.10 discs
 # are in floppies/.
 # -icount runs the ARM3 at a fixed pace, as RISC OS times the CPU at start.
+# The network card is an Acorn AEH54 (Ether3) on QEMU's user network, with
+# its ROM in ether3.rom; the boot sequence starts TCP/IP on it.
 # Notes: machines/acorn/README.md in the QEMU source. The terminal holds the
 # QEMU monitor.
 exec "$q" \
@@ -23,6 +25,6 @@ exec "$q" \
 	-icount shift=6,align=on,sleep=on \
 	-drive file=cmos.bin,format=raw,if=mtd \
 	-drive file=hd.qcow2,format=qcow2,if=ide,index=0 \
-	-nic none \
+	-nic user,model=ether3 \
 	-monitor stdio \
 	"$@"

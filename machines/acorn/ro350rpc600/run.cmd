@@ -6,6 +6,6 @@ bin\windows-x86_64\qemu-system-arm.exe ^
  -M riscpc600 -m 16M -bios riscos350.rom ^
  -drive file=cmos.bin,format=raw,if=mtd ^
  -drive file=hd.qcow2,format=qcow2,if=ide,index=0 ^
- -nic none ^
+ -nic user,model=ether3 ^
  -monitor stdio ^
  %*

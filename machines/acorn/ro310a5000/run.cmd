@@ -7,6 +7,6 @@ bin\windows-x86_64\qemu-system-arm.exe ^
  -icount shift=6,align=on,sleep=on ^
  -drive file=cmos.bin,format=raw,if=mtd ^
  -drive file=hd.qcow2,format=qcow2,if=ide,index=0 ^
- -nic none ^
+ -nic user,model=ether3 ^
  -monitor stdio ^
  %*

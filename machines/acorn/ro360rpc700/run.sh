@@ -13,6 +13,8 @@ esac
 # the IDE hard disc hd.qcow2 (ADFS). cmos.bin holds the CMOS RAM (the
 # settings of *Configure). The floppy drive is empty.
 # The CD-ROM drive (the IDE slave, CDFS drive 0) starts empty.
+# The network card is an Acorn AEH54 (Ether3) on QEMU's user network, with
+# its ROM in ether3.rom; the boot sequence starts TCP/IP on it.
 # Notes: machines/acorn/README.md in the QEMU source. The terminal holds the
 # QEMU monitor.
 exec "$q" \
@@ -21,6 +23,6 @@ exec "$q" \
 	-drive file=cmos.bin,format=raw,if=mtd \
 	-drive file=hd.qcow2,format=qcow2,if=ide,index=0 \
 	-drive if=ide,index=1,media=cdrom \
-	-nic none \
+	-nic user,model=ether3 \
 	-monitor stdio \
 	"$@"

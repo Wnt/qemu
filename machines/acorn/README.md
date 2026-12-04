@@ -212,10 +212,39 @@ Ether3 1.08 driver), next to the other ROMs.
   through the Buffer Window. It works out CRCs as the wire has them: the
   newer driver's self-test loops frames back with its own CRC (and a
   wrong one on purpose) and checks what comes back.
-- RISC OS 3.60 and 3.7x have the Internet stack in ROM, but it needs a
-  DCI 4 driver: the card ROM's Ether3 1.08 is an older one, for its own
-  InternetA. The 3.71 boot sequence has Acorn's DCI 4 driver,
-  `!System.310.Modules.Network.Ether3-16`. By hand:
+- The card ROM's Ether3 1.08 driver is an old (DCI 2) one, for its own
+  InternetA; Acorn's Internet 5 stack needs the DCI 4 driver,
+  `!System.310.Modules.Network.Ether3-16` in the RISC OS 3.71 boot
+  sequence. That boot sequence's `310` modules (Internet 5.04, Mbuf
+  Manager 0.17, Resolver 0.49, Ether3 4.23) are made for RISC OS 3.10 and
+  later, which gives every kit with the card the same stack.
+- The kits `ro310a5000`, `ro350rpc600`, `ro360rpc700` and `ro371rpcsa`
+  start with `-nic user,model=ether3` and ship `ether3.rom`. Their discs
+  start TCP/IP at boot with QEMU's user network defaults (10.0.2.15,
+  gateway 10.0.2.2, name server 10.0.2.3), from the files in [net](net):
+  - `Startup,feb` is `Choices:Internet.Startup`, the file Acorn's
+    InetSetup would write: `ifconfig`, `route`, `Inet$Resolvers`.
+  - `SetUpNet,feb` (Risc PC, in `!Boot.Choices.Boot.PreDesk`) and
+    `SetUpNetA5000,feb` (A5000, `$.Choices.SetUpNet`) kill the card ROM's
+    Ether3 and InternetA, load `Ether3-16` and run `!Internet`. Without
+    the card (`-nic none`) they do nothing. A bare `*Obey` to stop would
+    end the whole boot sequence, so they test with `SetEval` instead.
+  - On 3.50 and 3.60 the 3.71 `!Internet` goes in `!Boot.Resources`
+    and the five modules in `!System.Modules.Network` (3.50's `!System`
+    is flat) or `!System.310.Modules.Network` (3.60). On 3.60 the
+    pre-desktop stage runs before `!System` and `BootResources$Path` are
+    set up, so `SetUpNet` runs `!System` itself and uses `Boot:Resources`.
+    3.60's ROM Mbuf Manager is too old: `!Internet` unplugs it once and
+    asks for a restart, and the kit's CMOS keeps that.
+  - The A5000 has no Boot application: `!Internet` is in the root, the
+    modules in `$.!System.Modules.Network`, and `A5000Boot,feb` is its
+    `$.!Boot`. RISC OS 3.10 has no `*IfThere`, which `!Internet` uses, so
+    the boot sequence's `Library.IfThere` goes in `$.Library` on
+    `Run$Path`. A program run from the boot file (`ifconfig`) leaves 3.10
+    at the `*` prompt when it ends, so the boot file ends with `Desktop`.
+  - The files reach a disc on an ADFS floppy made with `mkmedia.py`
+    (`zip#path` takes single files from Acorn's boot sequence zip).
+- By hand, on RISC OS 3.71:
 
       *RMKill InternetA
       *RMKill Ether3
@@ -230,6 +259,10 @@ Ether3 1.08 driver), next to the other ROMs.
   and 30 pings of 1472 bytes to QEMU's gateway all come back. On the
   A5000 (RISC OS 3.10) the card ROM's driver starts ("ea0: bussize 16,
   slot 2"); 3.10 has no TCP/IP in ROM.
+  Tested 2026-12-04 from the kits' discs: on RISC OS 3.10 (A5000), 3.50,
+  3.60 and 3.71 the boot sequence brings up ea0, `*ping 10.0.2.2`
+  answers and `*gethost www.google.com` resolves through QEMU's name
+  server; with `-nic none` each still boots to the desktop.
 
 The kits' discs:
 
