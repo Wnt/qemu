@@ -6,7 +6,8 @@
 A3000, to the desktop from its hard disc. `riscix121a540/run.sh` boots
 RISC iX 1.21 on `-M a540` to a multi-user login with X11 and the network;
 `riscix121r140/run.sh` does the same on `-M r140` from its ST506 discs.
-The A5000 and Risc PC machines are still being written.
+`ro310a5000/run.sh` boots RISC OS 3.10 on `-M a5000` to the desktop from
+a 512 MB IDE disc. The Risc PC machines are still being written.
 
 ## The machines
 
@@ -14,6 +15,7 @@ The A5000 and Risc PC machines are still being written.
 |---|---|---|---|
 | `a3000` | `arm2` (also `arm250`, `arm3`) | MEMC1a, IOC, VIDC1a, WD1772, 6551, printer latch, PCF8583; ICS ideA IDE card (`ics-ide-rom=`) | RISC OS 2.00: desktop, floppy, hard disc, sound, serial, printer |
 | `r140` | `arm2` (also `arm3`) | as the A3000, four slots, the HD63463 ST506 controller (`-drive if=ide,index=0|1`, `st506-heads=`, `st506-secs=`) | RISC OS 3.10; RISC iX 1.21 from ST506, X11, network |
+| `a5000` | `arm3` | MEMC1a, IOC, VIDC1a, IOEB, 82C710 (uPD72065 floppy, IDE `-drive if=ide`, 16450 serial, printer), PCF8583, four slots | RISC OS 3.10: desktop, floppy (DD and HD), IDE up to 512 MB, serial |
 | `a540` | `arm3` (also `arm2`) | as the A3000, up to 16 MB on four MEMCs, four slots; AKA31 SCSI card (`scsi-rom=`, slot 0), AKA25 Ethernet (`-nic`, slot 1) | RISC OS 3.10; RISC iX 1.21 multi-user, X11, network |
 
 The CPUs are new in `target/arm`: `arm2`, `arm250` and `arm3` have only
@@ -42,6 +44,7 @@ start the kit `ro200a3000-lemu` (see [README.txt](ro200a3000/README.txt));
     sh release/mkrelease.sh ro200a3000 MEDIADIR STAGE/arm ro200a3000-lemu.tar.lz
     sh release/mkrelease.sh riscix121a540 MEDIADIR STAGE/arm riscix121a540-lemu.tar.lz
     sh release/mkrelease.sh riscix121r140 MEDIADIR STAGE/arm riscix121r140-lemu.tar.lz
+    sh release/mkrelease.sh ro310a5000 MEDIADIR STAGE/arm ro310a5000-lemu.tar.lz
 
 `MEDIADIR` holds the ROMs, the CMOS, the hard disc and the floppies. They
 are never committed: the kit gets them from there.
@@ -76,11 +79,49 @@ runs `!System` and `!Fonts`) with the disc's boot option set to Run.
 ## Floppies
 
 - Plain sector images (`.adf`): ADFS D and E (800 KB), F (1.6 MB), L
-  (640 KB), M and S, and DOS 720 KB, told apart by size.
+  (640 KB), M and S, and DOS 720 KB (and 1.44 MB on the A5000), told
+  apart by size.
 - Change discs with `change floppy0 FILE` in the monitor or the MCP
   `media` tool. A disc change shows on IOC IRQ B bit 4 and clears when
   the head moves with a disc in, as on the real drive.
 - Copy-protected originals in other formats (APD, FDI, HFE) do not work.
+
+## The A5000
+
+The IOEB and the 82C710 replace the older machines' WD1772, 6551 and
+bank 5 latches:
+
+- The 82C710's parts sit at PC ports, at &3010000 + port * 4 (bank 1,
+  with or without address bit 21: RISC OS reads the IDE data register
+  at &33107C0). Floppy DMA acknowledges are at &3012000, the one with
+  terminal count at &302A000; ADFS's FIQ handler moves each byte.
+- The floppy controller is a uPD72065 (`hw/block/upd72065.c`), as the
+  82C710 has. ADFS finds a disc's density by trying the data rates, so
+  a read at the wrong rate fails; it counts index pulses (IOC IRQ A bit
+  2) to see that a disc is in.
+- IDE is QEMU's `mmio-ide` with `strict-ata`: ADFS writes the next
+  sector with nIEN set, and a drive keeps that interrupt pending until
+  nIEN clears. Without it, a write now and then waits 30 s and fails
+  with disc error 23.
+- RISC OS 3.10 uses the 82C711's configuration sequence (&55 twice at
+  &3F0); the 82C710's own works too.
+- The IOEB's ID reads 5 (IOEB), the monitor ID a multisync; its control
+  register picks VIDC's clock (24, 25.175 or 36 MHz).
+
+The kit's disc:
+
+- RISC OS 3.10's FileCore addresses a disc in bytes (29 bits, the top 3
+  bits are the drive), so 512 MB is the most it takes. The kit's disc
+  is 1040 cylinders, 16 heads, 63 sectors: 536,739,840 bytes.
+- HForm (Applications Disc 2) asks for the large file allocation unit:
+  it must be large enough that 2^idlen exceeds the number of fragments
+  the map can hold (FileCore's `SanityCheckEDiscRecord`), or FileCore
+  falls back to an old map at address 0 and says "Disc not understood".
+  512 bytes is too small past about 120 MB; the kit's disc uses 2048.
+- A disc FileCore cannot identify (blank, or with such a map) takes
+  about 30 s to give up, while it tries each format.
+- `*Configure RMASize`, `SpriteSize`, `FontSize` and `ScreenSize`
+  without a K count pages (32 KB on 4 MB): `RMASize 64` takes 2 MB.
 
 ## RISC iX on the A540
 
@@ -199,6 +240,8 @@ running.
   this machine yet; `debug-step` works. `-d exec,cpu -dfilter A..B` with
   `-accel tcg,one-insn-per-tb=on` shows the same.
 - No Econet. The A3000 has no expansion cards to model.
+- A5000: HForm's "Press Return to continue" after an error ignores
+  Return; reset instead.
 
 ## Tested
 

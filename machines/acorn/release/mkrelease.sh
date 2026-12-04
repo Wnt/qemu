@@ -15,9 +15,12 @@
 # OUT names the kit: the folder inside is its file name without .tar.lz.
 # riscix121r140: RISC iX 1.21 on the R140. MEDIADIR holds riscos310.rom, cmos.bin
 # and the two ST506 discs st0.img and st1.img (raw), set up for the kit.
-# usage: mkrelease.sh ro200a3000|riscix121a540|riscix121r140 MEDIADIR BINDIR OUT.tar.lz
+# ro310a5000: RISC OS 3.10 on the A5000. MEDIADIR holds riscos310.rom, cmos.bin,
+# the IDE hard disc hd.img (raw, formatted with HForm) and the RISC OS 3.10
+# floppies apps1.adf, apps2.adf and support.adf.
+# usage: mkrelease.sh ro200a3000|riscix121a540|riscix121r140|ro310a5000 MEDIADIR BINDIR OUT.tar.lz
 set -e
-[ $# -eq 4 ] || { echo "usage: $0 ro200a3000|riscix121a540|riscix121r140 MEDIADIR BINDIR OUT.tar.lz" >&2; exit 1; }
+[ $# -eq 4 ] || { echo "usage: $0 ro200a3000|riscix121a540|riscix121r140|ro310a5000 MEDIADIR BINDIR OUT.tar.lz" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../../.." && pwd)
 os=$1 media=$2 bin=$3
@@ -39,6 +42,12 @@ riscix121r140)
     extra=
     disc="st0.img st1.img"
     floppies=
+    ;;
+ro310a5000)
+    rom=riscos310.rom
+    extra=
+    disc=hd.img
+    floppies="apps1.adf apps2.adf support.adf"
     ;;
 *) echo "unknown OS: $os" >&2; exit 1 ;;
 esac
