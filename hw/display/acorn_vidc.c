@@ -305,8 +305,8 @@ static void vidc_audio_cb(void *opaque, int avail)
                     s->snd_idx = 0;
                 }
                 v = s->ulaw[s->snd_buf[s->snd_idx++]];
-                l += v * pan_l[s->stereo[slot]] / 128;
-                r += v * (256 - pan_l[s->stereo[slot]]) / 128;
+                l += v * pan_l[s->stereo[slot]] / 256;
+                r += v * (256 - pan_l[s->stereo[slot]]) / 256;
                 n++;
                 s->snd_chan++;
             }

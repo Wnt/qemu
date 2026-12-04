@@ -54,6 +54,7 @@ struct AcornKbdState {
     Fifo8 keys;           /* pairs: (0xc0 | row) or (0xd0 | row), col */
     int dx, dy;
     bool buttons[3];
+    int64_t hold_until;       /* earliest time for the next key release */
 };
 
 /* The key matrix, by QKeyCode: row << 4 | column, or 0xff */
@@ -139,9 +140,22 @@ static void acorn_kbd_poll(AcornKbdState *k)
         return;
     }
     if (k->key_en && fifo8_num_used(&k->keys) >= 2) {
-        uint8_t b0 = fifo8_pop(&k->keys);
-        uint8_t b1 = fifo8_pop(&k->keys);
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        uint8_t b0, b1;
 
+        /*
+         * RISC OS 2 misses a key that comes up within a few centiseconds
+         * of going down: hold a release back until the key has been down
+         * for 50 ms.  The poll timer looks again.
+         */
+        if ((fifo8_peek(&k->keys) & 0xf0) == 0xd0 && now < k->hold_until) {
+            return;
+        }
+        b0 = fifo8_pop(&k->keys);
+        b1 = fifo8_pop(&k->keys);
+        if ((b0 & 0xf0) == 0xc0) {
+            k->hold_until = now + 50 * SCALE_MS;
+        }
         acorn_kbd_send(k, KBD_DAT1, b0, b1);
         return;
     }
