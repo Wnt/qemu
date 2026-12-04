@@ -18,9 +18,15 @@
 # ro310a5000: RISC OS 3.10 on the A5000. MEDIADIR holds riscos310.rom, cmos.bin,
 # the IDE hard disc hd.img (raw, formatted with HForm) and the RISC OS 3.10
 # floppies apps1.adf, apps2.adf and support.adf.
-# usage: mkrelease.sh ro200a3000|riscix121a540|riscix121r140|ro310a5000 MEDIADIR BINDIR OUT.tar.lz
+# ro350rpc600, ro360rpc700, ro371rpcsa: RISC OS 3.50, 3.60 and 3.71 on the Risc PC
+# 600, 700 and StrongARM. MEDIADIR holds the ROM (riscos350.rom, riscos360.rom or
+# riscos371.rom), cmos.bin and the IDE hard disc hd.img (raw, formatted with HForm
+# and holding that version's boot sequence). No floppies or CDs go in these kits:
+# Acorn's boot sequence archives are installed on the disc, not shipped.
+# usage: mkrelease.sh KIT MEDIADIR BINDIR OUT.tar.lz
 set -e
-[ $# -eq 4 ] || { echo "usage: $0 ro200a3000|riscix121a540|riscix121r140|ro310a5000 MEDIADIR BINDIR OUT.tar.lz" >&2; exit 1; }
+kits="ro200a3000|riscix121a540|riscix121r140|ro310a5000|ro350rpc600|ro360rpc700|ro371rpcsa"
+[ $# -eq 4 ] || { echo "usage: $0 $kits MEDIADIR BINDIR OUT.tar.lz" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../../.." && pwd)
 os=$1 media=$2 bin=$3
@@ -48,6 +54,16 @@ ro310a5000)
     extra=
     disc=hd.img
     floppies="apps1.adf apps2.adf support.adf"
+    ;;
+ro350rpc600|ro360rpc700|ro371rpcsa)
+    case $os in
+    ro350rpc600) rom=riscos350.rom ;;
+    ro360rpc700) rom=riscos360.rom ;;
+    ro371rpcsa) rom=riscos371.rom ;;
+    esac
+    extra=
+    disc=hd.img
+    floppies=
     ;;
 *) echo "unknown OS: $os" >&2; exit 1 ;;
 esac

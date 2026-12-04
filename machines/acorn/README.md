@@ -7,7 +7,10 @@ A3000, to the desktop from its hard disc. `riscix121a540/run.sh` boots
 RISC iX 1.21 on `-M a540` to a multi-user login with X11 and the network;
 `riscix121r140/run.sh` does the same on `-M r140` from its ST506 discs.
 `ro310a5000/run.sh` boots RISC OS 3.10 on `-M a5000` to the desktop from
-a 512 MB IDE disc. The Risc PC machines are still being written.
+a 512 MB IDE disc. `ro350rpc600`, `ro360rpc700` and `ro371rpcsa` boot RISC OS
+3.50, 3.60 and 3.71 on the Risc PC 600, 700 and StrongARM (`-M riscpc600`,
+`riscpc700`, `riscpcsa`) to the desktop from IDE discs holding Acorn's boot
+sequences; the 700 and StrongARM also have an IDE CD-ROM drive.
 
 ## The machines
 
@@ -16,6 +19,7 @@ a 512 MB IDE disc. The Risc PC machines are still being written.
 | `a3000` | `arm2` (also `arm250`, `arm3`) | MEMC1a, IOC, VIDC1a, WD1772, 6551, printer latch, PCF8583; ICS ideA IDE card (`ics-ide-rom=`) | RISC OS 2.00: desktop, floppy, hard disc, sound, serial, printer |
 | `r140` | `arm2` (also `arm3`) | as the A3000, four slots, the HD63463 ST506 controller (`-drive if=ide,index=0|1`, `st506-heads=`, `st506-secs=`) | RISC OS 3.10; RISC iX 1.21 from ST506, X11, network |
 | `a5000` | `arm3` | MEMC1a, IOC, VIDC1a, IOEB, 82C710 (uPD72065 floppy, IDE `-drive if=ide`, 16450 serial, printer), PCF8583, four slots | RISC OS 3.10: desktop, floppy (DD and HD), IDE up to 512 MB, serial |
+| `riscpc600`, `riscpc700`, `riscpcsa` | `arm610`, `arm710`, `sa110` | IOMD (PS/2 keyboard, quadrature mouse, timers, video and sound DMA), VIDC20, FDC37C665 (uPD72065 floppy, IDE and ATAPI CD `-drive if=ide`, 16550 serial, printer), PCF8583; `-m` 4 to 128 MB, `vram=` 1 or 2 MB | RISC OS 3.50, 3.60, 3.70 and 3.71: desktop, floppy, IDE up to 2 GB, CD-ROM (3.6 on), 8-bit sound |
 | `a540` | `arm3` (also `arm2`) | as the A3000, up to 16 MB on four MEMCs, four slots; AKA31 SCSI card (`scsi-rom=`, slot 0), AKA25 Ethernet (`-nic`, slot 1) | RISC OS 3.10; RISC iX 1.21 multi-user, X11, network |
 
 The CPUs are new in `target/arm`: `arm2`, `arm250` and `arm3` have only
@@ -45,6 +49,9 @@ start the kit `ro200a3000-lemu` (see [README.txt](ro200a3000/README.txt));
     sh release/mkrelease.sh riscix121a540 MEDIADIR STAGE/arm riscix121a540-lemu.tar.lz
     sh release/mkrelease.sh riscix121r140 MEDIADIR STAGE/arm riscix121r140-lemu.tar.lz
     sh release/mkrelease.sh ro310a5000 MEDIADIR STAGE/arm ro310a5000-lemu.tar.lz
+    sh release/mkrelease.sh ro350rpc600 MEDIADIR STAGE/arm ro350rpc600-lemu.tar.lz
+    sh release/mkrelease.sh ro360rpc700 MEDIADIR STAGE/arm ro360rpc700-lemu.tar.lz
+    sh release/mkrelease.sh ro371rpcsa MEDIADIR STAGE/arm ro371rpcsa-lemu.tar.lz
 
 `MEDIADIR` holds the ROMs, the CMOS, the hard disc and the floppies. They
 are never committed: the kit gets them from there.
@@ -122,6 +129,53 @@ The kit's disc:
   about 30 s to give up, while it tries each format.
 - `*Configure RMASize`, `SpriteSize`, `FontSize` and `ScreenSize`
   without a K count pages (32 KB on 4 MB): `RMASize 64` takes 2 MB.
+
+## The Risc PC
+
+- Memory: ROM at 0 (mirrored to 16 MB), VRAM at &2000000, I/O at
+  &3000000 (bank 0 IOMD, banks 1 and 2 the Super I/O, &3310000 the mouse
+  buttons, low when pressed), VIDC20 at &3400000, EASI at &8000000, and
+  the DRAM split over the two SIMM banks at &10000000 and &14000000.
+  Unmapped addresses read 0, so RISC OS sizes the memory without aborts.
+- The keyboard is PS/2 through IOMD. RISC OS 3.5 resets it and wants only
+  &AA, half a second later; the status register's bit 2 is the odd
+  parity of the byte held, or it asks for the byte again.
+- VIDC20 plays 16-bit serial sound and the 8-bit log mode with its
+  stereo image registers, which RISC OS 3.5 uses. A blank CMOS has the
+  sound off: the kits set `*Configure SoundDefault 1 7 1`.
+- The CPUs run RISC OS in the 32-bit modes as well as the 26-bit ones:
+  TEQP and friends work in both, and a 32-bit exception clears the
+  26-bit state.
+- From RISC OS 3.6, the kernel looks for the FDC37C665 by reading its
+  device id (&65, configuration register &0D) before it tells ADFS
+  there is IDE. 3.50's ADFS does not ask.
+- CD-ROM: CDFS and its ATAPI driver are in the 3.60 and 3.7x ROMs, not
+  in 3.50. They need `*FX 162,138,1` (one CD drive, CMOS &8A) and the
+  modules plugged in (`*RMReInit CDFSDriver`, `CDFS`, `CDFSFiler`) on a
+  blank CMOS. The driver uses READ HEADER, MODE SENSE of all pages and
+  MODE SELECT, which `hw/ide/atapi.c` now has. ADFS 3.29 (RISC OS 3.7)
+  leaves IDENTIFY's data unread on the master while it probes the slave;
+  under `strict-ata` the drives now accept that.
+- CDFS 2.28/2.29 show ISO 9660 names in capitals. Discs with the
+  ARCHIMEDES extension keep the RISC OS file types: `mkmedia.py iso`
+  makes them.
+
+The kits' discs:
+
+- RISC OS 3.50's FileCore is the 512 MB one (as 3.10): the 600's disc is
+  512 MiB with a 2048-byte large file allocation unit. From RISC OS 3.6
+  FileCore takes larger discs: the 700 and StrongARM discs are 2 GB
+  (4161/16/63, 2,147,475,456 bytes), formatted with RISC OS 3.60's HForm
+  2.44 with an 8192-byte unit.
+- The boot sequences are Acorn's: RISC OS 3.50 and 3.60 from the
+  "boot sequence" archives (riscos.com, 3QD), unpacked in the guest with
+  the !SparkPlug they come with; RISC OS 3.71 from the J233 !Boot. The
+  kits hold the installed discs only, never the archives or floppies.
+- `mkmedia.py` makes an 800K ADFS D floppy or a CD from zips that carry
+  RISC OS types (SparkFS's ARC0 field) or host folders (`,xxx` names):
+
+      python3 mkmedia.py adfs -n Unarc unarc.adf unarc.zip
+      python3 mkmedia.py iso -n Boot360 boot.iso part2.zip unarc.zip@Rebuild
 
 ## RISC iX on the A540
 
@@ -242,6 +296,9 @@ running.
 - No Econet. The A3000 has no expansion cards to model.
 - A5000: HForm's "Press Return to continue" after an error ignores
   Return; reset instead.
+- Risc PC: no network card yet (Ether3 is planned). LEMU's relative
+  mouse moves the RISC OS pointer about half as far as it calibrates:
+  the MCP mouse tools need `pointer-locate` between moves.
 
 ## Tested
 
