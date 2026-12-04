@@ -37,6 +37,8 @@ typedef struct KBDState {
     /* command byte after reset */
     uint8_t reset_mode;
     int64_t ibf_until;
+    /* the keyboard's reply to a byte the host wrote waits this long (us) */
+    uint32_t reply_us;
     /* Bitmask of devices with data available.  */
     uint8_t pending;
     uint8_t obdata;
@@ -45,6 +47,7 @@ typedef struct KBDState {
     PS2KbdState ps2kbd;
     PS2MouseState ps2mouse;
     QEMUTimer *throttle_timer;
+    QEMUTimer *reply_timer;
 
     qemu_irq irqs[2];
     qemu_irq a20_out;

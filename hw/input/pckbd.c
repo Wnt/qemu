@@ -234,6 +234,10 @@ static void kbd_safe_update_irq(KBDState *s)
     if (s->throttle_timer && timer_pending(s->throttle_timer)) {
         return;
     }
+    /* the keyboard has not answered yet; the timer calls kbd_update_irq() */
+    if (s->reply_timer && timer_pending(s->reply_timer)) {
+        return;
+    }
     if (kbd_pending(s)) {
         kbd_update_irq(s);
     }
@@ -479,6 +483,15 @@ static void kbd_write_data(void *opaque, hwaddr addr,
 
     switch (s->write_cmd) {
     case 0:
+        /*
+         * A real keyboard takes about a millisecond to answer. Some drivers
+         * (386/ix) send the next byte of a command from the reply's
+         * interrupt and break if the reply comes before the outb returns.
+         */
+        if (s->reply_timer) {
+            timer_mod(s->reply_timer,
+                      qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + s->reply_us);
+        }
         ps2_write_keyboard(&s->ps2kbd, val);
         /* sending data to the keyboard reenables PS/2 communication */
         s->mode &= ~KBD_MODE_DISABLE_KBD;
@@ -533,6 +546,9 @@ static void kbd_reset(void *opaque)
     if (s->throttle_timer) {
         timer_del(s->throttle_timer);
     }
+    if (s->reply_timer) {
+        timer_del(s->reply_timer);
+    }
 }
 
 static uint8_t kbd_outport_default(KBDState *s)
@@ -572,7 +588,8 @@ static int kbd_extended_state_pre_save(void *opaque)
     KBDState *s = opaque;
 
     s->migration_flags = 0;
-    if (s->throttle_timer && timer_pending(s->throttle_timer)) {
+    if ((s->throttle_timer && timer_pending(s->throttle_timer)) ||
+        (s->reply_timer && timer_pending(s->reply_timer))) {
         s->migration_flags |= KBD_MIGR_TIMER_PENDING;
     }
 
@@ -957,6 +974,10 @@ static void i8042_realizefn(DeviceState *dev, Error **errp)
         s->throttle_timer = timer_new_us(QEMU_CLOCK_VIRTUAL,
                                          kbd_throttle_timeout, s);
     }
+    if (s->reply_us) {
+        s->reply_timer = timer_new_us(QEMU_CLOCK_VIRTUAL,
+                                      kbd_throttle_timeout, s);
+    }
 }
 
 static void i8042_build_aml(AcpiDevAmlIf *adev, Aml *scope)
@@ -998,6 +1019,7 @@ static const Property i8042_properties[] = {
     DEFINE_PROP_BOOL("ctrl-reply-first", ISAKBDState,
                      kbd.ctrl_reply_first, false),
     DEFINE_PROP_BOOL("ibf-read", ISAKBDState, kbd.ibf_read, false),
+    DEFINE_PROP_UINT32("kbd-reply-us", ISAKBDState, kbd.reply_us, 0),
     DEFINE_PROP_UINT8("reset-mode", ISAKBDState, kbd.reset_mode,
                       KBD_MODE_KBD_INT | KBD_MODE_MOUSE_INT),
     DEFINE_PROP_UINT8("kbd-irq", ISAKBDState, kbd_irq, 1),
