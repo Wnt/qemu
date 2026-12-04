@@ -298,6 +298,11 @@ static void c710_realize(DeviceState *dev, Error **errp)
     }
     sysbus_connect_irq(SYS_BUS_DEVICE(s->serial), 0, fwd[OUT_SERIAL]);
 
+    /*
+     * Drives keep an interrupt pending while nIEN masks it: ADFS writes
+     * the next sector with nIEN set, and its end would be lost.
+     */
+    qdev_prop_set_bit(s->ide, "strict-ata", true);
     /* mmio-ide takes its IRQ line as it realizes: connect it first */
     sysbus_connect_irq(SYS_BUS_DEVICE(s->ide), 0, fwd[OUT_IDE]);
     if (!sysbus_realize(SYS_BUS_DEVICE(s->ide), errp)) {

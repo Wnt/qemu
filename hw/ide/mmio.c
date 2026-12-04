@@ -3,6 +3,7 @@
  *
  * Copyright (c) 2003 Fabrice Bellard
  * Copyright (c) 2006 Openedhand Ltd.
+ * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -47,6 +48,7 @@ struct MMIOIDEState {
     IDEBus bus;
 
     uint32_t shift;
+    bool strict_ata;
     qemu_irq irq;
     MemoryRegion iomem1, iomem2;
 };
@@ -123,6 +125,7 @@ static void mmio_ide_realizefn(DeviceState *dev, Error **errp)
     MMIOIDEState *s = MMIO_IDE(dev);
 
     ide_bus_init_output_irq(&s->bus, s->irq);
+    s->bus.strict_ata = s->strict_ata;
 
     memory_region_init_io(&s->iomem1, OBJECT(s), &mmio_ide_ops, s,
                           "ide-mmio.1", 16 << s->shift);
@@ -143,6 +146,8 @@ static void mmio_ide_initfn(Object *obj)
 
 static const Property mmio_ide_properties[] = {
     DEFINE_PROP_UINT32("shift", MMIOIDEState, shift, 0),
+    /* see IDEBus.strict_ata */
+    DEFINE_PROP_BOOL("strict-ata", MMIOIDEState, strict_ata, false),
 };
 
 static void mmio_ide_class_init(ObjectClass *oc, const void *data)
