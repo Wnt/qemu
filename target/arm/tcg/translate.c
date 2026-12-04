@@ -5450,8 +5450,11 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a)
             exc_return = true;
             user = false;
         } else {
-            /* LDM (user) does not allow writeback.  */
-            if (a->w) {
+            /*
+             * LDM (user) does not allow writeback.  LEMU: the 26-bit
+             * cores do it, to the base register of the current mode.
+             */
+            if (a->w && !arm_dc_feature(s, ARM_FEATURE_26BIT)) {
                 unallocated_encoding(s);
                 return true;
             }
