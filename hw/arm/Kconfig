@@ -227,6 +227,8 @@ config ACORN_ARCHIMEDES
     select WD33C93
     select I82586
     select HD63463
+    select UPD72065
+    select SERIAL_MM
 
 config COLLIE
     bool

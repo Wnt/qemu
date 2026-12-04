@@ -249,15 +249,21 @@ static const GraphicHwOps vidc_ops = {
  */
 static int64_t vidc_line_ns(AcornVIDCState *s)
 {
-    static const uint32_t pixclk[4] = {
-        8000000, 12000000, 16000000, 24000000
-    };
+    /* VIDC divides its clock by 3, 2, 1.5 or 1 */
+    static const uint32_t mul[4] = { 2, 3, 4, 6 };
     uint32_t hcr = vidc_raw(s, VIDC_HCR) * 2 + 2;
+    uint64_t pixclk = (uint64_t)(s->clock ? s->clock : 24000000) *
+                      mul[s->control & 3] / 6;
 
     if (hcr < 64) {
         return 64000;   /* 64 us: a TV line */
     }
-    return muldiv64(hcr, NANOSECONDS_PER_SECOND, pixclk[s->control & 3]);
+    return muldiv64(hcr, NANOSECONDS_PER_SECOND, pixclk);
+}
+
+void acorn_vidc_set_clock(AcornVIDCState *s, uint32_t hz)
+{
+    s->clock = hz;
 }
 
 static void vidc_vsync_cb(void *opaque)

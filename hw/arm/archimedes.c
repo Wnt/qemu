@@ -1,5 +1,6 @@
 /*
- * Acorn Archimedes machines: the BBC A3000, the A540 and friends.
+ * Acorn Archimedes machines: the BBC A3000, the A540, the R140 and the
+ * A5000.
  *
  * An ARM2 or ARM3 with a MEMC (memory and MMU), an IOC (interrupts,
  * timers, keyboard link, I2C) and a VIDC (video and sound).  The MEMC
@@ -13,6 +14,12 @@
  *   0x3800000  reads: the RISC OS ROM; writes: the MEMC's CAM
  *
  * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
+ *
+ * The A5000 adds the IOEB (machine ID, monitor ID, VIDC clock select)
+ * and a Chips and Technologies 82C710 in place of the WD1772, the 6551
+ * and the printer latches: floppy, IDE, serial and printer at PC ports,
+ * &3010000 + port * 4, with floppy DMA acknowledges at &3012000 and the
+ * terminal count at &302A000.
  *
  * References: the Acorn A3000 and A440 Technical Reference Manuals,
  * MAME (aa310.cpp) and Arculator.
@@ -58,6 +65,7 @@ struct ArchimedesMachineClass {
     unsigned podule_slots;      /* expansion card slots */
     bool st506;                 /* the A4x0/R140 ST506 controller */
     unsigned max_memcs;         /* MEMCs, 4 MB each past the first */
+    bool ioeb;                  /* the A5000's IOEB and 82C710 */
 };
 
 struct ArchimedesMachineState {
@@ -71,6 +79,8 @@ struct ArchimedesMachineState {
     HD63463State *hdc;
     uint32_t st506_heads, st506_secs;
     MOS6551State *acia;
+    Acorn82C710State *c710;
+    uint8_t ioeb_ctrl;
     MemoryRegion io;
 
     /* expansion cards */
@@ -142,14 +152,116 @@ static void archimedes_prn_ack_cb(void *opaque)
     qemu_irq_raise(qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_IRQA(2)));
 }
 
+/*
+ * The IOEB in bank 5: its ID (5 in the low nibble says IOEB), the
+ * monitor ID (a multisync), and the control register, whose bits 0-1
+ * pick the clock VIDC divides.
+ */
+static uint32_t archimedes_ioeb_read(ArchimedesMachineState *ams,
+                                     unsigned off)
+{
+    switch (off & 0xf8) {
+    case 0x50:
+        return 0xf5;
+    case 0x70:
+        return 0xfb;
+    default:
+        qemu_log_mask(LOG_UNIMP, "archimedes: IOEB read 0x%02x\n", off);
+        return 0xff;
+    }
+}
+
+static void archimedes_ioeb_write(ArchimedesMachineState *ams, unsigned off,
+                                  uint8_t val)
+{
+    static const uint32_t clock[4] = {
+        24000000, 25175000, 36000000, 24000000
+    };
+
+    switch (off & 0xf8) {
+    case 0x48:
+        ams->ioeb_ctrl = val & 0x0f;
+        acorn_vidc_set_clock(ams->vidc, clock[val & 3]);
+        break;
+    case 0x58:
+        /* the interrupt latch */
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "archimedes: IOEB write 0x%02x = 0x%02x\n",
+                      off, val);
+        break;
+    }
+}
+
+/*
+ * The 82C710: its ports in bank 1 (&10000 to &11FFF, with or without bit
+ * 21: RISC OS reads the IDE data at &33107C0), the DMA acknowledges from
+ * &12000 and the one with terminal count at &2A000, below bit 21; bits
+ * 19 and 20 pick the access timing.  False if the address is none of
+ * these.
+ */
+static bool archimedes_c710_port(hwaddr addr)
+{
+    return ((addr >> 16) & 7) == 1 && (addr & 0xffff) < 0x2000;
+}
+
+static bool archimedes_c710_read(ArchimedesMachineState *ams, hwaddr addr,
+                                 unsigned size, uint64_t *val)
+{
+    hwaddr a = addr & ~(hwaddr)0x180000;
+
+    if (!ams->c710) {
+        return false;
+    }
+    if (archimedes_c710_port(addr)) {
+        *val = acorn_82c710_read(ams->c710, (addr >> 2) & 0x3ff, size);
+        return true;
+    }
+    if ((addr & (1 << 21)) || a < 0x12000 || a >= 0x2c000) {
+        return false;
+    }
+    *val = acorn_82c710_dack_read(ams->c710, a >= 0x2a000);
+    return true;
+}
+
+static bool archimedes_c710_write(ArchimedesMachineState *ams, hwaddr addr,
+                                  uint64_t val, unsigned size)
+{
+    hwaddr a = addr & ~(hwaddr)0x180000;
+
+    if (!ams->c710) {
+        return false;
+    }
+    if (archimedes_c710_port(addr)) {
+        /* the IDE data register takes a word's lines 16-31 */
+        if (((addr >> 2) & 0x3ff) == 0x1f0 && size == 4) {
+            val >>= 16;
+        }
+        acorn_82c710_write(ams->c710, (addr >> 2) & 0x3ff, val, size);
+        return true;
+    }
+    if ((addr & (1 << 21)) || a < 0x12000 || a >= 0x2c000) {
+        return false;
+    }
+    acorn_82c710_dack_write(ams->c710, val, a >= 0x2a000);
+    return true;
+}
+
 static uint64_t archimedes_io_read(void *opaque, hwaddr addr, unsigned size)
 {
     ArchimedesMachineState *ams = opaque;
     unsigned bank = (addr >> 16) & 7;
+    uint64_t v;
 
+    if (archimedes_c710_read(ams, addr, size, &v)) {
+        return v;
+    }
     if (!(addr & (1 << 21))) {
         /* MEMC space of the expansion cards: none fitted */
         return 0xffffffff;
+    }
+    if (ams->c710 && bank != 0 && bank != 4) {
+        return bank == 5 ? archimedes_ioeb_read(ams, addr & 0xff) : 0xff;
     }
     switch (bank) {
     case 0:
@@ -181,7 +293,16 @@ static void archimedes_io_write(void *opaque, hwaddr addr, uint64_t val,
     ArchimedesMachineState *ams = opaque;
     unsigned bank = (addr >> 16) & 7;
 
+    if (archimedes_c710_write(ams, addr, val, size)) {
+        return;
+    }
     if (!(addr & (1 << 21))) {
+        return;
+    }
+    if (ams->c710 && bank != 0 && bank != 4) {
+        if (bank == 5) {
+            archimedes_ioeb_write(ams, addr & 0xff, val);
+        }
         return;
     }
     switch (bank) {
@@ -279,6 +400,47 @@ static void archimedes_add_podule(ArchimedesMachineState *ams,
     sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(ams->podule_or, slot));
 }
 
+/*
+ * The A5000's 82C710: floppy IRQ on IRQ B bit 4 and DRQ on FIQ bit 0,
+ * IDE on IRQ B bit 3, serial on IRQ B bit 2, the printer on IRQ A bit 0
+ * and the floppy index on IRQ A bit 2.
+ */
+static void archimedes_init_c710(ArchimedesMachineState *ams)
+{
+    DeviceState *dev = qdev_new(TYPE_ACORN_82C710);
+    static const int irq_in[6] = {
+        IOC_GPIO_IRQB(4), IOC_GPIO_FIQ(0), IOC_GPIO_IRQB(3),
+        IOC_GPIO_IRQB(2), IOC_GPIO_IRQA(0), IOC_GPIO_IRQA(2),
+    };
+    unsigned n;
+
+    for (n = 0; n < 2; n++) {
+        g_autofree char *prop = g_strdup_printf("fdd%u", n);
+        DriveInfo *dinfo = drive_get(IF_FLOPPY, 0, n);
+
+        /* An empty drive if none was given, so discs can go in later */
+        if (!dinfo) {
+            dinfo = drive_new(drive_add(IF_FLOPPY, n, NULL, ""), IF_FLOPPY,
+                              &error_fatal);
+        }
+        qdev_prop_set_drive_err(dev, prop, blk_by_legacy_dinfo(dinfo),
+                                &error_fatal);
+    }
+    qdev_prop_set_chr(dev, "chardev", serial_hd(0));
+    if (parallel_hds[0]) {
+        qdev_prop_set_chr(dev, "lpt", parallel_hds[0]);
+    }
+    object_property_add_child(OBJECT(ams), "c82c710", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    ams->c710 = ACORN_82C710(dev);
+    acorn_82c710_attach(ams->c710, drive_get(IF_IDE, 0, 0),
+                        drive_get(IF_IDE, 0, 1));
+    for (n = 0; n < ARRAY_SIZE(irq_in); n++) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), n,
+                           qdev_get_gpio_in(DEVICE(ams->ioc), irq_in[n]));
+    }
+}
+
 static void archimedes_init(MachineState *machine)
 {
     ArchimedesMachineState *ams = ARCHIMEDES_MACHINE(machine);
@@ -354,50 +516,56 @@ static void archimedes_init(MachineState *machine)
     qdev_prop_set_int32(DEVICE(rtc), "year-addr", 0xc0);
     i2c_slave_realize_and_unref(rtc, ams->ioc->i2c, &error_fatal);
 
-    /* WD1772 floppy controller: DRQ and INTRQ are FIQ sources */
-    dev = qdev_new(TYPE_WD1772);
-    for (n = 0; n < 2; n++) {
-        g_autofree char *prop = g_strdup_printf("drive%u", n);
+    if (amc->ioeb) {
+        archimedes_init_c710(ams);
+    } else {
+        /* WD1772 floppy controller: DRQ and INTRQ are FIQ sources */
+        dev = qdev_new(TYPE_WD1772);
+        for (n = 0; n < 2; n++) {
+            g_autofree char *prop = g_strdup_printf("drive%u", n);
 
-        /* An empty drive if none was given, so discs can go in later */
-        dinfo = drive_get(IF_FLOPPY, 0, n);
-        if (!dinfo) {
-            dinfo = drive_new(drive_add(IF_FLOPPY, n, NULL, ""), IF_FLOPPY,
-                              &error_fatal);
+            /* An empty drive if none was given, so discs can go in later */
+            dinfo = drive_get(IF_FLOPPY, 0, n);
+            if (!dinfo) {
+                dinfo = drive_new(drive_add(IF_FLOPPY, n, NULL, ""), IF_FLOPPY,
+                                  &error_fatal);
+            }
+            qdev_prop_set_drive_err(dev, prop, blk_by_legacy_dinfo(dinfo),
+                                    &error_fatal);
         }
-        qdev_prop_set_drive_err(dev, prop, blk_by_legacy_dinfo(dinfo),
-                                &error_fatal);
-    }
-    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-    ams->fdc = WD1772(dev);
-    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
-                       qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_FIQ(0)));
-    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1,
-                       qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_FIQ(1)));
-    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 2,
-                       qdev_get_gpio_in_named(DEVICE(ams->ioc), "ctrl", 2));
-    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 3,
-                       qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_IRQB(4)));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        ams->fdc = WD1772(dev);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_FIQ(0)));
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1,
+                           qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_FIQ(1)));
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 2,
+                           qdev_get_gpio_in_named(DEVICE(ams->ioc), "ctrl", 2));
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 3,
+                           qdev_get_gpio_in(DEVICE(ams->ioc),
+                                            IOC_GPIO_IRQB(4)));
 
-    /* 6551 serial port: its interrupt is IRQ B bit 2 */
-    dev = qdev_new(TYPE_MOS6551);
-    qdev_prop_set_chr(dev, "chardev", serial_hd(0));
-    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-    ams->acia = MOS6551(dev);
-    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
-                       qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_IRQB(2)));
+        /* 6551 serial port: its interrupt is IRQ B bit 2 */
+        dev = qdev_new(TYPE_MOS6551);
+        qdev_prop_set_chr(dev, "chardev", serial_hd(0));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        ams->acia = MOS6551(dev);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           qdev_get_gpio_in(DEVICE(ams->ioc),
+                                            IOC_GPIO_IRQB(2)));
 
-    /*
-     * Printer port: data and strobe in the bank 5 latches.  BUSY (IRQ A
-     * bit 0, low when busy) reads not busy; ACK idles high.
-     */
-    if (parallel_hds[0]) {
-        qemu_chr_fe_init(&ams->prn, parallel_hds[0], &error_fatal);
+        /*
+         * Printer port: data and strobe in the bank 5 latches.  BUSY (IRQ A
+         * bit 0, low when busy) reads not busy; ACK idles high.
+         */
+        if (parallel_hds[0]) {
+            qemu_chr_fe_init(&ams->prn, parallel_hds[0], &error_fatal);
+        }
+        ams->prn_ack_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                          archimedes_prn_ack_cb, ams);
+        qemu_irq_raise(qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_IRQA(0)));
+        qemu_irq_raise(qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_IRQA(2)));
     }
-    ams->prn_ack_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
-                                      archimedes_prn_ack_cb, ams);
-    qemu_irq_raise(qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_IRQA(0)));
-    qemu_irq_raise(qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_IRQA(2)));
 
     /*
      * ICS ideA IDE card in the internal expansion slot, slot 1, given its
@@ -652,6 +820,30 @@ static void r140_class_init(ObjectClass *oc, const void *data)
     amc->st506 = true;
 }
 
+/*
+ * The A5000: ARM3 at 25 MHz, 2 or 4 MB, the IOEB and the 82C710 (a high
+ * density floppy drive, IDE, serial and printer), four expansion slots.
+ */
+static void a5000_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+    ArchimedesMachineClass *amc = ARCHIMEDES_MACHINE_CLASS(oc);
+    static const char * const valid_cpu_types[] = {
+        ARM_CPU_TYPE_NAME("arm3"),
+        NULL
+    };
+
+    mc->desc = "Acorn A5000 (ARM3, IDE)";
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("arm3");
+    mc->valid_cpu_types = valid_cpu_types;
+    mc->default_ram_size = 4 * MiB;
+    amc->rom_name = "riscos310.rom";
+    amc->rom_max = 4 * MiB;
+    amc->podule_slots = 4;
+    amc->max_memcs = 1;
+    amc->ioeb = true;
+}
+
 static const TypeInfo archimedes_types[] = {
     {
         .name = TYPE_ARCHIMEDES_MACHINE,
@@ -673,6 +865,10 @@ static const TypeInfo archimedes_types[] = {
         .name = MACHINE_TYPE_NAME("r140"),
         .parent = TYPE_ARCHIMEDES_MACHINE,
         .class_init = r140_class_init,
+    }, {
+        .name = MACHINE_TYPE_NAME("a5000"),
+        .parent = TYPE_ARCHIMEDES_MACHINE,
+        .class_init = a5000_class_init,
     },
 };
 

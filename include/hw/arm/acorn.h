@@ -16,6 +16,7 @@
 #include "qemu/audio.h"
 #include "hw/i2c/bitbang_i2c.h"
 #include "hw/scsi/scsi.h"
+#include "chardev/char-fe.h"
 
 /* The 26-bit address map that the MEMC decodes. */
 #define ACORN_LOGICAL_SIZE   0x02000000  /* translated through the CAM */
@@ -180,6 +181,7 @@ struct AcornVIDCState {
     uint32_t border, cursor_pal[3];
     uint32_t regs[64];            /* raw register values, by address >> 2 */
     uint32_t control;
+    uint32_t clock;               /* the pixel clock source, Hz */
     uint8_t stereo[8];
     uint8_t sfr;
 
@@ -200,6 +202,8 @@ struct AcornVIDCState {
 };
 
 void acorn_vidc_write(AcornVIDCState *s, uint32_t val);
+/* The IOEB picks the clock VIDC divides: 24, 25.175 or 36 MHz */
+void acorn_vidc_set_clock(AcornVIDCState *s, uint32_t hz);
 
 /* ------------------------------------------------------------------ */
 /* Expansion cards (podules)                                          */
@@ -236,5 +240,38 @@ struct AcornICSIDEState {
 
 void acorn_ics_ide_attach(AcornICSIDEState *s, DriveInfo *hd0,
                           DriveInfo *hd1);
+
+/* ------------------------------------------------------------------ */
+/* Chips and Technologies 82C710 on the A5000                         */
+
+/*
+ * The 82C710 holds a floppy controller, an IDE interface, a 16450 serial
+ * port and a printer port at their PC ports, which the A5000 puts at
+ * &3010000 + port * 4.  IRQs: 0 floppy, 1 floppy DRQ, 2 IDE, 3 serial,
+ * 4 printer, 5 the floppy index pulse.
+ */
+#define TYPE_ACORN_82C710 "acorn-82c710"
+OBJECT_DECLARE_SIMPLE_TYPE(Acorn82C710State, ACORN_82C710)
+
+struct Acorn82C710State {
+    SysBusDevice parent_obj;
+
+    DeviceState *fdc, *ide, *serial;
+    qemu_irq out[6];
+    CharFrontend lpt;
+    QEMUTimer *lpt_timer;
+    uint8_t lpt_data, lpt_ctrl;
+    uint8_t cfg_mode, cfg711, cfg_index, cfg_addr;
+    uint8_t cfg[16];
+};
+
+uint32_t acorn_82c710_read(Acorn82C710State *s, unsigned port, unsigned size);
+void acorn_82c710_write(Acorn82C710State *s, unsigned port, uint32_t val,
+                        unsigned size);
+uint8_t acorn_82c710_dack_read(Acorn82C710State *s, bool tc);
+void acorn_82c710_dack_write(Acorn82C710State *s, uint8_t val, bool tc);
+/* IDE discs; floppies are its properties fdd0 and fdd1 */
+void acorn_82c710_attach(Acorn82C710State *s, DriveInfo *hd0,
+                         DriveInfo *hd1);
 
 #endif
