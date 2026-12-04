@@ -273,6 +273,13 @@ typedef struct CPUArchState {
      * registers; cpsr_read() hands back the 26-bit encoding.
      */
     bool a26;
+    /*
+     * LEMU: the writeback of the LDM or STM in progress on the ARM2 to
+     * ARM7, which happens even if the transfer aborts: register + 1
+     * (0 for none) and the value.  Applied when a data abort is taken.
+     */
+    uint32_t a26_wb_reg;
+    uint32_t a26_wb_val;
 
     /* Cached TBFLAGS state.  See below for which bits are included.  */
     CPUARMTBFlags hflags;

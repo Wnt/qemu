@@ -9203,6 +9203,8 @@ static void take_aarch26_exception(CPUARMState *env, int new_mode,
         new_mode = ARM_CPU_MODE_SVC;
     }
     lr = ((env->regs[15] + offset) & 0x03fffffc) | arm_r15_psr26(env);
+    qemu_log_mask(CPU_LOG_INT, "26-bit exception to 0x%02x from PC 0x%07x\n",
+                  newpc, env->regs[15]);
 
     switch_mode(env, new_mode);
     env->uncached_cpsr = (env->uncached_cpsr & ~CPSR_M) | new_mode;
@@ -9415,6 +9417,17 @@ static void arm_cpu_do_interrupt_aarch32(CPUState *cs)
     int new_mode;
     uint32_t offset;
     uint32_t moe;
+
+    /*
+     * LEMU: an LDM or STM that aborts on the ARM2 to ARM7 still writes
+     * its base back (see a26_note_writeback in translate.c).
+     */
+    if (env->a26_wb_reg) {
+        if (cs->exception_index == EXCP_DATA_ABORT) {
+            env->regs[env->a26_wb_reg - 1] = env->a26_wb_val;
+        }
+        env->a26_wb_reg = 0;
+    }
 
     /* If this is a debug exception we must update the DBGDSCR.MOE bits */
     switch (syn_get_ec(env->exception.syndrome)) {

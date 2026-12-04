@@ -3838,6 +3838,42 @@ static ISSInfo make_issinfo(DisasContext *s, int rd, bool p, bool w)
     return ret;
 }
 
+/*
+ * LEMU: on the ARM2, ARM3 and ARM6/7 an LDM or STM with writeback
+ * updates its base even when a transfer aborts (single LDR and STR
+ * restore it); their abort handlers undo it.  The writeback cannot
+ * simply come first: an instruction that touches MMIO may be restarted.
+ * So it is recorded in env, and the data abort entry applies it.
+ */
+static bool a26_block_writeback(DisasContext *s, arg_ldst_block *a)
+{
+    return a->w && arm_dc_feature(s, ARM_FEATURE_26BIT) &&
+           arm_dc_feature(s, ARM_FEATURE_V3);
+}
+
+static void a26_note_writeback(DisasContext *s, arg_ldst_block *a,
+                               TCGv_i32 addr, int n)
+{
+    TCGv_i32 wb = tcg_temp_new_i32();
+
+    tcg_gen_addi_i32(wb, addr, (n - 1) * 4);
+    /* op_addr_block_post's arithmetic, without the register store */
+    if (!a->b) {
+        tcg_gen_addi_i32(wb, wb, a->i ? 4 : -(n * 4));
+    } else if (!a->i && n != 1) {
+        tcg_gen_addi_i32(wb, wb, -((n - 1) * 4));
+    }
+    tcg_gen_st_i32(wb, tcg_env, offsetof(CPUARMState, a26_wb_val));
+    tcg_gen_st_i32(tcg_constant_i32(a->rn + 1), tcg_env,
+                   offsetof(CPUARMState, a26_wb_reg));
+}
+
+static void a26_clear_writeback(DisasContext *s)
+{
+    tcg_gen_st_i32(tcg_constant_i32(0), tcg_env,
+                   offsetof(CPUARMState, a26_wb_reg));
+}
+
 static TCGv_i32 op_addr_rr_pre(DisasContext *s, arg_ldst_rr *a)
 {
     TCGv_i32 addr = load_reg(s, a->rn);
@@ -5337,6 +5373,7 @@ static bool op_stm(DisasContext *s, arg_ldst_block *a)
 {
     int i, j, n, list, mem_idx;
     bool user = a->u;
+    bool early;
     TCGv_i32 addr, tmp;
 
     if (user) {
@@ -5369,6 +5406,10 @@ static bool op_stm(DisasContext *s, arg_ldst_block *a)
 
     addr = op_addr_block_pre(s, a, n);
     mem_idx = get_mem_index(s);
+    early = a26_block_writeback(s, a);
+    if (early) {
+        a26_note_writeback(s, a, addr, n);
+    }
 
     for (i = j = 0; i < 16; i++) {
         if (!(list & (1 << i))) {
@@ -5398,6 +5439,9 @@ static bool op_stm(DisasContext *s, arg_ldst_block *a)
     }
 
     op_addr_block_post(s, a, addr, n);
+    if (early) {
+        a26_clear_writeback(s);
+    }
     clear_eci_state(s);
     return true;
 }
@@ -5424,6 +5468,7 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a)
     bool user = a->u;
     bool exc_return = false;
     bool psr26 = false;
+    bool early;
     TCGv_i32 addr, tmp, loaded_var, pc_var = NULL;
 
     if (user && s->a26) {
@@ -5479,6 +5524,10 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a)
 
     addr = op_addr_block_pre(s, a, n);
     mem_idx = get_mem_index(s);
+    early = a26_block_writeback(s, a);
+    if (early) {
+        a26_note_writeback(s, a, addr, n);
+    }
     loaded_base = false;
     loaded_var = NULL;
 
@@ -5517,6 +5566,9 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a)
     }
 
     op_addr_block_post(s, a, addr, n);
+    if (early) {
+        a26_clear_writeback(s);
+    }
 
     if (loaded_base) {
         /* Note that we reject base == pc above.  */
