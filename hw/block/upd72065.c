@@ -82,6 +82,13 @@ static void upd72065_geometry(UPD72065Drive *d)
         { 163840,  40, 1, 16, 0,  256 },   /* ADFS S */
         { 737280,  80, 2,  9, 1,  512 },   /* DOS 720 KB */
         { 1474560, 80, 2, 18, 1,  512 },   /* DOS 1.44 MB */
+        { 1228800, 80, 2, 15, 1,  512 },   /* DOS 1.2 MB (5.25") */
+        /*
+         * 360 KB: the Atari ST's single-sided 80 tracks.  DOS's 40-track
+         * 360 KB is the same size, but its double-stepped tracks do not
+         * work in this model.
+         */
+        { 368640,  80, 1,  9, 1,  512 },
     };
     int64_t size;
 
@@ -100,12 +107,49 @@ static void upd72065_geometry(UPD72065Drive *d)
             return;
         }
     }
-    warn_report("upd72065: unknown floppy image size %" PRId64, size);
+    if (size) {
+        /* an empty image is a blank disc, waiting to be formatted */
+        warn_report("upd72065: unknown floppy image size %" PRId64, size);
+    }
 }
 
+/* A disc is in the drive; it may be blank, or in no format known yet */
+static bool upd72065_media(UPD72065Drive *d)
+{
+    return d->blk && blk_is_inserted(d->blk);
+}
+
+/* A disc is in the drive and its format is known, so it can be read */
 static bool upd72065_has_disc(UPD72065Drive *d)
 {
-    return d->blk && blk_is_inserted(d->blk) && d->sectors;
+    return upd72065_media(d) && d->sectors;
+}
+
+/*
+ * A track is being formatted: follow it.  Formatting track 0 on side 0
+ * starts a new layout from its sector IDs, as on a real disc, which has
+ * no size of its own; each later track or side grows the image to match.
+ * So a blank (even empty) image becomes whatever the guest formats.
+ */
+static void upd72065_format_track(UPD72065Drive *d, int track, int head,
+                                  int sectors, int secsize, int first)
+{
+    int64_t size;
+
+    if (track == 0 && head == 0) {
+        d->sectors = sectors;
+        d->secsize = secsize;
+        d->first = first;
+        d->tracks = d->heads = 1;
+    } else if (sectors != d->sectors || secsize != d->secsize) {
+        return;
+    }
+    d->tracks = MAX(d->tracks, track + 1);
+    d->heads = MAX(d->heads, head + 1);
+    size = (int64_t)d->tracks * d->heads * d->sectors * d->secsize;
+    if (blk_getlength(d->blk) != size) {
+        blk_truncate(d->blk, size, true, PREALLOC_MODE_OFF, 0, NULL);
+    }
 }
 
 /*
@@ -315,7 +359,13 @@ static void upd72065_format_id(UPD72065State *s)
 {
     UPD72065Drive *d = &s->drives[s->drive];
     uint8_t *id = s->buf;
-    int64_t off = upd72065_offset(d, s->head, id[2]);
+    int64_t off;
+
+    if (s->count == 0) {
+        upd72065_format_track(d, d->track, s->head, s->eot,
+                              128 << MIN(s->n, 7), id[2]);
+    }
+    off = upd72065_offset(d, s->head, id[2]);
 
     s->c = id[0];
     s->h = id[1];
@@ -414,7 +464,7 @@ static void upd72065_index_cb(void *opaque)
         return;
     }
     if (drive < UPD72065_DRIVES && (s->dor & (0x10 << drive)) &&
-        upd72065_has_disc(&s->drives[drive])) {
+        upd72065_media(&s->drives[drive])) {
         s->index = true;
         qemu_irq_lower(s->index_out);
         timer_mod(s->index_timer, now + 2 * SCALE_MS);
@@ -434,7 +484,7 @@ static void upd72065_seek(UPD72065State *s, int drive, int head, int track,
         st0 = ST0_AT | ST0_SE | ST0_EC | (head << 2) | (drive & 3);
     } else {
         d->track = recal ? 0 : track;
-        if (upd72065_has_disc(d)) {
+        if (upd72065_media(d)) {
             /* stepping with a disc in the drive clears disc changed */
             d->changed = false;
         }
@@ -495,7 +545,9 @@ static void upd72065_start_xfer(UPD72065State *s, int op)
         s->c = d->track;
         s->h = s->head;
         s->r = 1;
-        if (!upd72065_has_disc(d) || !upd72065_rate_ok(s, d)) {
+        if (!upd72065_media(d) ||
+            (s->eot * (128 << MIN(s->n, 7)) > 6 * 1024 ?
+             (s->rate & 3) != 0 : (s->rate & 3) == 0)) {
             upd72065_end(s, ST0_AT, ST1_MA, 0);
             return;
         }
@@ -740,7 +792,7 @@ uint8_t upd72065_read(UPD72065State *s, unsigned reg)
         /* disc changed, of the selected drive with its motor on */
         d = &s->drives[s->dor & 1];
         v = ((s->dor & (0x10 << (s->dor & 3))) &&
-             (!upd72065_has_disc(d) || d->changed)) ? 0x80 : 0x00;
+             (!upd72065_media(d) || d->changed)) ? 0x80 : 0x00;
         break;
     }
     trace_upd72065_read(reg & 7, v);
@@ -790,7 +842,7 @@ static void upd72065_change_cb(void *opaque, bool load, Error **errp)
         uint64_t perm = BLK_PERM_CONSISTENT_READ;
 
         if (blk_supports_write_perm(d->blk)) {
-            perm |= BLK_PERM_WRITE;
+            perm |= BLK_PERM_WRITE | BLK_PERM_RESIZE;
         }
         if (blk_set_perm(d->blk, perm, BLK_PERM_ALL, errp) < 0) {
             return;
@@ -831,7 +883,7 @@ static void upd72065_realize(DeviceState *dev, Error **errp)
         }
         if (blk_is_inserted(d->blk)) {
             if (blk_supports_write_perm(d->blk)) {
-                perm |= BLK_PERM_WRITE;
+                perm |= BLK_PERM_WRITE | BLK_PERM_RESIZE;
             }
             if (blk_set_perm(d->blk, perm, BLK_PERM_ALL, errp) < 0) {
                 return;

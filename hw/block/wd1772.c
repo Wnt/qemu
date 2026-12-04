@@ -72,16 +72,50 @@ static WD1772Drive *wd1772_cur(WD1772State *s)
     return &s->drives[s->drive];
 }
 
+/* A disc is in the drive; it may be blank, or in no format known yet */
+static bool wd1772_media(WD1772Drive *d)
+{
+    return d->blk && blk_is_inserted(d->blk);
+}
+
+/* A disc is in the drive and its format is known, so it can be read */
 static bool wd1772_has_disc(WD1772Drive *d)
 {
-    return d->blk && blk_is_inserted(d->blk) && d->sectors;
+    return wd1772_media(d) && d->sectors;
+}
+
+/*
+ * A track is being formatted: follow it.  Formatting track 0 on side 0
+ * starts a new layout from its sector IDs, as on a real disc, which has
+ * no size of its own; each later track or side grows the image to match.
+ * So a blank (even empty) image becomes whatever the guest formats.
+ */
+static void wd1772_format_track(WD1772Drive *d, int track, int head,
+                                int sectors, int secsize, int first)
+{
+    int64_t size;
+
+    if (track == 0 && head == 0) {
+        d->sectors = sectors;
+        d->secsize = secsize;
+        d->first = first;
+        d->tracks = d->heads = 1;
+    } else if (sectors != d->sectors || secsize != d->secsize) {
+        return;
+    }
+    d->tracks = MAX(d->tracks, track + 1);
+    d->heads = MAX(d->heads, head + 1);
+    size = (int64_t)d->tracks * d->heads * d->sectors * d->secsize;
+    if (blk_getlength(d->blk) != size) {
+        blk_truncate(d->blk, size, true, PREALLOC_MODE_OFF, 0, NULL);
+    }
 }
 
 void wd1772_update_ready(WD1772State *s)
 {
     WD1772Drive *d = wd1772_cur(s);
 
-    qemu_set_irq(s->ready_out, s->motor && wd1772_has_disc(d));
+    qemu_set_irq(s->ready_out, s->motor && wd1772_media(d));
     /* The drive's disc changed line, for the selected drive */
     qemu_set_irq(s->dskchg_out, d->changed);
 }
@@ -90,7 +124,7 @@ void wd1772_reset_changed(WD1772State *s)
 {
     WD1772Drive *d = wd1772_cur(s);
 
-    if (d && wd1772_has_disc(d)) {
+    if (d && wd1772_media(d)) {
         d->changed = false;
         wd1772_update_ready(s);
     }
@@ -111,6 +145,13 @@ static void wd1772_geometry(WD1772Drive *d)
         { 163840,  40, 1, 16, 0,  256 },   /* ADFS S */
         { 737280,  80, 2,  9, 1,  512 },   /* DOS 720 KB */
         { 1474560, 80, 2, 18, 1,  512 },   /* DOS 1.44 MB */
+        { 1228800, 80, 2, 15, 1,  512 },   /* DOS 1.2 MB (5.25") */
+        /*
+         * 360 KB: the Atari ST's single-sided 80 tracks.  DOS's 40-track
+         * 360 KB is the same size, but its double-stepped tracks do not
+         * work in this model.
+         */
+        { 368640,  80, 1,  9, 1,  512 },
     };
     int64_t size;
 
@@ -129,7 +170,10 @@ static void wd1772_geometry(WD1772Drive *d)
             return;
         }
     }
-    warn_report("wd1772: unknown floppy image size %" PRId64, size);
+    if (size) {
+        /* an empty image is a blank disc, waiting to be formatted */
+        warn_report("wd1772: unknown floppy image size %" PRId64, size);
+    }
 }
 
 /* Byte offset of a sector in the image, or -1 if it is not there */
@@ -266,8 +310,25 @@ static void wd1772_byte_done(WD1772State *s)
         }
         /*
          * The track is written: find each ID field (F5 F5 F5 FE C H R N)
-         * and the data field after it (F5 F5 F5 FB, then the data).
+         * and the data field after it (F5 F5 F5 FB, then the data).  The
+         * IDs say what format this is: follow it first.
          */
+        {
+            int ids = 0, first = 255, size = 0;
+
+            for (int i = 3; i < sizeof(s->buf) - 4; i++) {
+                if (s->buf[i - 1] == 0xf5 && s->buf[i - 2] == 0xf5 &&
+                    s->buf[i] == 0xfe) {
+                    ids++;
+                    first = MIN(first, s->buf[i + 3]);
+                    size = 128 << (s->buf[i + 4] & 3);
+                    i += 4;
+                }
+            }
+            if (ids) {
+                wd1772_format_track(d, d->track, s->side, ids, size, first);
+            }
+        }
         for (int i = 3, id = -1, n = 0; i < sizeof(s->buf) - 4; i++) {
             bool mark = s->buf[i - 1] == 0xf5 && s->buf[i - 2] == 0xf5;
 
@@ -352,7 +413,7 @@ static void wd1772_command(WD1772State *s, uint8_t cmd)
             break;
         }
         /* Moving the head with a disc in the drive resets disc changed */
-        if (wd1772_has_disc(d) && d->changed && d->track != s->old_track) {
+        if (wd1772_media(d) && d->changed && d->track != s->old_track) {
             d->changed = false;
             wd1772_update_ready(s);
         }
@@ -395,9 +456,9 @@ static void wd1772_command(WD1772State *s, uint8_t cmd)
         wd1772_after(s, 200);
         break;
     case 0xf:                           /* write track */
-        if (!wd1772_has_disc(d) || !blk_is_writable(d->blk)) {
+        if (!wd1772_media(d) || !blk_is_writable(d->blk)) {
             s->op = OP_NONE;
-            s->pending = ST_MOTOR | (wd1772_has_disc(d) ? ST_WPROT : ST_RNF);
+            s->pending = ST_MOTOR | (wd1772_media(d) ? ST_WPROT : ST_RNF);
             wd1772_after(s, 200);
             break;
         }
@@ -430,7 +491,7 @@ uint8_t wd1772_read(WD1772State *s, unsigned reg)
             if (s->op == OP_NONE && !(s->cmd & 0x80)) {
                 st &= ~(ST_INDEX | ST_TRACK0);
                 st |= d->track == 0 ? ST_TRACK0 : 0;
-                if (wd1772_has_disc(d) && s->motor &&
+                if (wd1772_media(d) && s->motor &&
                     (now / SCALE_MS) % 200 < 4) {
                     st |= ST_INDEX;
                 }
@@ -496,7 +557,7 @@ static void wd1772_change_cb(void *opaque, bool load, Error **errp)
         uint64_t perm = BLK_PERM_CONSISTENT_READ;
 
         if (blk_supports_write_perm(d->blk)) {
-            perm |= BLK_PERM_WRITE;
+            perm |= BLK_PERM_WRITE | BLK_PERM_RESIZE;
         }
         if (blk_set_perm(d->blk, perm, BLK_PERM_ALL, errp) < 0) {
             return;
@@ -540,7 +601,7 @@ static void wd1772_realize(DeviceState *dev, Error **errp)
         }
         if (blk_is_inserted(d->blk)) {
             if (blk_supports_write_perm(d->blk)) {
-                perm |= BLK_PERM_WRITE;
+                perm |= BLK_PERM_WRITE | BLK_PERM_RESIZE;
             }
             if (blk_set_perm(d->blk, perm, BLK_PERM_ALL, errp) < 0) {
                 return;
