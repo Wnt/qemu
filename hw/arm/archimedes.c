@@ -32,6 +32,9 @@
 #include "hw/core/irq.h"
 #include "hw/arm/acorn.h"
 #include "hw/block/wd1772.h"
+#include "hw/char/mos6551.h"
+#include "chardev/char-fe.h"
+#include "system/system.h"
 #include "hw/i2c/i2c.h"
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
@@ -59,7 +62,14 @@ struct ArchimedesMachineState {
     AcornIOCState *ioc;
     AcornVIDCState *vidc;
     WD1772State *fdc;
+    MOS6551State *acia;
     MemoryRegion io;
+
+    /* the printer port */
+    CharFrontend prn;
+    uint8_t prn_data;
+    uint8_t latch_b;
+    QEMUTimer *prn_ack_timer;
     MemoryRegion ram_alias[16];
 };
 
@@ -82,14 +92,40 @@ static void archimedes_latch_write(ArchimedesMachineState *ams,
                 !(val & 8) ? 3 : -1;
         wd1772_select(ams->fdc, drive, (val & 0x10) ? 0 : 1, !(val & 0x20));
         break;
-    case 0x18:
     case 0x10:
+        /* the printer data latch */
+        ams->prn_data = val;
+        break;
+    case 0x18:
+        /*
+         * Latch B.  Bit 4 strobes the printer: the byte goes out when the
+         * strobe goes on, and the printer acknowledges it with a pulse on
+         * ACK, which IOC sees on IRQ A bit 2 (falling edge) and control
+         * bit 6.
+         */
+        if ((val & 0x10) && !(ams->latch_b & 0x10)) {
+            if (qemu_chr_fe_backend_connected(&ams->prn)) {
+                qemu_chr_fe_write_all(&ams->prn, &ams->prn_data, 1);
+            }
+            qemu_irq_lower(qdev_get_gpio_in(DEVICE(ams->ioc),
+                                            IOC_GPIO_IRQA(2)));
+            timer_mod(ams->prn_ack_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 5 * SCALE_US);
+        }
+        ams->latch_b = val;
         break;
     default:
         qemu_log_mask(LOG_UNIMP, "archimedes: latch 0x%02x = 0x%02x\n",
                       off, val);
         break;
     }
+}
+
+static void archimedes_prn_ack_cb(void *opaque)
+{
+    ArchimedesMachineState *ams = opaque;
+
+    qemu_irq_raise(qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_IRQA(2)));
 }
 
 static uint64_t archimedes_io_read(void *opaque, hwaddr addr, unsigned size)
@@ -106,6 +142,8 @@ static uint64_t archimedes_io_read(void *opaque, hwaddr addr, unsigned size)
         return acorn_ioc_read(ams->ioc, addr);
     case 1:
         return wd1772_read(ams->fdc, addr >> 2);
+    case 3:
+        return mos6551_read(ams->acia, addr >> 2);
     case 5:
         /* the latches are write only */
         return 0xffffffff;
@@ -132,6 +170,9 @@ static void archimedes_io_write(void *opaque, hwaddr addr, uint64_t val,
         break;
     case 1:
         wd1772_write(ams->fdc, addr >> 2, val);
+        break;
+    case 3:
+        mos6551_write(ams->acia, addr >> 2, val);
         break;
     case 5:
         archimedes_latch_write(ams, addr & 0xfffc, val & 0xff);
@@ -273,6 +314,26 @@ static void archimedes_init(MachineState *machine)
                        qdev_get_gpio_in_named(DEVICE(ams->ioc), "ctrl", 2));
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 3,
                        qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_IRQB(4)));
+
+    /* 6551 serial port: its interrupt is IRQ B bit 2 */
+    dev = qdev_new(TYPE_MOS6551);
+    qdev_prop_set_chr(dev, "chardev", serial_hd(0));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    ams->acia = MOS6551(dev);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_IRQB(2)));
+
+    /*
+     * Printer port: data and strobe in the bank 5 latches.  BUSY (IRQ A
+     * bit 0, low when busy) reads not busy; ACK idles high.
+     */
+    if (parallel_hds[0]) {
+        qemu_chr_fe_init(&ams->prn, parallel_hds[0], &error_fatal);
+    }
+    ams->prn_ack_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                      archimedes_prn_ack_cb, ams);
+    qemu_irq_raise(qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_IRQA(0)));
+    qemu_irq_raise(qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_IRQA(2)));
 
     /* VIDC */
     dev = qdev_new(TYPE_ACORN_VIDC);

@@ -10,7 +10,7 @@ machines are still being written.
 
 | Machine | CPU | Chips | State |
 |---|---|---|---|
-| `a3000` | `arm2` (also `arm250`, `arm3`) | MEMC1a, IOC, VIDC1a, WD1772, PCF8583 | RISC OS 2.00: desktop, floppy, sound |
+| `a3000` | `arm2` (also `arm250`, `arm3`) | MEMC1a, IOC, VIDC1a, WD1772, 6551, printer latch, PCF8583 | RISC OS 2.00: desktop, floppy, sound, serial, printer |
 
 The CPUs are new in `target/arm`: `arm2`, `arm250` and `arm3` have only
 the 26-bit modes and no MMU of their own (the MEMC translates, through
@@ -54,6 +54,17 @@ itself (Language 3) in mode 12.
   the head moves with a disc in, as on the real drive.
 - Copy-protected originals in other formats (APD, FDI, HFE) do not work.
 
+## Serial and printer ports
+
+- The 6551 (`hw/char/mos6551.c`) is in IOC bank 3 (`&033B0000`); its IRQ
+  is IRQ B bit 2. It takes `-serial`, paced at the programmed baud rate.
+- The printer port: data latch `&03350010`, strobe latch B bit 4, BUSY on
+  IRQ A bit 0 (reads not busy), ACK on IRQ A bit 2 and control bit 6. A
+  strobe sends the byte to `-parallel` and pulses ACK for 5 us.
+- Checked with `*FX 3,1` (output copied to serial), `*FX 2,1` (input from
+  serial) and `*FX 5,1` with Ctrl-B/Ctrl-C (printing). Bit layouts from
+  RISC OS's `Hdr:IO.IOC-A1`.
+
 ## Known problems
 
 - RISC OS 2 misses a key that is up again within a few centiseconds; the
@@ -61,7 +72,7 @@ itself (Language 3) in mode 12.
 - The MCP `debug-run` stops (breakpoints, exceptions) do not trigger on
   this machine yet; `debug-step` works. `-d exec,cpu -dfilter A..B` with
   `-accel tcg,one-insn-per-tb=on` shows the same.
-- No econet, serial port, printer port or expansion cards yet.
+- No Econet. The A3000 has no expansion cards to model.
 
 ## Tested
 
