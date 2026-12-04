@@ -1,6 +1,8 @@
 /*
  * NEC uPD72065 floppy disc controller (a uPD765A with the PC/AT DOR and
- * DIR registers), as in the Chips and Technologies 82C710/82C711.
+ * DIR registers), as in the Chips and Technologies 82C710/82C711, with
+ * the 82077's CONFIGURE, PERPENDICULAR, VERSION, LOCK and DUMPREG as the
+ * SMC FDC37C665 has them.
  *
  * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  *
@@ -452,7 +454,9 @@ static int upd72065_cmd_len(uint8_t cmd)
         return 9;
     case 0x03: case 0x0f:
         return 3;
-    case 0x04: case 0x07: case 0x0a:
+    case 0x13:
+        return 4;
+    case 0x04: case 0x07: case 0x0a: case 0x12:
         return 2;
     case 0x0d:
         return 6;
@@ -605,6 +609,32 @@ static void upd72065_command(UPD72065State *s)
         break;
     case 0x0d:          /* FORMAT TRACK */
         upd72065_start_xfer(s, OP_FORMAT);
+        break;
+    /*
+     * The 82077's additions, which the FDC37C665 of the Risc PC has too
+     * and RISC OS 3.5 uses.
+     */
+    case 0x13:          /* CONFIGURE */
+    case 0x12:          /* PERPENDICULAR MODE */
+        upd72065_result(s, 0, false);
+        break;
+    case 0x10:          /* VERSION: an 82077 */
+        s->res[0] = 0x90;
+        upd72065_result(s, 1, false);
+        break;
+    case 0x14:          /* LOCK and UNLOCK */
+        s->res[0] = (c[0] & 0x80) >> 3;
+        upd72065_result(s, 1, false);
+        break;
+    case 0x0e:          /* DUMPREG */
+        s->res[0] = s->drives[0].track;
+        s->res[1] = s->drives[1].track;
+        s->res[2] = s->res[3] = 0;
+        s->res[4] = 0;
+        s->res[5] = s->nd ? 1 : 0;
+        s->res[6] = s->eot;
+        s->res[7] = s->res[8] = s->res[9] = 0;
+        upd72065_result(s, 10, false);
         break;
     default:
         qemu_log_mask(LOG_UNIMP, "upd72065: command 0x%02x\n", c[0]);
