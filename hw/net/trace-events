@@ -598,3 +598,9 @@ i82586_ca(uint16_t cmd, uint16_t status) "channel attention, command 0x%04x stat
 i82586_command(int cmd, uint32_t blk) "command %d at 0x%06x"
 i82586_transmit(int len) "transmit %d bytes"
 i82586_receive(size_t len, uint16_t rfd) "receive %zu bytes into RFD 0x%04x"
+
+# seeq8005.c
+seeq8005_read(unsigned reg, uint16_t val) "reg %u -> 0x%04x"
+seeq8005_write(unsigned reg, uint16_t val) "reg %u <- 0x%04x"
+seeq8005_rx(size_t len, uint16_t next, uint8_t status, uint32_t crc, uint32_t fcs) "frame of %zu bytes in, next at 0x%04x, status 0x%02x, crc 0x%08x fcs 0x%08x"
+seeq8005_tx(size_t len, uint16_t next, uint8_t cmd) "frame of %zu bytes out, next header 0x%04x, command 0x%02x"
