@@ -2666,7 +2666,7 @@ static uint64_t cirrus_vga_ioport_read(void *opaque, hwaddr addr,
                 val = 0;
             break;
         case 0x3c2:
-            val = s->st00;
+            val = s->st00 | vga_switch_sense(s);
             break;
         case 0x3c4:
             val = s->sr_index;

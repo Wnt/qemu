@@ -351,6 +351,22 @@ static uint32_t vga_ioport_alias(VGACommonState *s, uint32_t addr)
     }
 }
 
+/*
+ * Input status 0, bit 4 (switch sense), as with a colour monitor on the
+ * cable: set while DAC entry 0 is dark. VGA BIOSes that test the monitor
+ * this way (such as the VGA ROM of SCO VP/ix) otherwise find no colour
+ * monitor and turn on grey-scale summing. Thresholds as in 86Box.
+ */
+uint8_t vga_switch_sense(VGACommonState *s)
+{
+    int r = s->palette[0], g = s->palette[1], b = s->palette[2];
+
+    if (r + g + b < 0x4e && r < 0x26 && g < 0x26 && b < 0x26) {
+        return 0x10;
+    }
+    return 0;
+}
+
 uint32_t vga_ioport_read(void *opaque, uint32_t addr)
 {
     VGACommonState *s = opaque;
@@ -378,7 +394,7 @@ uint32_t vga_ioport_read(void *opaque, uint32_t addr)
             }
             break;
         case VGA_MIS_W:
-            val = s->st00;
+            val = s->st00 | vga_switch_sense(s);
             break;
         case VGA_SEQ_I:
             val = s->sr_index;
