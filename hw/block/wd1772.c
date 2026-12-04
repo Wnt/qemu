@@ -86,6 +86,16 @@ void wd1772_update_ready(WD1772State *s)
     qemu_set_irq(s->dskchg_out, d->changed);
 }
 
+void wd1772_reset_changed(WD1772State *s)
+{
+    WD1772Drive *d = wd1772_cur(s);
+
+    if (d && wd1772_has_disc(d)) {
+        d->changed = false;
+        wd1772_update_ready(s);
+    }
+}
+
 /* Work out the format of a disc from its size */
 static void wd1772_geometry(WD1772Drive *d)
 {

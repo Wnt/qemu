@@ -1,6 +1,6 @@
 /*
- * Acorn Archimedes machines: the BBC A3000, the A540, the R140 and the
- * A5000.
+ * Acorn Archimedes machines: the BBC A3000, the A420, the A540, the R140
+ * and the A5000.
  *
  * An ARM2 or ARM3 with a MEMC (memory and MMU), an IOC (interrupts,
  * timers, keyboard link, I2C) and a VIDC (video and sound).  The MEMC
@@ -64,6 +64,7 @@ struct ArchimedesMachineClass {
     uint32_t rom_max;
     unsigned podule_slots;      /* expansion card slots */
     bool st506;                 /* the A4x0/R140 ST506 controller */
+    uint32_t st506_heads;       /* its discs' heads by default, 0: 8 */
     unsigned max_memcs;         /* MEMCs, 4 MB each past the first */
     bool ioeb;                  /* the A5000's IOEB and 82C710 */
 };
@@ -92,7 +93,7 @@ struct ArchimedesMachineState {
     /* the printer port */
     CharFrontend prn;
     uint8_t prn_data;
-    uint8_t latch_b;
+    uint8_t latch_a, latch_b;
     QEMUTimer *prn_ack_timer;
     MemoryRegion ram_alias[16];
 };
@@ -115,6 +116,14 @@ static void archimedes_latch_write(ArchimedesMachineState *ams,
         drive = !(val & 1) ? 0 : !(val & 2) ? 1 : !(val & 4) ? 2 :
                 !(val & 8) ? 3 : -1;
         wd1772_select(ams->fdc, drive, (val & 0x10) ? 0 : 1, !(val & 0x20));
+        /*
+         * Bit 7 low resets the drive's disc changed line on the early
+         * boards: Arthur pulses it and then checks IOC IRQ B bit 4.
+         */
+        if ((ams->latch_a & 0x80) && !(val & 0x80)) {
+            wd1772_reset_changed(ams->fdc);
+        }
+        ams->latch_a = val;
         break;
     case 0x10:
         /* the printer data latch */
@@ -539,6 +548,7 @@ static void archimedes_init(MachineState *machine)
                            qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_FIQ(0)));
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1,
                            qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_FIQ(1)));
+        /* The drive's READY on IOC control bit 2, high when ready */
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 2,
                            qdev_get_gpio_in_named(DEVICE(ams->ioc), "ctrl", 2));
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 3,
@@ -712,8 +722,10 @@ static void archimedes_set_scsi_rom(Object *obj, const char *value,
 static void archimedes_instance_init(Object *obj)
 {
     ArchimedesMachineState *ams = ARCHIMEDES_MACHINE(obj);
+    ArchimedesMachineClass *amc = ARCHIMEDES_MACHINE_GET_CLASS(obj);
 
-    ams->st506_heads = 8;
+    ams->st506_heads = amc->st506_heads ?: 8;
+    ams->latch_a = 0xff;
     ams->st506_secs = 32;
 }
 
@@ -740,7 +752,7 @@ static void archimedes_class_init(ObjectClass *oc, const void *data)
         offsetof(ArchimedesMachineState, st506_heads),
         OBJ_PROP_FLAG_READWRITE);
     object_class_property_set_description(oc, "st506-heads",
-        "Heads of the ST506 discs (default 8)");
+        "Heads of the ST506 discs (default 8; 4 on the A420)");
     object_class_property_add_uint32_ptr(oc, "st506-secs",
         offsetof(ArchimedesMachineState, st506_secs),
         OBJ_PROP_FLAG_READWRITE);
@@ -821,6 +833,34 @@ static void r140_class_init(ObjectClass *oc, const void *data)
 }
 
 /*
+ * The A420: ARM2 at 8 MHz, 2 MB, on the A400 board with the ST506
+ * controller (HD63463) and four expansion slots, as sold with Arthur 1.20.
+ * Its 20 MB drive is one of Acorn's ST506 shapes (Miniscribe 8425, Kalok
+ * KL320): 615 cylinders, 4 heads, 32 sectors of 256 bytes.
+ */
+static void a420_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+    ArchimedesMachineClass *amc = ARCHIMEDES_MACHINE_CLASS(oc);
+    static const char * const valid_cpu_types[] = {
+        ARM_CPU_TYPE_NAME("arm2"),
+        ARM_CPU_TYPE_NAME("arm3"),
+        NULL
+    };
+
+    mc->desc = "Acorn Archimedes 420 (ARM2, ST506)";
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("arm2");
+    mc->valid_cpu_types = valid_cpu_types;
+    mc->default_ram_size = 2 * MiB;
+    amc->rom_name = "arthur120.rom";
+    amc->rom_max = 4 * MiB;
+    amc->podule_slots = 4;
+    amc->max_memcs = 1;
+    amc->st506 = true;
+    amc->st506_heads = 4;
+}
+
+/*
  * The A5000: ARM3 at 25 MHz, 2 or 4 MB, the IOEB and the 82C710 (a high
  * density floppy drive, IDE, serial and printer), four expansion slots.
  */
@@ -865,6 +905,10 @@ static const TypeInfo archimedes_types[] = {
         .name = MACHINE_TYPE_NAME("r140"),
         .parent = TYPE_ARCHIMEDES_MACHINE,
         .class_init = r140_class_init,
+    }, {
+        .name = MACHINE_TYPE_NAME("a420"),
+        .parent = TYPE_ARCHIMEDES_MACHINE,
+        .class_init = a420_class_init,
     }, {
         .name = MACHINE_TYPE_NAME("a5000"),
         .parent = TYPE_ARCHIMEDES_MACHINE,

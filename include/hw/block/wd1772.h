@@ -55,5 +55,10 @@ void wd1772_write(WD1772State *s, unsigned reg, uint8_t val);
 /* From the board's latch: drive 0-3, side 0-1, motor on */
 void wd1772_select(WD1772State *s, int drive, int side, bool motor);
 void wd1772_update_ready(WD1772State *s);
+/*
+ * Reset the selected drive's disc changed line, as the early Archimedes
+ * boards do with latch A bit 7; it stays set while the drive is empty.
+ */
+void wd1772_reset_changed(WD1772State *s);
 
 #endif
