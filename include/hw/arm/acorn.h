@@ -211,6 +211,7 @@ void acorn_vidc_write(AcornVIDCState *s, uint32_t val);
  */
 #define ACORN_PODULE_SPACE   0x4000
 
+#define TYPE_ACORN_ETHER1 "acorn-ether1"
 #define TYPE_ACORN_AKA31 "acorn-aka31"
 
 /* The SCSI bus of an AKA31 card, for its disks */

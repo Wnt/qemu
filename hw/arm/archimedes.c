@@ -37,6 +37,7 @@
 #include "system/system.h"
 #include "hw/i2c/i2c.h"
 #include "hw/core/or-irq.h"
+#include "net/net.h"
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
@@ -419,6 +420,17 @@ static void archimedes_init(MachineState *machine)
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         scsi_bus_legacy_handle_cmdline(acorn_aka31_scsi_bus(dev));
         archimedes_add_podule(ams, 0, dev);
+    }
+
+    /* Acorn AKA25 Ethernet (Ether1) in slot 1, when -nic asks for one */
+    if (amc->podule_slots >= 4) {
+        dev = qemu_create_nic_device(TYPE_ACORN_ETHER1, true, "ether1");
+        if (dev) {
+            object_property_add_child(OBJECT(machine), "ether1",
+                                      OBJECT(dev));
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+            archimedes_add_podule(ams, 1, dev);
+        }
     }
 
     /* VIDC */
