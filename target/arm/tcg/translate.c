@@ -4,6 +4,7 @@
  *
  *  Copyright (c) 2003 Fabrice Bellard
  *  Copyright (c) 2005-2007 CodeSourcery
+ *  Copyright (c) 2026 Natalia Portillo <claunia@claunia.com> (26-bit modes)
  *  Copyright (c) 2007 OpenedHand, Ltd.
  *
  * This library is free software; you can redistribute it and/or
@@ -302,6 +303,26 @@ TCGv_i32 add_reg_for_lit(DisasContext *s, int reg, int ofs)
     return tmp;
 }
 
+/*
+ * LEMU: read a register where a 26-bit mode gives R15 with the PSR in it
+ * (Rm of data processing, the data of STR and STM).  @extra is added to
+ * the usual PC+8: 4 where the ARM2 shows PC+12.
+ */
+static TCGv_i32 load_reg_psr26(DisasContext *s, int reg, int extra)
+{
+    TCGv_i32 tmp, psr;
+
+    if (!s->a26 || reg != 15) {
+        return load_reg(s, reg);
+    }
+    tmp = tcg_temp_new_i32();
+    gen_pc_plus_diff(s, tmp, jmp_diff(s, extra));
+    psr = tcg_temp_new_i32();
+    gen_helper_r15_psr26(psr, tcg_env);
+    tcg_gen_or_i32(tmp, tmp, psr);
+    return tmp;
+}
+
 /* Set a CPU register.  The source must be a temporary and will be
    marked as dead.  */
 void store_reg(DisasContext *s, int reg, TCGv_i32 var)
@@ -316,6 +337,10 @@ void store_reg(DisasContext *s, int reg, TCGv_i32 var)
          * We choose to ignore [1:0] in ARM mode for all architecture versions.
          */
         mask = s->thumb ? 1 : 3;
+        if (s->a26) {
+            /* LEMU: in a 26-bit mode only PC[25:2] is written. */
+            mask = 0xfc000003;
+        }
         s->base.is_jmp = DISAS_JUMP;
         s->pc_save = -1;
     } else if (reg == 13 && arm_dc_feature(s, ARM_FEATURE_M)) {
@@ -2438,6 +2463,8 @@ typedef enum {
    STREG_NORMAL,
    STREG_SP_CHECK,
    STREG_EXC_RET,
+   STREG_A26_PSR,      /* LEMU: 26-bit Rd=PC with S: write PC and PSR */
+   STREG_A26_PSRONLY,  /* LEMU: 26-bit TEQP and friends: write the PSR */
 } StoreRegKind;
 
 static bool store_reg_kind(DisasContext *s, int rd,
@@ -2460,6 +2487,18 @@ static bool store_reg_kind(DisasContext *s, int rd,
     case STREG_EXC_RET:
         gen_exception_return(s, val);
         return true;
+    case STREG_A26_PSR:
+        translator_io_start(&s->base);
+        gen_helper_write_psr26(tcg_env, val, tcg_constant_i32(1));
+        s->pc_save = -1;
+        /* Must exit loop to check un-masked IRQs */
+        s->base.is_jmp = DISAS_EXIT;
+        return true;
+    case STREG_A26_PSRONLY:
+        translator_io_start(&s->base);
+        gen_helper_write_psr26(tcg_env, val, tcg_constant_i32(0));
+        gen_lookup_tb(s);
+        return true;
     }
     g_assert_not_reached();
 }
@@ -2476,7 +2515,7 @@ static bool op_s_rrr_shi(DisasContext *s, arg_s_rrr_shi *a,
 {
     TCGv_i32 tmp1, tmp2;
 
-    tmp2 = load_reg(s, a->rm);
+    tmp2 = load_reg_psr26(s, a->rm, 0);
     gen_arm_shift_im(tmp2, a->shty, a->shim, logic_cc);
     tmp1 = load_reg(s, a->rn);
 
@@ -2494,7 +2533,7 @@ static bool op_s_rxr_shi(DisasContext *s, arg_s_rrr_shi *a,
 {
     TCGv_i32 tmp;
 
-    tmp = load_reg(s, a->rm);
+    tmp = load_reg_psr26(s, a->rm, 0);
     gen_arm_shift_im(tmp, a->shty, a->shim, logic_cc);
 
     gen(tmp, tmp);
@@ -2517,7 +2556,7 @@ static bool op_s_rrr_shr(DisasContext *s, arg_s_rrr_shr *a,
     TCGv_i32 tmp1, tmp2;
 
     tmp1 = load_reg(s, a->rs);
-    tmp2 = load_reg(s, a->rm);
+    tmp2 = load_reg_psr26(s, a->rm, 4);
     gen_arm_shift_reg(tmp2, a->shty, tmp1, logic_cc);
     tmp1 = load_reg(s, a->rn);
 
@@ -2536,7 +2575,7 @@ static bool op_s_rxr_shr(DisasContext *s, arg_s_rrr_shr *a,
     TCGv_i32 tmp1, tmp2;
 
     tmp1 = load_reg(s, a->rs);
-    tmp2 = load_reg(s, a->rm);
+    tmp2 = load_reg_psr26(s, a->rm, 4);
     gen_arm_shift_reg(tmp2, a->shty, tmp1, logic_cc);
 
     gen(tmp2, tmp2);
@@ -2598,21 +2637,25 @@ static bool op_s_rxi_rot(DisasContext *s, arg_s_rri_rot *a,
     return store_reg_kind(s, a->rd, tmp, kind);
 }
 
+/* LEMU: in a 26-bit mode, any data processing to PC with S sets the PSR. */
+#define A26_KIND(K) \
+    (s->a26 && a->rd == 15 && a->s ? STREG_A26_PSR : (K))
+
 #define DO_ANY3(NAME, OP, L, K)                                         \
     static bool trans_##NAME##_rrri(DisasContext *s, arg_s_rrr_shi *a)  \
-    { StoreRegKind k = (K); return op_s_rrr_shi(s, a, OP, L, k); }      \
+    { StoreRegKind k = A26_KIND(K); return op_s_rrr_shi(s, a, OP, L, k); } \
     static bool trans_##NAME##_rrrr(DisasContext *s, arg_s_rrr_shr *a)  \
-    { StoreRegKind k = (K); return op_s_rrr_shr(s, a, OP, L, k); }      \
+    { StoreRegKind k = A26_KIND(K); return op_s_rrr_shr(s, a, OP, L, k); } \
     static bool trans_##NAME##_rri(DisasContext *s, arg_s_rri_rot *a)   \
-    { StoreRegKind k = (K); return op_s_rri_rot(s, a, OP, L, k); }
+    { StoreRegKind k = A26_KIND(K); return op_s_rri_rot(s, a, OP, L, k); }
 
 #define DO_ANY2(NAME, OP, L, K)                                         \
     static bool trans_##NAME##_rxri(DisasContext *s, arg_s_rrr_shi *a)  \
-    { StoreRegKind k = (K); return op_s_rxr_shi(s, a, OP, L, k); }      \
+    { StoreRegKind k = A26_KIND(K); return op_s_rxr_shi(s, a, OP, L, k); } \
     static bool trans_##NAME##_rxrr(DisasContext *s, arg_s_rrr_shr *a)  \
-    { StoreRegKind k = (K); return op_s_rxr_shr(s, a, OP, L, k); }      \
+    { StoreRegKind k = A26_KIND(K); return op_s_rxr_shr(s, a, OP, L, k); } \
     static bool trans_##NAME##_rxi(DisasContext *s, arg_s_rri_rot *a)   \
-    { StoreRegKind k = (K); return op_s_rxi_rot(s, a, OP, L, k); }
+    { StoreRegKind k = A26_KIND(K); return op_s_rxi_rot(s, a, OP, L, k); }
 
 #define DO_CMP2(NAME, OP, L)                                            \
     static bool trans_##NAME##_xrri(DisasContext *s, arg_s_rrr_shi *a)  \
@@ -2636,6 +2679,32 @@ DO_CMP2(TST, tcg_gen_and_i32, true)
 DO_CMP2(TEQ, tcg_gen_xor_i32, true)
 DO_CMP2(CMN, gen_add_CC, false)
 DO_CMP2(CMP, gen_sub_CC, false)
+
+/*
+ * LEMU: TSTP, TEQP, CMPP and CMNP (Rd = 15) of the 26-bit modes write the
+ * result into the PSR.
+ */
+#define DO_CMP2P(NAME, OP)                                              \
+    static bool trans_##NAME##P_xrri(DisasContext *s, arg_s_rrr_shi *a) \
+    {                                                                   \
+        return s->a26 &&                                                \
+            op_s_rrr_shi(s, a, OP, false, STREG_A26_PSRONLY);           \
+    }                                                                   \
+    static bool trans_##NAME##P_xrrr(DisasContext *s, arg_s_rrr_shr *a) \
+    {                                                                   \
+        return s->a26 &&                                                \
+            op_s_rrr_shr(s, a, OP, false, STREG_A26_PSRONLY);           \
+    }                                                                   \
+    static bool trans_##NAME##P_xri(DisasContext *s, arg_s_rri_rot *a)  \
+    {                                                                   \
+        return s->a26 &&                                                \
+            op_s_rri_rot(s, a, OP, false, STREG_A26_PSRONLY);           \
+    }
+
+DO_CMP2P(TST, tcg_gen_and_i32)
+DO_CMP2P(TEQ, tcg_gen_xor_i32)
+DO_CMP2P(CMN, tcg_gen_add_i32)
+DO_CMP2P(CMP, tcg_gen_sub_i32)
 
 DO_ANY3(ADD, a->s ? gen_add_CC : tcg_gen_add_i32, false,
         a->rd == 13 && a->rn == 13 ? STREG_SP_CHECK : STREG_NORMAL)
@@ -3031,6 +3100,10 @@ static bool op_mlal(DisasContext *s, arg_s_rrrr *a, bool uns, bool add)
 {
     TCGv_i32 t0, t1, t2, t3;
 
+    if (arm_dc_feature(s, ARM_FEATURE_V3)) {
+        return false;
+    }
+
     t0 = load_reg(s, a->rm);
     t1 = load_reg(s, a->rn);
     if (uns) {
@@ -3381,6 +3454,9 @@ static bool trans_MSR_imm(DisasContext *s, arg_MSR_imm *a)
     uint32_t val = ror32(a->imm, a->rot * 2);
     uint32_t mask = msr_mask(s, a->mask, a->r);
 
+    if (arm_dc_feature(s, ARM_FEATURE_ONLY26)) {
+        return false;
+    }
     if (gen_set_psr_im(s, mask, a->r, val)) {
         unallocated_encoding(s);
     }
@@ -3442,6 +3518,9 @@ DO_CRC32(CRC32CW, true, MO_32)
 
 static bool trans_MRS_bank(DisasContext *s, arg_MRS_bank *a)
 {
+    if (arm_dc_feature(s, ARM_FEATURE_ONLY26)) {
+        return false;
+    }
     if (arm_dc_feature(s, ARM_FEATURE_M)) {
         return false;
     }
@@ -3451,6 +3530,9 @@ static bool trans_MRS_bank(DisasContext *s, arg_MRS_bank *a)
 
 static bool trans_MSR_bank(DisasContext *s, arg_MSR_bank *a)
 {
+    if (arm_dc_feature(s, ARM_FEATURE_ONLY26)) {
+        return false;
+    }
     if (arm_dc_feature(s, ARM_FEATURE_M)) {
         return false;
     }
@@ -3462,6 +3544,9 @@ static bool trans_MRS_reg(DisasContext *s, arg_MRS_reg *a)
 {
     TCGv_i32 tmp;
 
+    if (arm_dc_feature(s, ARM_FEATURE_ONLY26)) {
+        return false;
+    }
     if (arm_dc_feature(s, ARM_FEATURE_M)) {
         return false;
     }
@@ -3484,6 +3569,9 @@ static bool trans_MSR_reg(DisasContext *s, arg_MSR_reg *a)
     TCGv_i32 tmp;
     uint32_t mask = msr_mask(s, a->mask, a->r);
 
+    if (arm_dc_feature(s, ARM_FEATURE_ONLY26)) {
+        return false;
+    }
     if (arm_dc_feature(s, ARM_FEATURE_M)) {
         return false;
     }
@@ -3787,6 +3875,42 @@ static void op_addr_rr_post(DisasContext *s, arg_ldst_rr *a,
     store_reg(s, a->rn, addr);
 }
 
+/*
+ * LEMU: the ARM2 to SA-110 ignore address bits [1:0] on word accesses;
+ * a load rotates the word so that the addressed byte is in [7:0].
+ */
+static void gen_old_ld_i32(DisasContext *s, TCGv_i32 val, TCGv_i32 addr,
+                           int mem_idx, MemOp mop)
+{
+    TCGv_i32 al, rot;
+
+    if (!arm_dc_feature(s, ARM_FEATURE_26BIT) || (mop & MO_SIZE) != MO_32) {
+        gen_aa32_ld_i32(s, val, addr, mem_idx, mop);
+        return;
+    }
+    al = tcg_temp_new_i32();
+    tcg_gen_andi_i32(al, addr, ~3);
+    gen_aa32_ld_i32(s, val, al, mem_idx, mop);
+    rot = tcg_temp_new_i32();
+    tcg_gen_andi_i32(rot, addr, 3);
+    tcg_gen_shli_i32(rot, rot, 3);
+    tcg_gen_rotr_i32(val, val, rot);
+}
+
+static void gen_old_st_i32(DisasContext *s, TCGv_i32 val, TCGv_i32 addr,
+                           int mem_idx, MemOp mop)
+{
+    TCGv_i32 al;
+
+    if (!arm_dc_feature(s, ARM_FEATURE_26BIT) || (mop & MO_SIZE) != MO_32) {
+        gen_aa32_st_i32(s, val, addr, mem_idx, mop);
+        return;
+    }
+    al = tcg_temp_new_i32();
+    tcg_gen_andi_i32(al, addr, ~3);
+    gen_aa32_st_i32(s, val, al, mem_idx, mop);
+}
+
 static bool op_load_rr(DisasContext *s, arg_ldst_rr *a,
                        MemOp mop, int mem_idx)
 {
@@ -3796,7 +3920,7 @@ static bool op_load_rr(DisasContext *s, arg_ldst_rr *a,
     addr = op_addr_rr_pre(s, a);
 
     tmp = tcg_temp_new_i32();
-    gen_aa32_ld_i32(s, tmp, addr, mem_idx, mop);
+    gen_old_ld_i32(s, tmp, addr, mem_idx, mop);
     disas_set_da_iss(s, mop, issinfo);
 
     /*
@@ -3824,8 +3948,8 @@ static bool op_store_rr(DisasContext *s, arg_ldst_rr *a,
 
     addr = op_addr_rr_pre(s, a);
 
-    tmp = load_reg(s, a->rt);
-    gen_aa32_st_i32(s, tmp, addr, mem_idx, mop);
+    tmp = load_reg_psr26(s, a->rt, 4);
+    gen_old_st_i32(s, tmp, addr, mem_idx, mop);
     disas_set_da_iss(s, mop, issinfo);
 
     op_addr_rr_post(s, a, addr);
@@ -4001,7 +4125,7 @@ static bool op_load_ri(DisasContext *s, arg_ldst_ri *a,
     addr = op_addr_ri_pre(s, a);
 
     tmp = tcg_temp_new_i32();
-    gen_aa32_ld_i32(s, tmp, addr, mem_idx, mop);
+    gen_old_ld_i32(s, tmp, addr, mem_idx, mop);
     disas_set_da_iss(s, mop, issinfo);
 
     /*
@@ -4029,8 +4153,8 @@ static bool op_store_ri(DisasContext *s, arg_ldst_ri *a,
 
     addr = op_addr_ri_pre(s, a);
 
-    tmp = load_reg(s, a->rt);
-    gen_aa32_st_i32(s, tmp, addr, mem_idx, mop);
+    tmp = load_reg_psr26(s, a->rt, 4);
+    gen_old_st_i32(s, tmp, addr, mem_idx, mop);
     disas_set_da_iss(s, mop, issinfo);
 
     op_addr_ri_post(s, a, addr);
@@ -4114,15 +4238,40 @@ static bool trans_##NAME##T_rr(DisasContext *s, arg_ldst_rr *a)       \
     return op_##WHICH##_rr(s, a, MEMOP, get_a32_user_mem_index(s));   \
 }
 
+/* LEMU: the halfword and signed loads came with ARMv4. */
+#define DO_LDST_V4(NAME, WHICH, MEMOP) \
+static bool trans_##NAME##_ri(DisasContext *s, arg_ldst_ri *a)        \
+{                                                                     \
+    return !arm_dc_feature(s, ARM_FEATURE_V3) &&                      \
+        op_##WHICH##_ri(s, a, MEMOP, get_mem_index(s));               \
+}                                                                     \
+static bool trans_##NAME##T_ri(DisasContext *s, arg_ldst_ri *a)       \
+{                                                                     \
+    return !arm_dc_feature(s, ARM_FEATURE_V3) &&                      \
+        op_##WHICH##_ri(s, a, MEMOP, get_a32_user_mem_index(s));      \
+}                                                                     \
+static bool trans_##NAME##_rr(DisasContext *s, arg_ldst_rr *a)        \
+{                                                                     \
+    return !arm_dc_feature(s, ARM_FEATURE_V3) &&                      \
+        op_##WHICH##_rr(s, a, MEMOP, get_mem_index(s));               \
+}                                                                     \
+static bool trans_##NAME##T_rr(DisasContext *s, arg_ldst_rr *a)       \
+{                                                                     \
+    return !arm_dc_feature(s, ARM_FEATURE_V3) &&                      \
+        op_##WHICH##_rr(s, a, MEMOP, get_a32_user_mem_index(s));      \
+}
+
 DO_LDST(LDR, load, MO_UL)
 DO_LDST(LDRB, load, MO_UB)
-DO_LDST(LDRH, load, MO_UW)
-DO_LDST(LDRSB, load, MO_SB)
-DO_LDST(LDRSH, load, MO_SW)
+DO_LDST_V4(LDRH, load, MO_UW)
+DO_LDST_V4(LDRSB, load, MO_SB)
+DO_LDST_V4(LDRSH, load, MO_SW)
 
 DO_LDST(STR, store, MO_UL)
 DO_LDST(STRB, store, MO_UB)
-DO_LDST(STRH, store, MO_UW)
+DO_LDST_V4(STRH, store, MO_UW)
+
+#undef DO_LDST_V4
 
 #undef DO_LDST
 
@@ -4148,11 +4297,21 @@ static bool op_swp(DisasContext *s, arg_SWP *a, MemOp opc)
 
 static bool trans_SWP(DisasContext *s, arg_SWP *a)
 {
+    if (arm_dc_feature(s, ARM_FEATURE_NO_SWP)) {
+        return false;
+    }
+    if (arm_dc_feature(s, ARM_FEATURE_26BIT)) {
+        /* LEMU: no alignment fault before ARMv4T; bits [1:0] are ignored */
+        return op_swp(s, a, MO_UL);
+    }
     return op_swp(s, a, MO_UL | MO_ALIGN);
 }
 
 static bool trans_SWPB(DisasContext *s, arg_SWP *a)
 {
+    if (arm_dc_feature(s, ARM_FEATURE_NO_SWP)) {
+        return false;
+    }
     return op_swp(s, a, MO_UB);
 }
 
@@ -5182,7 +5341,10 @@ static bool op_stm(DisasContext *s, arg_ldst_block *a)
 
     if (user) {
         /* STM (user) */
-        if (IS_USER(s)) {
+        if (IS_USER(s) && s->a26) {
+            /* LEMU: the ARM2 allows it; the user bank is the current one */
+            user = false;
+        } else if (IS_USER(s)) {
             /* Only usable in supervisor mode.  */
             unallocated_encoding(s);
             return true;
@@ -5217,9 +5379,17 @@ static bool op_stm(DisasContext *s, arg_ldst_block *a)
             tmp = tcg_temp_new_i32();
             gen_helper_get_user_reg(tmp, tcg_env, tcg_constant_i32(i));
         } else {
-            tmp = load_reg(s, i);
+            tmp = load_reg_psr26(s, i, 4);
         }
-        gen_aa32_st_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
+        if (arm_dc_feature(s, ARM_FEATURE_26BIT)) {
+            /* LEMU: no alignment fault; address bits [1:0] are ignored */
+            TCGv_i32 al = tcg_temp_new_i32();
+
+            tcg_gen_andi_i32(al, addr, ~3);
+            gen_aa32_st_i32(s, tmp, al, mem_idx, MO_UL);
+        } else {
+            gen_aa32_st_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
+        }
 
         /* No need to add after the last transfer.  */
         if (++j != n) {
@@ -5253,8 +5423,22 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a)
     bool loaded_base;
     bool user = a->u;
     bool exc_return = false;
-    TCGv_i32 addr, tmp, loaded_var;
+    bool psr26 = false;
+    TCGv_i32 addr, tmp, loaded_var, pc_var = NULL;
 
+    if (user && s->a26) {
+        /*
+         * LEMU: in a 26-bit mode LDM ^ with the PC loads the PSR from the
+         * PC word (only NZCV in user mode).  In user mode LDM ^ without
+         * the PC loads the user registers, which are the current ones.
+         */
+        if (extract32(a->list, 15, 1)) {
+            psr26 = true;
+            user = false;
+        } else if (IS_USER(s)) {
+            user = false;
+        }
+    }
     if (user) {
         /* LDM (user), LDM (exception return) */
         if (IS_USER(s)) {
@@ -5301,12 +5485,22 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a)
         }
 
         tmp = tcg_temp_new_i32();
-        gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
+        if (arm_dc_feature(s, ARM_FEATURE_26BIT)) {
+            /* LEMU: no alignment fault; address bits [1:0] are ignored */
+            TCGv_i32 al = tcg_temp_new_i32();
+
+            tcg_gen_andi_i32(al, addr, ~3);
+            gen_aa32_ld_i32(s, tmp, al, mem_idx, MO_UL);
+        } else {
+            gen_aa32_ld_i32(s, tmp, addr, mem_idx, MO_UL | MO_ALIGN);
+        }
         if (user) {
             gen_helper_set_user_reg(tcg_env, tcg_constant_i32(i), tmp);
         } else if (i == a->rn) {
             loaded_var = tmp;
             loaded_base = true;
+        } else if (i == 15 && psr26) {
+            pc_var = tmp;
         } else if (i == 15 && exc_return) {
             store_pc_exc_ret(s, tmp);
         } else {
@@ -5326,7 +5520,13 @@ static bool do_ldm(DisasContext *s, arg_ldst_block *a)
         store_reg(s, a->rn, loaded_var);
     }
 
-    if (exc_return) {
+    if (psr26) {
+        translator_io_start(&s->base);
+        gen_helper_write_psr26(tcg_env, pc_var, tcg_constant_i32(1));
+        s->pc_save = -1;
+        /* Must exit loop to check un-masked IRQs */
+        s->base.is_jmp = DISAS_EXIT;
+    } else if (exc_return) {
         /* Restore CPSR from SPSR.  */
         tmp = load_cpu_field(spsr);
         translator_io_start(&s->base);
@@ -5435,6 +5635,13 @@ static bool trans_B_cond_thumb(DisasContext *s, arg_ci *a)
 static bool trans_BL(DisasContext *s, arg_i *a)
 {
     gen_pc_plus_diff(s, cpu_R[14], curr_insn_len(s) | s->thumb);
+    if (s->a26) {
+        /* LEMU: in a 26-bit mode R14 gets the PSR too. */
+        TCGv_i32 psr = tcg_temp_new_i32();
+
+        gen_helper_r15_psr26(psr, tcg_env);
+        tcg_gen_or_i32(cpu_R[14], cpu_R[14], psr);
+    }
     gen_jmp(s, jmp_diff(s, a->imm));
     return true;
 }
@@ -6187,6 +6394,13 @@ static void disas_arm_insn(DisasContext *s, unsigned int insn)
          * for miscellaneous unconditional instructions.
          */
         if (!arm_dc_feature(s, ARM_FEATURE_V5)) {
+            /*
+             * LEMU: the ARM2 to SA-110 never execute an NV instruction;
+             * RISC OS uses MOVNV R0, R0 as a no-op after mode changes.
+             */
+            if (arm_dc_feature(s, ARM_FEATURE_26BIT)) {
+                return;
+            }
             unallocated_encoding(s);
             return;
         }
@@ -6202,6 +6416,24 @@ static void disas_arm_insn(DisasContext *s, unsigned int insn)
         }
         goto illegal_op;
     }
+    if (arm_dc_feature(s, ARM_FEATURE_26BIT) && (insn & 0x0c000000) == 0 &&
+        ((insn & 0x02000000) || (insn & 0x90) != 0x90)) {
+        /*
+         * LEMU: the old cores ignore the fields that the data processing
+         * instructions do not use: Rn of MOV and MVN, and Rd of TST, TEQ,
+         * CMP and CMN (other than R15, which makes them TSTP and so on).
+         * RISC OS has such encodings; clear the fields before decoding.
+         */
+        unsigned op = (insn >> 21) & 0xf;
+
+        if (op == 0xd || op == 0xf) {
+            insn &= ~0x000f0000;
+        } else if ((op & 0xc) == 0x8 && (insn & (1 << 20)) &&
+                   ((insn >> 12) & 0xf) != 0xf) {
+            insn &= ~0x0000f000;
+        }
+    }
+
     if (cond != 0xe) {
         /* if not always execute, we generate a conditional jump to
            next instruction */
@@ -6453,6 +6685,7 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
         dc->mve_no_pred = EX_TBFLAG_M32(tb_flags, MVE_NO_PRED);
     } else {
         dc->sctlr_b = EX_TBFLAG_A32(tb_flags, SCTLR__B);
+        dc->a26 = EX_TBFLAG_A32(tb_flags, A26);
         dc->hstr_active = EX_TBFLAG_A32(tb_flags, HSTR_ACTIVE);
         dc->ns = EX_TBFLAG_A32(tb_flags, NS);
         dc->vfp_enabled = EX_TBFLAG_A32(tb_flags, VFPEN);
