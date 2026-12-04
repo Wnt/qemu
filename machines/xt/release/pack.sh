@@ -16,8 +16,8 @@ case $g in
 pcix10) k=pcix10xt-lemu fw=ibm-xebec-62x0822-1985.bin ;;
 *) echo "$0: no guest $g" >&2; exit 1 ;;
 esac
-# isapc loads bios.bin; -vga std loads vgabios-stdvga.bin
-roms="bios.bin vgabios-stdvga.bin kvmvapic.bin"
+# isapc loads bios.bin; its -vga std (isa-vga) loads vgabios.bin
+roms="bios.bin vgabios.bin kvmvapic.bin"
 [ -f "$here/../$g/run.sh" ] || { echo "$0: no guest $g in $here/.." >&2; exit 1; }
 for f in disk/$g.qcow2 fw/$fw; do
     [ -f "$vm/$f" ] || { echo "$0: no $vm/$f" >&2; exit 1; }
