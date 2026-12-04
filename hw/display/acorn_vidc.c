@@ -17,6 +17,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "trace.h"
 #include "qemu/log.h"
 #include "qapi/error.h"
 #include "hw/core/irq.h"
@@ -54,9 +55,18 @@ static unsigned vidc_bpp_shift(AcornVIDCState *s)
     return (s->control >> 2) & 3;    /* 1, 2, 4, 8 bpp */
 }
 
+/*
+ * Interlace (control bit 6, which RISC OS sets from *Configure TV) only
+ * shifts the sync of every other field: both fields show the same lines.
+ * On a TV the low resolution modes then fill the screen, so frames of up
+ * to 300 lines are shown twice as tall; the 480-line multisync modes are
+ * shown as they are.
+ */
 static bool vidc_interlaced(AcornVIDCState *s)
 {
-    return (s->control >> 6) & 1;
+    int lines = vidc_raw(s, VIDC_VDER) - vidc_raw(s, VIDC_VDSR);
+
+    return ((s->control >> 6) & 1) && lines <= 300;
 }
 
 /* Display area, from the timing registers (as MAME works them out) */
@@ -113,6 +123,9 @@ void acorn_vidc_write(AcornVIDCState *s, uint32_t val)
         s->sfr = v & 0xff;
     } else if (reg == VIDC_CONTROL) {
         s->control = v;
+    }
+    if (reg >= 0x80 >> 2) {
+        trace_acorn_vidc_timing(reg << 2, v >> 14, v);
     }
     s->invalidate = true;
 }
