@@ -14,11 +14,13 @@ esac
 # hard disc hd.qcow2 on the ICS IDE card, whose ROM (ics-ide.rom) holds IDEFS.
 # cmos.bin holds the CMOS RAM (the settings of *Configure). The floppy drive is
 # empty; the RISC OS 2.00 discs and the ICS utilities disc are in floppies/.
+# -icount runs the ARM2 at a fixed pace, as RISC OS times the CPU at start.
 # Notes: machines/acorn/README.md in the QEMU source. The terminal holds the
 # QEMU monitor.
 exec "$q" \
 	-name "RISC OS 2.00 ARM2 A3000" \
 	-M a3000,ics-ide-rom=ics-ide.rom -m 4M -bios riscos200.rom \
+	-icount shift=7,align=on,sleep=on \
 	-drive file=cmos.bin,format=raw,if=mtd \
 	-drive file=hd.qcow2,format=qcow2,if=ide,index=0 \
 	-monitor stdio \

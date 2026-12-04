@@ -3,20 +3,32 @@
 <!-- Copyright (c) 2026 Natalia Portillo <claunia@claunia.com> -->
 
 **TL;DR** `ro200a3000/run.sh` boots RISC OS 2.00 on `-M a3000`, the BBC
-A3000, to the desktop from Acorn's ROM. The R140, A540, A5000 and Risc PC
-machines are still being written.
+A3000, to the desktop from its hard disc. `riscix121a540/run.sh` boots
+RISC iX 1.21 on `-M a540` to a multi-user login with X11 and the network.
+The R140, A5000 and Risc PC machines are still being written.
 
 ## The machines
 
 | Machine | CPU | Chips | State |
 |---|---|---|---|
 | `a3000` | `arm2` (also `arm250`, `arm3`) | MEMC1a, IOC, VIDC1a, WD1772, 6551, printer latch, PCF8583; ICS ideA IDE card (`ics-ide-rom=`) | RISC OS 2.00: desktop, floppy, hard disc, sound, serial, printer |
+| `a540` | `arm3` (also `arm2`) | as the A3000, up to 16 MB on four MEMCs, four slots; AKA31 SCSI card (`scsi-rom=`, slot 0), AKA25 Ethernet (`-nic`, slot 1) | RISC OS 3.10; RISC iX 1.21 multi-user, X11, network |
 
 The CPUs are new in `target/arm`: `arm2`, `arm250` and `arm3` have only
 the 26-bit modes and no MMU of their own (the MEMC translates, through
 `include/hw/arm/ext-mmu.h`); `arm610`, `arm710` and `sa110` add the
 32-bit modes. In a 26-bit mode R15 holds the PSR: see the commit
 `target/arm: add the 26-bit Acorn-era cores` for what that changes.
+
+## icount
+
+RISC OS times the CPU at start (a delay loop against IOC timer 0) and
+works out VIDC and memory settings from it. Under plain TCG the loop takes
+3 or 4 timer ticks instead of about 500, and if the host stalls during it
+the result is 0 and RISC OS hangs setting the screen mode. The kits run
+with `-icount shift=N,align=on,sleep=on` (7 for the ARM2, 6 for the ARM3),
+which gives the CPU a fixed pace and keeps time with the host; without
+`align=on` the idle loop makes guest time run ahead.
 
 ## Kit
 
@@ -26,6 +38,7 @@ start the kit `ro200a3000-lemu` (see [README.txt](ro200a3000/README.txt));
 [../release](../release/README.md):
 
     sh release/mkrelease.sh ro200a3000 MEDIADIR STAGE/arm ro200a3000-lemu.tar.lz
+    sh release/mkrelease.sh riscix121a540 MEDIADIR STAGE/arm riscix121a540-lemu.tar.lz
 
 `MEDIADIR` holds the ROMs, the CMOS, the hard disc and the floppies. They
 are never committed: the kit gets them from there.
@@ -65,6 +78,42 @@ runs `!System` and `!Fonts`) with the disc's boot option set to Run.
   `media` tool. A disc change shows on IOC IRQ B bit 4 and clears when
   the head moves with a disc in, as on the real drive.
 - Copy-protected originals in other formats (APD, FDI, HFE) do not work.
+
+## RISC iX on the A540
+
+The kit `riscix121a540` (`riscix121a540/run.sh`) starts RISC OS 3.10,
+which runs `$.!Boot` on the SCSI disc: it loads RISCiXFS from
+`$.!RISCiX` and `*Boot`s RISC iX. The disc is a RISC iX 1.21 install from
+a real machine, set up for the kit:
+
+- Network for QEMU's user network: `/etc/hosts` 10.0.2.15, `/etc/netmasks`
+  10.0.2.0, `/etc/rc.net` broadcast 10.0.2.255 and `ETHERNET=et0` (the
+  Ether1; `en0` is the Ether2), `/etc/rc.config` `NIS=FALSE`,
+  `/etc/resolv.conf` (the disc had only `resolve.conf`) 10.0.2.3,
+  `/etc/rc.local` `route add default 10.0.2.2 1`. As in
+  <https://4corn.co.uk/articles/riscixhints/>.
+- Root's password is `password`; `/etc/ttys` lists the network ttys as
+  secure, though root logins over telnet are still refused.
+- CMOS: `MonitorType 1` and `Mode 27` (RISC iX's `rc.X` will not run X on
+  monitor type 0), `SCSIFSDiscs 1`, `FileSystem SCSI`, `SCSIFSDrive 4`,
+  `Boot`, `NoCaps`, and RISCiXFS's `Device sd0` (the major digit is
+  needed), `Unit 0`, `Partition 0`.
+- X11: type `x` at the console `login:` prompt (xdm, then a Motif or MIT
+  session), as RISC iX intends.
+
+What the guest needed from the hardware:
+
+- AKA31: the card's RAM is read on data lines 0-15 and written from lines
+  16-31; drivers count on a disc's pace (DMA in 512-byte bursts each
+  100 us, the disconnection reported 2.5 ms after Select-and-Transfer):
+  they copy the last command's data out while the next one starts.
+- Ether1: the same lines for its RAM; each control write with CA set
+  strobes it; transmissions report the heartbeat (SQE).
+- PCF8583: the hundredths must count. RISC iX watches them to tell a
+  machine with a working clock (R140 class, type 3) from its A500
+  prototype (type 2): as an A500 it read the date wrong and could not
+  reboot ("Unable to reboot with this rom").
+- ARM3: LDM/STM write their base back even when they abort.
 
 ## The ICS ideA IDE card
 

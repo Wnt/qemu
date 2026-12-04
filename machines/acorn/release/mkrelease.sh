@@ -8,11 +8,14 @@
 # ICS's !IDEFormat), the RISC OS 2.00 floppies apps1.adf, apps2.adf, extras.adf and
 # support.adf, and ICS's utilities disc icsutils.adf. It is only read. The media are
 # never kept in the QEMU source tree. The pack converts the disc to qcow2.
+# riscix121a540: RISC iX 1.21 on the A540. MEDIADIR holds riscos310.rom, cmos.bin,
+# the AKA31 SCSI card's ROM aka31.rom and the SCSI disc hd.img (raw), set up for
+# the kit: network, root password, X11 and the boot into RISC iX.
 # BINDIR is STAGE/arm from ../../release/stage.sh.
 # OUT names the kit: the folder inside is its file name without .tar.lz.
-# usage: mkrelease.sh ro200a3000 MEDIADIR BINDIR OUT.tar.lz
+# usage: mkrelease.sh ro200a3000|riscix121a540 MEDIADIR BINDIR OUT.tar.lz
 set -e
-[ $# -eq 4 ] || { echo "usage: $0 ro200a3000 MEDIADIR BINDIR OUT.tar.lz" >&2; exit 1; }
+[ $# -eq 4 ] || { echo "usage: $0 ro200a3000|riscix121a540 MEDIADIR BINDIR OUT.tar.lz" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../../.." && pwd)
 os=$1 media=$2 bin=$3
@@ -22,6 +25,12 @@ ro200a3000)
     extra=ics-ide.rom
     disc=hd.img
     floppies="apps1.adf apps2.adf extras.adf support.adf icsutils.adf"
+    ;;
+riscix121a540)
+    rom=riscos310.rom
+    extra=aka31.rom
+    disc=hd.img
+    floppies=
     ;;
 *) echo "unknown OS: $os" >&2; exit 1 ;;
 esac
@@ -42,7 +51,8 @@ sh "$here/../../release/sign-mac.sh" -c "$bin/macos-arm64"
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 r=$t/$name
-mkdir -p "$r/bin/share/qemu/keymaps" "$r/floppies"
+mkdir -p "$r/bin/share/qemu/keymaps"
+[ -z "$floppies" ] || mkdir -p "$r/floppies"
 
 cp "$media/$rom" "$media/cmos.bin" "$r/"
 for f in $extra; do
@@ -62,7 +72,8 @@ find "$top/pc-bios/keymaps" -type f ! -name meson.build \
 for p in $plats; do
     cp -a "$bin/$p" "$r/bin/"
 done
-chmod 644 "$r/$rom" "$r/cmos.bin" "$r"/floppies/*
+chmod 644 "$r/$rom" "$r/cmos.bin"
+for f in $floppies; do chmod 644 "$r/floppies/$f"; done
 for f in $extra; do chmod 644 "$r/$f"; done
 [ -z "$disc" ] || chmod 644 "$r/hd.qcow2"
 
