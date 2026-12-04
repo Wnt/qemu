@@ -4,14 +4,16 @@
 
 **TL;DR** `ro200a3000/run.sh` boots RISC OS 2.00 on `-M a3000`, the BBC
 A3000, to the desktop from its hard disc. `riscix121a540/run.sh` boots
-RISC iX 1.21 on `-M a540` to a multi-user login with X11 and the network.
-The R140, A5000 and Risc PC machines are still being written.
+RISC iX 1.21 on `-M a540` to a multi-user login with X11 and the network;
+`riscix121r140/run.sh` does the same on `-M r140` from its ST506 discs.
+The A5000 and Risc PC machines are still being written.
 
 ## The machines
 
 | Machine | CPU | Chips | State |
 |---|---|---|---|
 | `a3000` | `arm2` (also `arm250`, `arm3`) | MEMC1a, IOC, VIDC1a, WD1772, 6551, printer latch, PCF8583; ICS ideA IDE card (`ics-ide-rom=`) | RISC OS 2.00: desktop, floppy, hard disc, sound, serial, printer |
+| `r140` | `arm2` (also `arm3`) | as the A3000, four slots, the HD63463 ST506 controller (`-drive if=ide,index=0|1`, `st506-heads=`, `st506-secs=`) | RISC OS 3.10; RISC iX 1.21 from ST506, X11, network |
 | `a540` | `arm3` (also `arm2`) | as the A3000, up to 16 MB on four MEMCs, four slots; AKA31 SCSI card (`scsi-rom=`, slot 0), AKA25 Ethernet (`-nic`, slot 1) | RISC OS 3.10; RISC iX 1.21 multi-user, X11, network |
 
 The CPUs are new in `target/arm`: `arm2`, `arm250` and `arm3` have only
@@ -39,6 +41,7 @@ start the kit `ro200a3000-lemu` (see [README.txt](ro200a3000/README.txt));
 
     sh release/mkrelease.sh ro200a3000 MEDIADIR STAGE/arm ro200a3000-lemu.tar.lz
     sh release/mkrelease.sh riscix121a540 MEDIADIR STAGE/arm riscix121a540-lemu.tar.lz
+    sh release/mkrelease.sh riscix121r140 MEDIADIR STAGE/arm riscix121r140-lemu.tar.lz
 
 `MEDIADIR` holds the ROMs, the CMOS, the hard disc and the floppies. They
 are never committed: the kit gets them from there.
@@ -114,6 +117,39 @@ What the guest needed from the hardware:
   prototype (type 2): as an A500 it read the date wrong and could not
   reboot ("Unable to reboot with this rom").
 - ARM3: LDM/STM write their base back even when they abort.
+
+## RISC iX on the R140
+
+The kit `riscix121r140` boots RISC iX from the R140's own ST506 discs.
+They were made from the A540's SCSI install, on an R140 with an AKA31
+card fitted for the move:
+
+- The HD63463 takes at most 8 heads (heads 8 and up fail the verify), so
+  each disc is 1024 cylinders, 8 heads, 32 sectors of 256 bytes: 64 MB.
+  The 55 MB install needs two.
+- `st0`: HForm (RISC OS 2.00's Support disc, `$.Acorn.HFORM`, "OTHER")
+  formatted ADFS on 64 cylinders; the ADFS disc record then gives the
+  whole disc's size (in the boot block and in zone 0 of both map copies,
+  with their check bytes), as RISCiXFS reads the partition table through
+  ADFS. The word at boot block +&1FC is 1 + (64 << 8): format type 1 and
+  the ADFS size in cylinders. Cylinder 64 holds the partition table
+  (`dev/partition.h`, magic `0x70617274`, twice) and the bad block map
+  (`'Bad!'`); the kernel insists partition 6 is the ADFS size and every
+  disc has a partition 0. Partitions: 0 root (65-767), 1 swap
+  (768-1023), 6 RISC OS (0-63), 7 the whole disc.
+- `st1`: the same boot block with 1 ADFS cylinder, the table on cylinder
+  1, partition 0 (2-1023) for `/usr`.
+- `newfs` with a disktab entry `st64` (ns 32, nt 8, nc 1024, se 256);
+  `/usr` without `lib` on `st1a`, root and `/usr/lib` (as `/usr.lib`,
+  linked from `/usr/lib`) on `st0a`. Copied with `tar` (and `cpio` for
+  `/dev`): this `cpio` copies the targets of symbolic links.
+- `/etc/fstab`: `st0a` /, `st1a` /usr, `st0b` swap. `/bin` is a link to
+  `/usr/bin`, so `/etc/rc` makes `/etc/mtab` with `: >` instead of `cat`.
+- RISC OS 3.10, as RISCiXFS crashes RISC OS 2.00 when it mounts root.
+  `$.!RISCiX` and `$.!Boot` are on ADFS::4; CMOS: `FileSystem ADFS`,
+  `Drive 4`, `Boot`, `MonitorType 1`, `Mode 27`, RISCiXFS `Device st0`.
+- RISC iX's st driver issues command &FF at start; the controller takes
+  it as a no-op, as Arculator does.
 
 ## The ICS ideA IDE card
 

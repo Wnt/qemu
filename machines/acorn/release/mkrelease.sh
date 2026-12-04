@@ -13,9 +13,11 @@
 # the kit: network, root password, X11 and the boot into RISC iX.
 # BINDIR is STAGE/arm from ../../release/stage.sh.
 # OUT names the kit: the folder inside is its file name without .tar.lz.
-# usage: mkrelease.sh ro200a3000|riscix121a540 MEDIADIR BINDIR OUT.tar.lz
+# riscix121r140: RISC iX 1.21 on the R140. MEDIADIR holds riscos310.rom, cmos.bin
+# and the two ST506 discs st0.img and st1.img (raw), set up for the kit.
+# usage: mkrelease.sh ro200a3000|riscix121a540|riscix121r140 MEDIADIR BINDIR OUT.tar.lz
 set -e
-[ $# -eq 4 ] || { echo "usage: $0 ro200a3000|riscix121a540 MEDIADIR BINDIR OUT.tar.lz" >&2; exit 1; }
+[ $# -eq 4 ] || { echo "usage: $0 ro200a3000|riscix121a540|riscix121r140 MEDIADIR BINDIR OUT.tar.lz" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../../.." && pwd)
 os=$1 media=$2 bin=$3
@@ -30,6 +32,12 @@ riscix121a540)
     rom=riscos310.rom
     extra=aka31.rom
     disc=hd.img
+    floppies=
+    ;;
+riscix121r140)
+    rom=riscos310.rom
+    extra=
+    disc="st0.img st1.img"
     floppies=
     ;;
 *) echo "unknown OS: $os" >&2; exit 1 ;;
@@ -58,9 +66,12 @@ cp "$media/$rom" "$media/cmos.bin" "$r/"
 for f in $extra; do
     cp "$media/$f" "$r/"
 done
-if [ -n "$disc" ]; then
-    qemu-img convert -O qcow2 "$media/$disc" "$r/hd.qcow2"
-fi
+# each raw disc goes in the kit as qcow2: hd.img as hd.qcow2, st0.img as
+# st0.qcow2...
+for d in $disc; do
+    qemu-img convert -O qcow2 "$media/$d" "$r/${d%.img}.qcow2"
+    chmod 644 "$r/${d%.img}.qcow2"
+done
 for f in $floppies; do
     cp "$media/$f" "$r/floppies/"
 done
@@ -75,7 +86,6 @@ done
 chmod 644 "$r/$rom" "$r/cmos.bin"
 for f in $floppies; do chmod 644 "$r/floppies/$f"; done
 for f in $extra; do chmod 644 "$r/$f"; done
-[ -z "$disc" ] || chmod 644 "$r/hd.qcow2"
 
 COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --uid 0 --gid 0 \
     --uname root --gname root -C "$t" -cf - "$name" | plzip -9 > "$out.tmp"
