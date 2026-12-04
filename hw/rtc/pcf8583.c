@@ -22,6 +22,8 @@
 #include "migration/vmstate.h"
 #include "system/block-backend.h"
 #include "system/rtc.h"
+#include "system/system.h"
+#include "qemu/timer.h"
 #include "qom/object.h"
 
 #define TYPE_PCF8583 "pcf8583"
@@ -59,7 +61,12 @@ static void pcf8583_capture(PCF8583State *s)
         return;    /* clock stopped */
     }
     qemu_get_timedate(&now, s->offset);
-    s->ram[REG_HUNDREDTHS] = 0;
+    /*
+     * The hundredths count too: RISC iX tells a machine with a working
+     * clock (and its reboot) from an A500 prototype by watching them.
+     */
+    s->ram[REG_HUNDREDTHS] = to_bcd((qemu_clock_get_ms(rtc_clock) % 1000)
+                                    / 10);
     s->ram[REG_SECONDS] = to_bcd(now.tm_sec);
     s->ram[REG_MINUTES] = to_bcd(now.tm_min);
     if (s->ram[REG_HOURS] & 0x80) {
