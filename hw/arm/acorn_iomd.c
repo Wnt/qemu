@@ -218,8 +218,13 @@ static void acorn_iomd_ctrl_write(AcornIOMDState *s, uint8_t val)
 static void acorn_iomd_kbd_fetch(AcornIOMDState *s)
 {
     if (!s->kbd_rx && s->kbd_irq && !timer_pending(s->kbd_bat_timer)) {
-        s->kbd_data = ps2_read_data(PS2_DEVICE(s->kbd));
+        /*
+         * Full first: reading the byte changes the keyboard's interrupt
+         * line, which calls back here at once.
+         */
         s->kbd_rx = true;
+        s->kbd_data = ps2_read_data(PS2_DEVICE(s->kbd));
+        trace_acorn_iomd_kbd_latch(s->kbd_data);
     }
     if (!s->kbd_rx) {
         s->irqb &= ~IOMD_IRQB_KBD_RX;
@@ -309,9 +314,19 @@ uint32_t acorn_iomd_read(AcornIOMDState *s, hwaddr addr)
         }
         return v;
     case 0x004:
+        /*
+         * The next byte comes down the wire about 1 ms later (11 bits at
+         * about 10 kHz); reading again before then gives this one again.
+         */
         v = s->kbd_data;
-        s->kbd_rx = false;
-        acorn_iomd_kbd_fetch(s);
+        trace_acorn_iomd_kbd_read(v, s->kbd_rx);
+        if (s->kbd_rx) {
+            s->kbd_rx = false;
+            s->irqb &= ~IOMD_IRQB_KBD_RX;
+            acorn_iomd_update(s);
+            timer_mod(s->kbd_bat_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
+        }
         return v;
     case 0x008:
         v = KBD_TX_EMPTY | (s->kbd_enable ? KBD_ENABLE : 0) | 0x03;
@@ -415,6 +430,7 @@ void acorn_iomd_write(AcornIOMDState *s, hwaddr addr, uint32_t val)
         acorn_iomd_ctrl_write(s, val);
         break;
     case 0x004:
+        trace_acorn_iomd_kbd_write(val & 0xff);
         /*
          * After a reset (&FF) the keyboard answers &AA when its self test
          * is done, half a second later, as RPCEmu does; RISC OS 3.5

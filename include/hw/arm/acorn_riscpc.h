@@ -70,7 +70,7 @@ struct AcornIOMDState {
     PS2KbdState *kbd;
     bool kbd_enable, kbd_rx, kbd_irq;
     uint8_t kbd_data;           /* the byte received, held for reading */
-    QEMUTimer *kbd_bat_timer;   /* the keyboard's self test after a reset */
+    QEMUTimer *kbd_bat_timer;   /* when the keyboard's next byte is in */
 
     /* quadrature mouse */
     uint16_t mousex, mousey;

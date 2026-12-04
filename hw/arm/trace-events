@@ -123,3 +123,8 @@ acorn_aka31_ram_read(uint64_t addr, unsigned size, uint32_t off, uint64_t pc) "R
 
 # acorn_ether1.c
 acorn_ether1_ctrl(uint64_t val) "control 0x%02" PRIx64
+
+# acorn_iomd.c
+acorn_iomd_kbd_latch(uint8_t val) "keyboard byte 0x%02x in"
+acorn_iomd_kbd_read(uint8_t val, bool full) "keyboard data read 0x%02x (full %d)"
+acorn_iomd_kbd_write(uint8_t val) "keyboard command 0x%02x"
