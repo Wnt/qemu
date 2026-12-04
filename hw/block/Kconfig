@@ -35,3 +35,6 @@ config SWIM
 
 config WD1772
     bool
+
+config HD63463
+    bool

@@ -123,3 +123,9 @@ next_mo_fmt(int mode, uint32_t sector_id, uint32_t want) "formatter mode %d at 0
 wd1772_command(uint8_t cmd, int drive, int side, int track, uint8_t treg, uint8_t sreg, uint8_t data) "cmd 0x%02x drive %d side %d head track %d track reg %u sector %u data 0x%02x"
 wd1772_done(uint8_t status) "done status 0x%02x"
 wd1772_select(int drive, int side, int motor) "drive %d side %d motor %d"
+
+# hd63463.c
+hd63463_command(uint8_t cmd) "command 0x%02x"
+hd63463_transfer(uint8_t cmd, int drive, uint32_t cyl, uint32_t head, uint32_t sect, uint32_t count) "command 0x%02x drive %d C/H/S %u/%u/%u count %u"
+hd63463_read(unsigned off, uint32_t val) "read 0x%02x = 0x%04x"
+hd63463_write(unsigned off, uint32_t val) "write 0x%02x = 0x%04x"
