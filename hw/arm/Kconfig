@@ -220,6 +220,7 @@ config ACORN_ARCHIMEDES
     select I2C
     select BITBANG_I2C
     select PCF8583
+    select WD1772
 
 config COLLIE
     bool

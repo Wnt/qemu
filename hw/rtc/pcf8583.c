@@ -157,8 +157,8 @@ static void pcf8583_realize(DeviceState *dev, Error **errp)
                        PCF8583_SIZE);
             return;
         }
-        if (!blk_set_perm(s->blk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
-                          BLK_PERM_ALL, errp)) {
+        if (blk_set_perm(s->blk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
+                         BLK_PERM_ALL, errp) < 0) {
             return;
         }
         if (blk_pread(s->blk, 0, PCF8583_SIZE, s->ram, 0) < 0) {

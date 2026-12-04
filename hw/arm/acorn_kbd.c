@@ -21,6 +21,7 @@
 #include "qemu/fifo8.h"
 #include "hw/arm/acorn.h"
 #include "ui/input.h"
+#include "trace.h"
 
 #define KBD_HRST   0xff
 #define KBD_RAK1   0xfe
@@ -125,9 +126,10 @@ static void acorn_kbd_send(AcornKbdState *k, int state, uint8_t b0, uint8_t b1)
 static void acorn_kbd_rx_cb(void *opaque)
 {
     AcornKbdState *k = opaque;
+    uint8_t v = k->state == KBD_DAT2 ? k->data[1] : k->data[0];
 
-    acorn_ioc_kart_receive(k->ioc, k->state == KBD_DAT2 ? k->data[1]
-                                                          : k->data[0]);
+    trace_acorn_kbd_send(v, k->state);
+    acorn_ioc_kart_receive(k->ioc, v);
 }
 
 /* In the idle state, report the next key change or mouse movement. */
@@ -164,6 +166,7 @@ static void acorn_kbd_poll_cb(void *opaque)
 
 static void acorn_kbd_queue_key(AcornKbdState *k, uint8_t rc, bool down)
 {
+    trace_acorn_kbd_queue(rc, down, fifo8_num_used(&k->keys));
     if (fifo8_num_free(&k->keys) < 2) {
         return;
     }
@@ -182,6 +185,14 @@ static void acorn_kbd_ack(AcornKbdState *k, uint8_t val)
 
 void acorn_kbd_host_write(AcornKbdState *k, uint8_t val)
 {
+    trace_acorn_kbd_host(val, k->state);
+    if (val <= 7) {
+        /*
+         * LEDs (caps, num, scroll).  RISC OS sends them at any time, also
+         * in the middle of a two-byte report: they change nothing else.
+         */
+        return;
+    }
     if (val == KBD_HRST) {
         fifo8_reset(&k->keys);
         k->key_en = k->mouse_en = false;
@@ -215,10 +226,6 @@ void acorn_kbd_host_write(AcornKbdState *k, uint8_t val)
     }
 
     /* KBD_IDLE */
-    if (val <= 7) {
-        /* LEDs: caps, num, scroll */
-        return;
-    }
     if ((val & 0xfc) == KBD_NACK) {
         acorn_kbd_ack(k, val);
         return;

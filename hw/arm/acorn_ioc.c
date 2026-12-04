@@ -80,6 +80,18 @@ static void acorn_ioc_set_input(void *opaque, int n, int level)
     acorn_ioc_update(s);
 }
 
+/* Control port lines C0 to C5 driven from outside, such as floppy ready */
+static void acorn_ioc_set_ctrl_input(void *opaque, int n, int level)
+{
+    AcornIOCState *s = opaque;
+
+    if (level) {
+        s->ctrl_in |= 1 << n;
+    } else {
+        s->ctrl_in &= ~(1 << n);
+    }
+}
+
 void acorn_ioc_set_flyback(AcornIOCState *s, bool level)
 {
     acorn_ioc_set_input(s, IOC_GPIO_IRQA(3), level);
@@ -314,6 +326,7 @@ static void acorn_ioc_realize(DeviceState *dev, Error **errp)
     sysbus_init_irq(sbd, &s->irq);
     sysbus_init_irq(sbd, &s->fiq);
     qdev_init_gpio_in(dev, acorn_ioc_set_input, 24);
+    qdev_init_gpio_in_named(dev, acorn_ioc_set_ctrl_input, "ctrl", 6);
 
     s->timer[0] = timer_new_ns(QEMU_CLOCK_VIRTUAL, acorn_ioc_timer0_cb, s);
     s->timer[1] = timer_new_ns(QEMU_CLOCK_VIRTUAL, acorn_ioc_timer1_cb, s);

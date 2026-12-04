@@ -31,6 +31,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/core/irq.h"
 #include "hw/arm/acorn.h"
+#include "hw/block/wd1772.h"
 #include "hw/i2c/i2c.h"
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
@@ -57,11 +58,39 @@ struct ArchimedesMachineState {
     AcornMEMCState *memc;
     AcornIOCState *ioc;
     AcornVIDCState *vidc;
+    WD1772State *fdc;
     MemoryRegion io;
     MemoryRegion ram_alias[16];
 };
 
 /* ---- I/O space: 0x3000000 to 0x33fffff ---- */
+
+/*
+ * The latches in IOC bank 5.  Latch A: drive select (bits 0-3, active
+ * low), side (bit 4, low for side 1), motor (bit 5, active low), in use
+ * (bit 6), disc change reset (bit 7).  Latch B: density (bit 1), FDC
+ * reset (bit 3), printer strobe (bit 4), audio mute (bit 6).
+ */
+static void archimedes_latch_write(ArchimedesMachineState *ams,
+                                   unsigned off, uint8_t val)
+{
+    int drive;
+
+    switch (off) {
+    case 0x40:
+        drive = !(val & 1) ? 0 : !(val & 2) ? 1 : !(val & 4) ? 2 :
+                !(val & 8) ? 3 : -1;
+        wd1772_select(ams->fdc, drive, (val & 0x10) ? 0 : 1, !(val & 0x20));
+        break;
+    case 0x18:
+    case 0x10:
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "archimedes: latch 0x%02x = 0x%02x\n",
+                      off, val);
+        break;
+    }
+}
 
 static uint64_t archimedes_io_read(void *opaque, hwaddr addr, unsigned size)
 {
@@ -75,6 +104,11 @@ static uint64_t archimedes_io_read(void *opaque, hwaddr addr, unsigned size)
     switch (bank) {
     case 0:
         return acorn_ioc_read(ams->ioc, addr);
+    case 1:
+        return wd1772_read(ams->fdc, addr >> 2);
+    case 5:
+        /* the latches are write only */
+        return 0xffffffff;
     default:
         qemu_log_mask(LOG_UNIMP, "archimedes: I/O read 0x%07x (bank %u)\n",
                       (unsigned)(ACORN_IO_BASE + addr), bank);
@@ -95,6 +129,12 @@ static void archimedes_io_write(void *opaque, hwaddr addr, uint64_t val,
     case 0:
         /* The IOC sits on data lines 16 to 23. */
         acorn_ioc_write(ams->ioc, addr, size == 4 ? val >> 16 : val);
+        break;
+    case 1:
+        wd1772_write(ams->fdc, addr >> 2, val);
+        break;
+    case 5:
+        archimedes_latch_write(ams, addr & 0xfffc, val & 0xff);
         break;
     default:
         qemu_log_mask(LOG_UNIMP,
@@ -209,6 +249,31 @@ static void archimedes_init(MachineState *machine)
     }
     i2c_slave_realize_and_unref(rtc, ams->ioc->i2c, &error_fatal);
 
+    /* WD1772 floppy controller: DRQ and INTRQ are FIQ sources */
+    dev = qdev_new(TYPE_WD1772);
+    for (n = 0; n < 2; n++) {
+        g_autofree char *prop = g_strdup_printf("drive%u", n);
+
+        /* An empty drive if none was given, so discs can go in later */
+        dinfo = drive_get(IF_FLOPPY, 0, n);
+        if (!dinfo) {
+            dinfo = drive_new(drive_add(IF_FLOPPY, n, NULL, ""), IF_FLOPPY,
+                              &error_fatal);
+        }
+        qdev_prop_set_drive_err(dev, prop, blk_by_legacy_dinfo(dinfo),
+                                &error_fatal);
+    }
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    ams->fdc = WD1772(dev);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_FIQ(0)));
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1,
+                       qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_FIQ(1)));
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 2,
+                       qdev_get_gpio_in_named(DEVICE(ams->ioc), "ctrl", 2));
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 3,
+                       qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_IRQB(4)));
+
     /* VIDC */
     dev = qdev_new(TYPE_ACORN_VIDC);
     object_property_set_link(OBJECT(dev), "memc", OBJECT(ams->memc),
@@ -233,6 +298,7 @@ static void archimedes_class_init(ObjectClass *oc, const void *data)
     mc->max_cpus = 1;
     mc->default_ram_id = "acorn.ram";
     mc->block_default_type = IF_NONE;
+    mc->no_cdrom = true;
     machine_add_audiodev_property(mc);
 }
 

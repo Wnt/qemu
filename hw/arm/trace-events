@@ -105,3 +105,8 @@ bcm2838_pcie_host_write(unsigned int size, uint64_t offset, uint64_t value) "%u 
 acorn_memc_cam(uint32_t log, uint32_t phys, unsigned ppl, unsigned shift) "logical page 0x%x -> physical page 0x%x ppl %u page size %u"
 acorn_memc_reg(unsigned reg, uint32_t val) "register %u = 0x%x"
 acorn_memc_fault(uint32_t addr, int access, int user) "abort at 0x%07x access %d user %d"
+
+# acorn_kbd.c
+acorn_kbd_host(uint8_t val, int state) "host sent 0x%02x in state %d"
+acorn_kbd_send(uint8_t val, int state) "keyboard sends 0x%02x (state %d)"
+acorn_kbd_queue(uint8_t rc, int down, int used) "key 0x%02x down %d (queued bytes %d)"
