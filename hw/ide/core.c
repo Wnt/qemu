@@ -1393,8 +1393,22 @@ void ide_ioport_write(void *opaque, uint32_t addr, uint32_t val)
 
     trace_ide_ioport_write(addr, ATA_IOPORT_WR_lookup[reg_num], val, bus, s);
 
-    /* ignore writes to command block while busy with previous command */
-    if (reg_num != 7 && (s->status & (BUSY_STAT|DRQ_STAT))) {
+    /*
+     * ignore writes to command block while busy with previous command.
+     * Under strict ATA, DRQ alone does not block them: a real drive takes
+     * new registers and a new command while a PIO transfer is unfinished.
+     * ADFS 3.29 (RISC OS 3.7) leaves IDENTIFY's data unread on the master,
+     * identifies the slave and then reads the master's sectors.
+     */
+    if (reg_num != 7 &&
+        (s->status & (bus->strict_ata ? BUSY_STAT : BUSY_STAT | DRQ_STAT))) {
+        /* Both drives latch the DEV bit, so a real bus switches drives. */
+        if (bus->strict_ata && reg_num == ATA_IOPORT_WR_DEVICE_HEAD) {
+            IDEState *other = &bus->ifs[!bus->unit];
+
+            other->select = val | ATA_DEV_ALWAYS_ON;
+            bus->unit = (val & ATA_DEV_SELECT) ? 1 : 0;
+        }
         return;
     }
 
@@ -2289,6 +2303,12 @@ void ide_bus_exec_cmd(IDEBus *bus, uint32_t val)
     /* ignore commands to non existent slave */
     if (s != bus->ifs && !s->blk) {
         return;
+    }
+
+    /* Under strict ATA, a new command ends an unfinished PIO transfer. */
+    if (bus->strict_ata && (s->status & (BUSY_STAT | DRQ_STAT)) == DRQ_STAT &&
+        !s->bus->dma->aiocb) {
+        ide_transfer_halt(s);
     }
 
     /* Only RESET is allowed while BSY and/or DRQ are set,
