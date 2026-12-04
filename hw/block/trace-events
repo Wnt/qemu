@@ -129,3 +129,12 @@ hd63463_command(uint8_t cmd) "command 0x%02x"
 hd63463_transfer(uint8_t cmd, int drive, uint32_t cyl, uint32_t head, uint32_t sect, uint32_t count) "command 0x%02x drive %d C/H/S %u/%u/%u count %u"
 hd63463_read(unsigned off, uint32_t val) "read 0x%02x = 0x%04x"
 hd63463_write(unsigned off, uint32_t val) "write 0x%02x = 0x%04x"
+
+# upd72065.c
+upd72065_read(unsigned reg, uint8_t val) "reg %u -> 0x%02x"
+upd72065_write(unsigned reg, uint8_t val) "reg %u <- 0x%02x"
+upd72065_command(uint8_t c0, uint8_t c1, uint8_t c2, uint8_t c3, uint8_t c4, uint8_t c5, uint8_t c6) "command %02x %02x %02x %02x %02x %02x %02x"
+upd72065_result(int len, uint8_t st0, uint8_t st1, uint8_t st2) "result %d bytes: %02x %02x %02x"
+upd72065_sector(const char *op, int drive, int track, int head, int sector) "%s drive %d C%d H%d R%d"
+upd72065_seek(int drive, int track) "drive %d to track %d"
+upd72065_dack(uint32_t pos, uint8_t val, bool tc) "byte %u = 0x%02x tc %d"

@@ -13,6 +13,7 @@ system_ss.add(when: 'CONFIG_SSI_M25P80', if_true: files('m25p80_sfdp.c'))
 system_ss.add(when: 'CONFIG_SWIM', if_true: files('swim.c'))
 system_ss.add(when: 'CONFIG_WD1772', if_true: files('wd1772.c'))
 system_ss.add(when: 'CONFIG_HD63463', if_true: files('hd63463.c'))
+system_ss.add(when: 'CONFIG_UPD72065', if_true: files('upd72065.c'))
 system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xen-block.c'))
 
 system_ss.add(when: 'CONFIG_VIRTIO_BLK', if_true: files('virtio-blk.c'))
