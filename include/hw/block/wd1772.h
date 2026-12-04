@@ -44,7 +44,6 @@ struct WD1772State {
     uint8_t buf[WD1772_BUF];
     uint32_t buf_pos, buf_len;
     int64_t offset;
-    unsigned addr_rot;
     QEMUTimer *timer;
 
     qemu_irq drq_out, intrq_out, ready_out, dskchg_out;

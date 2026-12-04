@@ -444,16 +444,29 @@ static void wd1772_command(WD1772State *s, uint8_t cmd)
             wd1772_after(s, 20000);
             break;
         }
-        s->op = OP_READADDR;
-        s->buf[0] = d->track;
-        s->buf[1] = s->side;
-        s->buf[2] = d->first + (s->addr_rot++ % d->sectors);
-        s->buf[3] = ctz32(d->secsize >> 7);
-        s->buf[4] = s->buf[5] = 0;
-        s->buf_len = 6;
-        s->buf_pos = 0;
-        s->sector = d->track;
-        wd1772_after(s, 200);
+        {
+            /*
+             * The next ID field to come under the head: the disc turns
+             * once in 200 ms (300 rpm), the sectors spread evenly from
+             * the index pulse.  ADFS counts the IDs it sees in one turn
+             * to tell the format, so they must come at that pace.
+             */
+            int64_t pos = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) /
+                           SCALE_US) % 200000;
+            int64_t slot = 200000 / d->sectors;
+            int64_t next = pos / slot + 1;
+
+            s->op = OP_READADDR;
+            s->buf[0] = d->track;
+            s->buf[1] = s->side;
+            s->buf[2] = d->first + next % d->sectors;
+            s->buf[3] = ctz32(d->secsize >> 7);
+            s->buf[4] = s->buf[5] = 0;
+            s->buf_len = 6;
+            s->buf_pos = 0;
+            s->sector = d->track;
+            wd1772_after(s, next * slot - pos);
+        }
         break;
     case 0xf:                           /* write track */
         if (!wd1772_media(d) || !blk_is_writable(d->blk)) {
