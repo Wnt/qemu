@@ -58,6 +58,13 @@ struct PCSpkState {
     uint8_t data_on;
     uint8_t dummy_refresh_clock;
     uint8_t chk_disable; /* parity and IOCHK disable, bits 2-3 */
+    /*
+     * PC/XT: port 0x62 (8255 port C) gives the system board switches,
+     * SW1 1-4 while bit 3 of port 0x61 is 0 and SW1 5-8 while it is 1,
+     * and the timer 2 output in bit 5. -1: no port 0x62, as on an AT.
+     */
+    int32_t xt_switches;
+    MemoryRegion xt_portc;
 };
 
 static const char *s_spk = "pcspk";
@@ -169,6 +176,31 @@ static void pcspk_io_write(void *opaque, hwaddr addr, uint64_t val,
     }
 }
 
+static uint64_t pcspk_xt_portc_read(void *opaque, hwaddr addr,
+                                    unsigned size)
+{
+    PCSpkState *s = opaque;
+    PITChannelInfo ch;
+    uint8_t sw = s->xt_switches;
+
+    pit_get_channel_info(s->pit, 2, &ch);
+    return ((s->chk_disable & 0x08) ? sw >> 4 : sw & 0x0f) | (ch.out << 5);
+}
+
+static void pcspk_xt_portc_write(void *opaque, hwaddr addr, uint64_t val,
+                                 unsigned size)
+{
+}
+
+static const MemoryRegionOps pcspk_xt_portc_ops = {
+    .read = pcspk_xt_portc_read,
+    .write = pcspk_xt_portc_write,
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 1,
+    },
+};
+
 static const MemoryRegionOps pcspk_io_ops = {
     .read = pcspk_io_read,
     .write = pcspk_io_write,
@@ -196,6 +228,11 @@ static void pcspk_realizefn(DeviceState *dev, Error **errp)
     }
 
     isa_register_ioport(isadev, &s->ioport, s->iobase);
+    if (s->xt_switches >= 0) {
+        memory_region_init_io(&s->xt_portc, OBJECT(s), &pcspk_xt_portc_ops,
+                              s, "xt-switches", 1);
+        isa_register_ioport(isadev, &s->xt_portc, s->iobase + 1);
+    }
 
     if (s->audio_be && audio_be_check(&s->audio_be, errp)) {
         pcspk_audio_init(s);
@@ -218,6 +255,8 @@ static const VMStateDescription vmstate_spk = {
 static const Property pcspk_properties[] = {
     DEFINE_AUDIO_PROPERTIES(PCSpkState, audio_be),
     DEFINE_PROP_UINT32("iobase", PCSpkState, iobase,  0x61),
+    /* PC/XT system board switches SW1 8..1 as bits 7..0, 1 = off */
+    DEFINE_PROP_INT32("xt-switches", PCSpkState, xt_switches, -1),
     DEFINE_PROP_LINK("pit", PCSpkState, pit, TYPE_PIT_COMMON, PITCommonState *),
 };
 
