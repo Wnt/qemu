@@ -12,6 +12,7 @@
 #
 # Each SOURCE is a zip file, a directory or a single file; their contents
 # are merged into the root of the new disc, or into $.A.B for "SOURCE@A/B".
+# "ZIP#PATH" takes only that file or folder of a zip, under its own name.
 # A single file is taken as it is, typed by its ",xxx" ending. Zips made by SparkFS or Acorn's !Zip carry each
 # file's load and exec addresses (the "ARC0" extra field, ID 0x4341), so the
 # files keep their types. In a directory, a name ending in ",xxx" gives the
@@ -143,13 +144,24 @@ def zip_entries(path):
         yield name, name.endswith("/"), extra, dt, data
 
 
-def from_zip(path, root):
+def from_zip(path, root, select=None):
+    """A zip's files; with select, only that file or folder of it, which
+    lands in root under its own name."""
     if os.path.splitext(path)[1].lower() not in (".zip",) and \
             "," in os.path.basename(path):
         return from_file(path, root)
+    skip = 0
+    if select:
+        select = [p for p in select.split("/") if p]
+        skip = len(select) - 1
     for fname, is_dir, extra, dt, data in zip_entries(path):
+        names = [p for p in fname.split("/") if p]
+        if select:
+            if names[:len(select)] != select:
+                continue
+            names = names[skip:]
         # Zips write RISC OS's "/" as "."
-        parts = [p.replace(".", "/") for p in fname.split("/") if p]
+        parts = [p.replace(".", "/") for p in names]
         if not parts:
             continue
         if is_dir:
@@ -220,10 +232,13 @@ def build_tree(sources):
         if "@" in src:
             src, sub = src.rsplit("@", 1)
             where = get_dir(root, [p for p in sub.split("/") if p])
+        select = None
+        if "#" in src:
+            src, select = src.split("#", 1)
         if os.path.isdir(src):
             from_dir(src, where)
         else:
-            from_zip(src, where)
+            from_zip(src, where, select)
     return root
 
 
