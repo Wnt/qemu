@@ -93,7 +93,7 @@ struct AcornIOMDState {
 uint32_t acorn_iomd_read(AcornIOMDState *s, hwaddr addr);
 void acorn_iomd_write(AcornIOMDState *s, hwaddr addr, uint32_t val);
 void acorn_iomd_set_flyback(AcornIOMDState *s, bool level);
-/* The mouse buttons, as read at &3310000: left 6, middle 5, right 4 */
+/* The mouse buttons at &3310000, low when pressed: left 6, middle 5, right 4 */
 uint8_t acorn_iomd_buttons(AcornIOMDState *s);
 
 /* ------------------------------------------------------------------ */

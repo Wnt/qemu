@@ -292,9 +292,13 @@ static const QemuInputHandler acorn_iomd_mouse_handler = {
     .event = acorn_iomd_mouse_event,
 };
 
+/*
+ * The buttons read low while pressed.  Bit 0 is the monitor ID (0: VGA);
+ * bit 8 reads 0, which says the 16-bit sound hardware is there.
+ */
 uint8_t acorn_iomd_buttons(AcornIOMDState *s)
 {
-    return s->buttons;
+    return s->buttons ^ 0x70;
 }
 
 /* ---- registers ---- */
