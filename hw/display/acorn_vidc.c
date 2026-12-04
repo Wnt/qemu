@@ -389,11 +389,13 @@ static void acorn_vidc_realize(DeviceState *dev, Error **errp)
         s->ulaw[raw] = (raw & 1) ? -v : v;
     }
 
-    if (s->audio_be && audio_be_check(&s->audio_be, errp)) {
-        s->voice = audio_be_open_out(s->audio_be, NULL, "acorn-vidc", s,
-                                     vidc_audio_cb, &as);
-        audio_be_set_active_out(s->audio_be, s->voice, true);
+    /* With no audiodev given, this picks QEMU's default backend. */
+    if (!audio_be_check(&s->audio_be, errp)) {
+        return;
     }
+    s->voice = audio_be_open_out(s->audio_be, NULL, "acorn-vidc", s,
+                                 vidc_audio_cb, &as);
+    audio_be_set_active_out(s->audio_be, s->voice, true);
 }
 
 static const VMStateDescription vmstate_acorn_vidc = {

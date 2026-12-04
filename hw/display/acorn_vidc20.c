@@ -464,11 +464,13 @@ static void acorn_vidc20_realize(DeviceState *dev, Error **errp)
     qemu_console_resize(s->con, s->width, s->height);
     s->vsync_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vidc20_vsync_cb, s);
 
-    if (s->audio_be && audio_be_check(&s->audio_be, errp)) {
-        s->voice = audio_be_open_out(s->audio_be, NULL, "acorn-vidc20", s,
-                                     vidc20_audio_cb, &as);
-        audio_be_set_active_out(s->audio_be, s->voice, true);
+    /* With no audiodev given, this picks QEMU's default backend. */
+    if (!audio_be_check(&s->audio_be, errp)) {
+        return;
     }
+    s->voice = audio_be_open_out(s->audio_be, NULL, "acorn-vidc20", s,
+                                 vidc20_audio_cb, &as);
+    audio_be_set_active_out(s->audio_be, s->voice, true);
 }
 
 static const VMStateDescription vmstate_acorn_vidc20 = {
