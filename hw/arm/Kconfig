@@ -213,6 +213,14 @@ config STRONGARM
     select PXA2XX_TIMER
     select SSI
 
+config ACORN_ARCHIMEDES
+    bool
+    default y
+    depends on TCG && ARM
+    select I2C
+    select BITBANG_I2C
+    select PCF8583
+
 config COLLIE
     bool
     default y

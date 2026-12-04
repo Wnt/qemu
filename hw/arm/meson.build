@@ -100,6 +100,8 @@ arm_common_ss.add(when: 'CONFIG_XEN', if_true: files(
 
 arm_common_ss.add(when: 'CONFIG_ARM_SMMUV3', if_true: files('smmu-common.c'))
 arm_common_ss.add(when: 'CONFIG_COLLIE', if_true: files('collie.c'))
+arm_common_ss.add(when: 'CONFIG_ACORN_ARCHIMEDES', if_true: files(
+  'archimedes.c', 'acorn_memc.c', 'acorn_ioc.c', 'acorn_kbd.c'))
 arm_common_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4_boards.c'))
 arm_common_ss.add(when: 'CONFIG_MAX78000FTHR', if_true: files('max78000fthr.c'))
 arm_common_ss.add(when: 'CONFIG_NETDUINO2', if_true: files('netduino2.c'))

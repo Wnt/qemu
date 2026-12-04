@@ -1,0 +1,274 @@
+/*
+ * Acorn Archimedes machines: the BBC A3000 and friends.
+ *
+ * An ARM2 or ARM3 with a MEMC (memory and MMU), an IOC (interrupts,
+ * timers, keyboard link, I2C) and a VIDC (video and sound).  The MEMC
+ * decodes the 26-bit address space:
+ *
+ *   0x0000000  32 MB logical RAM, mapped through the MEMC's CAM
+ *   0x2000000  16 MB physical RAM (supervisor only)
+ *   0x3000000   4 MB I/O: IOC, its peripherals and the expansion cards
+ *   0x3400000  reads: low ROM; writes: VIDC
+ *   0x3600000  writes: MEMC registers
+ *   0x3800000  reads: the RISC OS ROM; writes: the MEMC's CAM
+ *
+ * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
+ *
+ * References: the Acorn A3000 and A440 Technical Reference Manuals,
+ * MAME (aa310.cpp) and Arculator.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "qemu/datadir.h"
+#include "qemu/error-report.h"
+#include "qemu/log.h"
+#include "qapi/error.h"
+#include "hw/core/boards.h"
+#include "hw/core/loader.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/irq.h"
+#include "hw/arm/acorn.h"
+#include "hw/i2c/i2c.h"
+#include "system/address-spaces.h"
+#include "system/block-backend.h"
+#include "system/blockdev.h"
+#include "system/reset.h"
+#include "system/qtest.h"
+#include "target/arm/cpu.h"
+#include "cpu.h"
+
+#define TYPE_ARCHIMEDES_MACHINE MACHINE_TYPE_NAME("archimedes")
+OBJECT_DECLARE_TYPE(ArchimedesMachineState, ArchimedesMachineClass,
+                    ARCHIMEDES_MACHINE)
+
+struct ArchimedesMachineClass {
+    MachineClass parent_class;
+    const char *rom_name;
+    uint32_t rom_max;
+};
+
+struct ArchimedesMachineState {
+    MachineState parent_obj;
+
+    ARMCPU *cpu;
+    AcornMEMCState *memc;
+    AcornIOCState *ioc;
+    AcornVIDCState *vidc;
+    MemoryRegion io;
+    MemoryRegion ram_alias[16];
+};
+
+/* ---- I/O space: 0x3000000 to 0x33fffff ---- */
+
+static uint64_t archimedes_io_read(void *opaque, hwaddr addr, unsigned size)
+{
+    ArchimedesMachineState *ams = opaque;
+    unsigned bank = (addr >> 16) & 7;
+
+    if (!(addr & (1 << 21))) {
+        /* MEMC space of the expansion cards: none fitted */
+        return 0xffffffff;
+    }
+    switch (bank) {
+    case 0:
+        return acorn_ioc_read(ams->ioc, addr);
+    default:
+        qemu_log_mask(LOG_UNIMP, "archimedes: I/O read 0x%07x (bank %u)\n",
+                      (unsigned)(ACORN_IO_BASE + addr), bank);
+        return 0xffffffff;
+    }
+}
+
+static void archimedes_io_write(void *opaque, hwaddr addr, uint64_t val,
+                                unsigned size)
+{
+    ArchimedesMachineState *ams = opaque;
+    unsigned bank = (addr >> 16) & 7;
+
+    if (!(addr & (1 << 21))) {
+        return;
+    }
+    switch (bank) {
+    case 0:
+        /* The IOC sits on data lines 16 to 23. */
+        acorn_ioc_write(ams->ioc, addr, size == 4 ? val >> 16 : val);
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP,
+                      "archimedes: I/O write 0x%07x = 0x%08x (bank %u)\n",
+                      (unsigned)(ACORN_IO_BASE + addr), (unsigned)val, bank);
+        break;
+    }
+}
+
+static const MemoryRegionOps archimedes_io_ops = {
+    .read = archimedes_io_read,
+    .write = archimedes_io_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
+static void archimedes_cpu_reset(void *opaque)
+{
+    cpu_reset(CPU(opaque));
+}
+
+static void archimedes_load_rom(ArchimedesMachineState *ams)
+{
+    MachineState *machine = MACHINE(ams);
+    ArchimedesMachineClass *amc = ARCHIMEDES_MACHINE_GET_CLASS(ams);
+    const char *name = machine->firmware ?: amc->rom_name;
+    g_autofree char *filename = qemu_find_file(QEMU_FILE_TYPE_BIOS, name);
+    g_autofree uint8_t *data = NULL;
+    gsize size = 0;
+
+    if (!filename || !g_file_get_contents(filename, (char **)&data, &size,
+                                          NULL)) {
+        if (qtest_enabled()) {
+            return;
+        }
+        error_report("could not load the RISC OS ROM '%s'", name);
+        exit(1);
+    }
+    if (size == 0 || size > amc->rom_max || (size & (size - 1))) {
+        error_report("the RISC OS ROM '%s' must be a power of two of at "
+                     "most %u KB", name, (unsigned)(amc->rom_max / KiB));
+        exit(1);
+    }
+    acorn_memc_set_rom(ams->memc, data, size);
+}
+
+static void archimedes_init(MachineState *machine)
+{
+    ArchimedesMachineState *ams = ARCHIMEDES_MACHINE(machine);
+    MemoryRegion *sysmem = get_system_memory();
+    DeviceState *dev;
+    DriveInfo *dinfo;
+    I2CSlave *rtc;
+    unsigned n;
+
+    if (machine->ram_size > ACORN_PHYS_RAM_SIZE ||
+        machine->ram_size < 512 * KiB ||
+        (machine->ram_size & (machine->ram_size - 1))) {
+        error_report("RAM size must be a power of two from 512 KB to 16 MB");
+        exit(1);
+    }
+
+    /* Physical RAM, mirrored through its 16 MB window */
+    for (n = 0; n * machine->ram_size < ACORN_PHYS_RAM_SIZE; n++) {
+        if (n == 0) {
+            memory_region_add_subregion(sysmem, ACORN_PHYS_RAM_BASE,
+                                        machine->ram);
+            continue;
+        }
+        memory_region_init_alias(&ams->ram_alias[n], NULL, "acorn.ram-mirror",
+                                 machine->ram, 0, machine->ram_size);
+        memory_region_add_subregion(sysmem, ACORN_PHYS_RAM_BASE +
+                                    n * machine->ram_size,
+                                    &ams->ram_alias[n]);
+    }
+
+    /* MEMC */
+    ams->memc = ACORN_MEMC(qdev_new(TYPE_ACORN_MEMC));
+    sysbus_realize(SYS_BUS_DEVICE(ams->memc), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(ams->memc), 0, ACORN_HIGH_BASE);
+    sysbus_mmio_map(SYS_BUS_DEVICE(ams->memc), 1, ACORN_SINK_BASE);
+    archimedes_load_rom(ams);
+
+    /* CPU, with the MEMC as its MMU */
+    ams->cpu = ARM_CPU(object_new(machine->cpu_type));
+    ams->cpu->ext_mmu = OBJECT(ams->memc);
+    qdev_realize(DEVICE(ams->cpu), NULL, &error_fatal);
+    qemu_register_reset(archimedes_cpu_reset, ams->cpu);
+
+    /* IOC */
+    ams->ioc = ACORN_IOC(qdev_new(TYPE_ACORN_IOC));
+    sysbus_realize(SYS_BUS_DEVICE(ams->ioc), &error_fatal);
+    sysbus_connect_irq(SYS_BUS_DEVICE(ams->ioc), 0,
+                       qdev_get_gpio_in(DEVICE(ams->cpu), ARM_CPU_IRQ));
+    sysbus_connect_irq(SYS_BUS_DEVICE(ams->ioc), 1,
+                       qdev_get_gpio_in(DEVICE(ams->cpu), ARM_CPU_FIQ));
+    sysbus_connect_irq(SYS_BUS_DEVICE(ams->memc), 0,
+                       qdev_get_gpio_in(DEVICE(ams->ioc),
+                                        IOC_GPIO_IRQB(1)));
+
+    memory_region_init_io(&ams->io, OBJECT(machine), &archimedes_io_ops, ams,
+                          "acorn.io", ACORN_IO_SIZE);
+    memory_region_add_subregion(sysmem, ACORN_IO_BASE, &ams->io);
+
+    /* PCF8583 clock and CMOS RAM on the IOC's I2C bus */
+    rtc = i2c_slave_new("pcf8583", 0x50);
+    dinfo = drive_get(IF_MTD, 0, 0);
+    if (dinfo) {
+        qdev_prop_set_drive(DEVICE(rtc), "drive",
+                            blk_by_legacy_dinfo(dinfo));
+    }
+    i2c_slave_realize_and_unref(rtc, ams->ioc->i2c, &error_fatal);
+
+    /* VIDC */
+    dev = qdev_new(TYPE_ACORN_VIDC);
+    object_property_set_link(OBJECT(dev), "memc", OBJECT(ams->memc),
+                             &error_fatal);
+    object_property_set_link(OBJECT(dev), "ram", OBJECT(machine->ram),
+                             &error_fatal);
+    if (machine->audiodev) {
+        qdev_prop_set_string(dev, "audiodev", machine->audiodev);
+    }
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    ams->vidc = ACORN_VIDC(dev);
+    ams->memc->vidc = dev;
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_IRQA(3)));
+}
+
+static void archimedes_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->init = archimedes_init;
+    mc->max_cpus = 1;
+    mc->default_ram_id = "acorn.ram";
+    mc->block_default_type = IF_NONE;
+    machine_add_audiodev_property(mc);
+}
+
+/* The BBC A3000: ARM2 at 8 MHz, up to 4 MB, one mini expansion slot */
+static void a3000_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+    ArchimedesMachineClass *amc = ARCHIMEDES_MACHINE_CLASS(oc);
+    static const char * const valid_cpu_types[] = {
+        ARM_CPU_TYPE_NAME("arm2"),
+        ARM_CPU_TYPE_NAME("arm250"),
+        ARM_CPU_TYPE_NAME("arm3"),
+        NULL
+    };
+
+    mc->desc = "BBC A3000 (ARM2)";
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("arm2");
+    mc->valid_cpu_types = valid_cpu_types;
+    mc->default_ram_size = 4 * MiB;
+    amc->rom_name = "riscos200.rom";
+    amc->rom_max = 4 * MiB;
+}
+
+static const TypeInfo archimedes_types[] = {
+    {
+        .name = TYPE_ARCHIMEDES_MACHINE,
+        .parent = TYPE_MACHINE,
+        .abstract = true,
+        .instance_size = sizeof(ArchimedesMachineState),
+        .class_size = sizeof(ArchimedesMachineClass),
+        .class_init = archimedes_class_init,
+    }, {
+        .name = MACHINE_TYPE_NAME("a3000"),
+        .parent = TYPE_ARCHIMEDES_MACHINE,
+        .class_init = a3000_class_init,
+    },
+};
+
+DEFINE_TYPES(archimedes_types)

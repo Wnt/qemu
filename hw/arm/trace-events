@@ -100,3 +100,8 @@ bcm2838_gic_set_irq(int irq, int level) "gic irq:%d lvl:%d"
 # bcm2838_pcie.c
 bcm2838_pcie_host_read(unsigned int size, uint64_t offset, uint64_t value) "%u bytes @ 0x%04"PRIx64": 0x%016"PRIx64
 bcm2838_pcie_host_write(unsigned int size, uint64_t offset, uint64_t value) "%u bytes @ 0x%04"PRIx64": 0x%016"PRIx64
+
+# acorn_memc.c
+acorn_memc_cam(uint32_t log, uint32_t phys, unsigned ppl, unsigned shift) "logical page 0x%x -> physical page 0x%x ppl %u page size %u"
+acorn_memc_reg(unsigned reg, uint32_t val) "register %u = 0x%x"
+acorn_memc_fault(uint32_t addr, int access, int user) "abort at 0x%07x access %d user %d"
