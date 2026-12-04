@@ -263,6 +263,7 @@ struct Acorn82C710State {
     uint8_t lpt_data, lpt_ctrl;
     uint8_t cfg_mode, cfg711, cfg_index, cfg_addr;
     uint8_t cfg[16];
+    uint8_t device_id;          /* config register &0D: &65 on a 37C665 */
 };
 
 uint32_t acorn_82c710_read(Acorn82C710State *s, unsigned port, unsigned size);

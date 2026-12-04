@@ -14,7 +14,8 @@
  * and the configuration address at &3FA, its complement at &2FA) opens
  * the configuration registers at &390/&391; they are kept, but the
  * parts stay where they are.  The 82C711's sequence (&55 twice at &3F0)
- * works too.
+ * works too, and is how the Risc PC's FDC37C665, modelled here too, is
+ * configured.
  */
 
 #include "qemu/osdep.h"
@@ -101,6 +102,9 @@ uint32_t acorn_82c710_read(Acorn82C710State *s, unsigned port, unsigned size)
         return s->cfg[s->cfg_index];
     }
     if (s->cfg711 == 2 && port == 0x3f1) {
+        if (s->cfg_index == 0x0d && s->device_id) {
+            return s->device_id;
+        }
         return s->cfg[s->cfg_index];
     }
     if (port == 0x1f0) {
@@ -343,6 +347,12 @@ static const VMStateDescription vmstate_c710 = {
 
 static const Property c710_properties[] = {
     DEFINE_PROP_CHR("lpt", Acorn82C710State, lpt),
+    /*
+     * What configuration register &0D reads: 0 on the 82C710/711, &65 on
+     * the SMC FDC37C665 of the Risc PC, whose kernel (from RISC OS 3.6)
+     * looks for it before it tells ADFS that there is IDE.
+     */
+    DEFINE_PROP_UINT8("device-id", Acorn82C710State, device_id, 0),
 };
 
 static void c710_class_init(ObjectClass *oc, const void *data)

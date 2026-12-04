@@ -279,6 +279,7 @@ static void riscpc_init_superio(RiscPCMachineState *rms)
                                 &error_fatal);
     }
     qdev_prop_set_chr(dev, "chardev", serial_hd(0));
+    qdev_prop_set_uint8(dev, "device-id", 0x65);    /* an FDC37C665 */
     if (parallel_hds[0]) {
         qdev_prop_set_chr(dev, "lpt", parallel_hds[0]);
     }
