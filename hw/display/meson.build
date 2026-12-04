@@ -38,6 +38,7 @@ system_ss.add(when: 'CONFIG_P9100', if_true: files('p9100.c'))
 system_ss.add(when: 'CONFIG_MACFB', if_true: files('macfb.c'))
 system_ss.add(when: 'CONFIG_NEXTCUBE', if_true: files('next-fb.c', 'bt463.c'))
 system_ss.add(when: 'CONFIG_ACORN_ARCHIMEDES', if_true: files('acorn_vidc.c'))
+system_ss.add(when: 'CONFIG_ACORN_RISCPC', if_true: files('acorn_vidc20.c'))
 
 system_ss.add(when: 'CONFIG_VGA', if_true: files('vga.c'))
 system_ss.add(when: 'CONFIG_VIRTIO', if_true: files('virtio-dmabuf.c'))

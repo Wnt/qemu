@@ -227,8 +227,23 @@ config ACORN_ARCHIMEDES
     select WD33C93
     select I82586
     select HD63463
+    select ACORN_82C710
+
+config ACORN_82C710
+    bool
     select UPD72065
     select SERIAL_MM
+    select IDE_MMIO
+
+config ACORN_RISCPC
+    bool
+    default y
+    depends on TCG && ARM
+    select I2C
+    select BITBANG_I2C
+    select PCF8583
+    select PS2
+    select ACORN_82C710
 
 config COLLIE
     bool
