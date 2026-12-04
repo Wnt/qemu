@@ -200,4 +200,34 @@ struct AcornVIDCState {
 
 void acorn_vidc_write(AcornVIDCState *s, uint32_t val);
 
+/* ------------------------------------------------------------------ */
+/* Expansion cards (podules)                                          */
+
+/*
+ * A card is a sysbus device with two 16 KB windows: MMIO 0 is its IOC
+ * space (bank 4, slot n at n * &4000, in all four timing ranges), MMIO 1
+ * its MEMC space (&3000000 + n * &4000).  IRQ 0 is its interrupt.
+ */
+#define ACORN_PODULE_SPACE   0x4000
+
+#define TYPE_ACORN_ICS_IDE "acorn-ics-ide"
+OBJECT_DECLARE_SIMPLE_TYPE(AcornICSIDEState, ACORN_ICS_IDE)
+
+struct AcornICSIDEState {
+    SysBusDevice parent_obj;
+
+    MemoryRegion ioc, memc, data;
+    DeviceState *ide;
+    qemu_irq irq;
+    char *romfile;
+    uint8_t *rom;
+    uint32_t rom_size;
+    uint8_t latch[2];
+    bool ide_irq;
+    uint8_t rd_hi, wr_hi;     /* the data register's high byte latches */
+};
+
+void acorn_ics_ide_attach(AcornICSIDEState *s, DriveInfo *hd0,
+                          DriveInfo *hd1);
+
 #endif

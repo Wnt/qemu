@@ -110,3 +110,7 @@ acorn_memc_fault(uint32_t addr, int access, int user) "abort at 0x%07x access %d
 acorn_kbd_host(uint8_t val, int state) "host sent 0x%02x in state %d"
 acorn_kbd_send(uint8_t val, int state) "keyboard sends 0x%02x (state %d)"
 acorn_kbd_queue(uint8_t rc, int down, int used) "key 0x%02x down %d (queued bytes %d)"
+
+# acorn_ics_ide.c
+acorn_ics_ide_data_write(uint32_t addr, unsigned size, uint64_t val, uint64_t pc) "+0x%02x size %u val 0x%08"PRIx64" pc 0x%"PRIx64
+acorn_ics_ide_data_read(uint32_t addr, unsigned size, uint64_t val, uint64_t pc) "+0x%02x size %u val 0x%02"PRIx64" pc 0x%"PRIx64

@@ -65,6 +65,10 @@ struct ArchimedesMachineState {
     MOS6551State *acia;
     MemoryRegion io;
 
+    /* the expansion card in the internal slot (slot 1), if any */
+    char *ics_ide_rom;
+    MemoryRegion podule_ioc_alias[4];
+
     /* the printer port */
     CharFrontend prn;
     uint8_t prn_data;
@@ -335,6 +339,39 @@ static void archimedes_init(MachineState *machine)
     qemu_irq_raise(qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_IRQA(0)));
     qemu_irq_raise(qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_IRQA(2)));
 
+    /*
+     * ICS ideA IDE card in the internal expansion slot, slot 1, given its
+     * ROM: IDEFS is in the ROM, so RISC OS needs nothing on disc.
+     */
+    if (ams->ics_ide_rom) {
+        const unsigned slot = 1;
+        AcornICSIDEState *ics;
+        MemoryRegion *ioc;
+
+        dev = qdev_new(TYPE_ACORN_ICS_IDE);
+        qdev_prop_set_string(dev, "romfile", ams->ics_ide_rom);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        ics = ACORN_ICS_IDE(dev);
+        acorn_ics_ide_attach(ics, drive_get(IF_IDE, 0, 0),
+                             drive_get(IF_IDE, 0, 1));
+        ioc = sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0);
+        for (n = 0; n < 4; n++) {
+            /* bank 4 with each of the four access timings */
+            memory_region_init_alias(&ams->podule_ioc_alias[n], OBJECT(dev),
+                                     "acorn.podule-ioc", ioc, 0,
+                                     ACORN_PODULE_SPACE);
+            memory_region_add_subregion_overlap(sysmem,
+                0x03240000 + (n << 19) + slot * ACORN_PODULE_SPACE,
+                &ams->podule_ioc_alias[n], 1);
+        }
+        memory_region_add_subregion_overlap(sysmem,
+            ACORN_IO_BASE + slot * ACORN_PODULE_SPACE,
+            sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 1), 1);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           qdev_get_gpio_in(DEVICE(ams->ioc),
+                                            IOC_GPIO_IRQB(5)));
+    }
+
     /* VIDC */
     dev = qdev_new(TYPE_ACORN_VIDC);
     object_property_set_link(OBJECT(dev), "memc", OBJECT(ams->memc),
@@ -351,6 +388,20 @@ static void archimedes_init(MachineState *machine)
                        qdev_get_gpio_in(DEVICE(ams->ioc), IOC_GPIO_IRQA(3)));
 }
 
+static char *archimedes_get_ics_ide_rom(Object *obj, Error **errp)
+{
+    return g_strdup(ARCHIMEDES_MACHINE(obj)->ics_ide_rom);
+}
+
+static void archimedes_set_ics_ide_rom(Object *obj, const char *value,
+                                       Error **errp)
+{
+    ArchimedesMachineState *ams = ARCHIMEDES_MACHINE(obj);
+
+    g_free(ams->ics_ide_rom);
+    ams->ics_ide_rom = g_strdup(value);
+}
+
 static void archimedes_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -361,6 +412,11 @@ static void archimedes_class_init(ObjectClass *oc, const void *data)
     mc->block_default_type = IF_NONE;
     mc->no_cdrom = true;
     machine_add_audiodev_property(mc);
+    object_class_property_add_str(oc, "ics-ide-rom",
+                                  archimedes_get_ics_ide_rom,
+                                  archimedes_set_ics_ide_rom);
+    object_class_property_set_description(oc, "ics-ide-rom",
+        "ROM of an ICS ideA IDE card for the internal slot: fits the card");
 }
 
 /* The BBC A3000: ARM2 at 8 MHz, up to 4 MB, one mini expansion slot */

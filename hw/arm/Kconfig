@@ -222,6 +222,7 @@ config ACORN_ARCHIMEDES
     select PCF8583
     select WD1772
     select MOS6551
+    select IDE_MMIO
 
 config COLLIE
     bool
