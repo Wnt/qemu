@@ -160,14 +160,13 @@ static void acorn_iomd_snd_schedule(AcornIOMDState *s)
     AcornVIDC20State *v = s->vidc;
     int b = s->sndstat & SND_BUFFER;
     uint32_t len = acorn_iomd_snd_len(s, b);
-    uint32_t rate = v ? acorn_vidc20_sample_rate(v) : 44100;
 
     if (!len) {
         len = 16;
     }
-    /* four bytes a stereo sample */
     timer_mod(s->snd_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-              muldiv64(len / 4, NANOSECONDS_PER_SECOND, rate ? rate : 44100));
+              (v ? acorn_vidc20_sound_ns(v, len) :
+                   muldiv64(len / 4, NANOSECONDS_PER_SECOND, 44100)));
 }
 
 /*

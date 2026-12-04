@@ -7,7 +7,10 @@
  * control, the control register (bits per pixel in bits 5-7) and the
  * frequency synthesizer.  Pixels come by IOMD's video DMA, from VRAM or
  * DRAM, at 1, 2, 4, 8, 16 or 32 bits; the pointer by its cursor DMA, 32
- * pixels of 2 bits a line.  Sound is 16-bit stereo, by IOMD's sound DMA.
+ * pixels of 2 bits a line.  Sound comes by IOMD's sound DMA: 16-bit
+ * stereo in serial mode, else the VIDC1's 8-bit logarithmic samples, a
+ * byte per channel in turn, each channel placed by its stereo image
+ * register, as RISC OS 3.5 uses it.
  *
  * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  *
@@ -68,45 +71,82 @@ static void vidc20_geometry(AcornVIDC20State *s, int *w, int *h)
     *h = hh;
 }
 
-uint32_t acorn_vidc20_sample_rate(AcornVIDC20State *s)
+static bool vidc20_serial(AcornVIDC20State *s)
+{
+    return s->sctl & 2;
+}
+
+/* Stereo frames a second (serial), or bytes a second (8-bit) */
+static uint32_t vidc20_rate(AcornVIDC20State *s)
 {
     uint32_t div = (s->sfr & 0xff) + 2;
 
-    /* serial sound: 1 MHz or 705.6 kHz reference, four ticks a sample */
-    if (s->sctl & 1) {
-        return 1000000 / div / 4;
+    if (vidc20_serial(s)) {
+        /* 1 MHz or 705.6 kHz reference, four ticks a sample */
+        return ((s->sctl & 1) ? 1000000 : 705600) / div / 4;
     }
-    return 705600 / div / 4;
+    /* 8-bit: a byte every SFR + 2 microseconds */
+    return 1000000 / div;
+}
+
+int64_t acorn_vidc20_sound_ns(AcornVIDC20State *s, uint32_t len)
+{
+    uint32_t units = vidc20_serial(s) ? len / 4 : len;
+
+    return muldiv64(units ? units : 1, NANOSECONDS_PER_SECOND,
+                    vidc20_rate(s));
+}
+
+/* One stereo frame into the ring, resampled to the host rate */
+static void vidc20_put(AcornVIDC20State *s, VIDC20Ring *r, uint32_t step,
+                       int16_t l, int16_t rr)
+{
+    r->frac += step;
+    while (r->frac >= 0x10000) {
+        r->frac -= 0x10000;
+        if (((r->head + 1) % VIDC20_RING) == r->tail) {
+            return;             /* full: drop */
+        }
+        r->buf[r->head * 2] = l;
+        r->buf[r->head * 2 + 1] = rr;
+        r->head = (r->head + 1) % VIDC20_RING;
+    }
 }
 
 void acorn_vidc20_play(AcornVIDC20State *s, hwaddr addr, uint32_t len)
 {
+    static const int pan_l[8] = { 128, 256, 212, 172, 128, 84, 44, 0 };
     VIDC20Ring *r = vidc20_ring(s);
-    uint32_t rate = acorn_vidc20_sample_rate(s);
-    g_autofree uint32_t *data = NULL;
-    uint32_t n = len / 4;
+    uint32_t rate = vidc20_rate(s);
+    g_autofree uint8_t *data = NULL;
     uint32_t step;
 
-    if (!s->voice || !n || !rate) {
+    if (!s->voice || !len || !rate) {
         return;
     }
     data = g_malloc(len);
     address_space_read(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED,
-                       data, n * 4);
-    /* resample to the host rate: host frames per guest frame, 16.16 */
-    step = ((uint64_t)VIDC20_HOST_RATE << 16) / rate;
-    for (uint32_t i = 0; i < n; i++) {
-        uint32_t v = le32_to_cpu(data[i]);
+                       data, len);
+    if (vidc20_serial(s)) {
+        /* host frames per guest frame, 16.16 */
+        step = ((uint64_t)VIDC20_HOST_RATE << 16) / rate;
+        for (uint32_t i = 0; i + 4 <= len; i += 4) {
+            vidc20_put(s, r, step, ldl_le_p(data + i) & 0xffff,
+                       ldl_le_p(data + i) >> 16);
+        }
+        return;
+    }
+    /* 8-bit: the eight channels in turn make one stereo frame */
+    step = ((uint64_t)VIDC20_HOST_RATE << 16) / (rate / 8 ? rate / 8 : 1);
+    for (uint32_t i = 0; i < len; i++) {
+        unsigned slot = s->snd_chan++ & 7;
+        int32_t v = s->ulaw[data[i]];
 
-        r->frac += step;
-        while (r->frac >= 0x10000) {
-            r->frac -= 0x10000;
-            if (((r->head + 1) % VIDC20_RING) == r->tail) {
-                return;         /* full: drop */
-            }
-            r->buf[r->head * 2] = v & 0xffff;
-            r->buf[r->head * 2 + 1] = v >> 16;
-            r->head = (r->head + 1) % VIDC20_RING;
+        s->snd_l += v * pan_l[s->stereo[slot]] / 256;
+        s->snd_r += v * (256 - pan_l[s->stereo[slot]]) / 256;
+        if (slot == 7) {
+            vidc20_put(s, r, step, s->snd_l / 8, s->snd_r / 8);
+            s->snd_l = s->snd_r = 0;
         }
     }
 }
@@ -181,8 +221,12 @@ void acorn_vidc20_write(AcornVIDC20State *s, uint32_t val)
         }
         break;
     case 0xa:
-        break;              /* stereo image (8-bit sound) */
+        /* stereo image of an 8-bit channel: 1 left to 7 right */
+        trace_acorn_vidc20_sound(val);
+        s->stereo[(val >> 24) & 7] = val & 7;
+        break;
     case 0xb:
+        trace_acorn_vidc20_sound(val);
         if ((val >> 24) == 0xb0) {
             s->sfr = val & 0xffffff;
         } else if ((val >> 24) == 0xb1) {
@@ -382,6 +426,11 @@ static void acorn_vidc20_reset(DeviceState *dev)
     s->sfr = 0;
     s->sctl = 0;
     r->head = r->tail = r->frac = 0;
+    for (int i = 0; i < 8; i++) {
+        s->stereo[i] = 4;
+    }
+    s->snd_chan = 0;
+    s->snd_l = s->snd_r = 0;
     s->in_flyback = true;
     vidc20_vsync_cb(s);
 }
@@ -402,6 +451,13 @@ static void acorn_vidc20_realize(DeviceState *dev, Error **errp)
     }
     s->iomd->vidc = s;
     s->ring = g_new0(VIDC20Ring, 1);
+    /* the VIDC1's logarithmic DAC: sign in bit 0, chord, point */
+    for (int raw = 0; raw < 256; raw++) {
+        int chord = raw >> 5, point = (raw >> 1) & 15;
+        int v = (((16 + point) << chord) - 16) * 8;
+
+        s->ulaw[raw] = (raw & 1) ? -v : v;
+    }
     s->con = qemu_graphic_console_create(dev, 0, &vidc20_ops, s);
     s->width = 640;
     s->height = 480;
@@ -439,6 +495,8 @@ static const VMStateDescription vmstate_acorn_vidc20 = {
         VMSTATE_UINT32(fsyn, AcornVIDC20State),
         VMSTATE_UINT32(ereg, AcornVIDC20State),
         VMSTATE_UINT32(dctl, AcornVIDC20State),
+        VMSTATE_UINT8_ARRAY(stereo, AcornVIDC20State, 8),
+        VMSTATE_UINT32(snd_chan, AcornVIDC20State),
         VMSTATE_BOOL(in_flyback, AcornVIDC20State),
         VMSTATE_TIMER_PTR(vsync_timer, AcornVIDC20State),
         VMSTATE_END_OF_LIST()

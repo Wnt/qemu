@@ -125,11 +125,16 @@ struct AcornVIDC20State {
     AudioBackend *audio_be;
     SWVoiceOut *voice;
     void *ring;                   /* samples on their way to the host */
+    uint8_t stereo[8];            /* 8-bit sound: each channel's position */
+    int32_t ulaw[256];
+    uint32_t snd_chan;
+    int32_t snd_l, snd_r;
 };
 
 void acorn_vidc20_write(AcornVIDC20State *s, uint32_t val);
 /* Sound DMA: play len bytes from guest physical address addr */
 void acorn_vidc20_play(AcornVIDC20State *s, hwaddr addr, uint32_t len);
-uint32_t acorn_vidc20_sample_rate(AcornVIDC20State *s);
+/* How long VIDC20 takes to play len bytes of sound */
+int64_t acorn_vidc20_sound_ns(AcornVIDC20State *s, uint32_t len);
 
 #endif
