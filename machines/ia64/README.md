@@ -8,7 +8,7 @@ EFI firmware come from github.com/syunnPC/qemu-system-ia64.
 | HP-UX 11.31 | `hp-rx2660` | `hpux1131` |
 | OpenVMS 8.4 | `hp-rx2660` | `vms84` |
 | Windows Server 2003 SP2 | `itanium2-vpc` | `w2k3` |
-| Windows Server 2008 SP2 | `itanium2-vpc` | `w2k8` |
+| Windows Server 2008 SP2 (R1, not R2) | `itanium2-vpc` | `w2k8` |
 | AIX 5.1 | `hp-i2000,firmware-base=auto,usb=off -vga ati` | `aix51` |
 
 Each folder has a `run.sh` for a ready-to-run disk next to it.

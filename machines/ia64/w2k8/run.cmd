@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0"
-rem Windows Server 2008 for Itanium-Based Systems SP2 on QEMU's Itanium 2 virtual PC: one CPU, 2 GB RAM. See run.sh.
+rem Windows Server 2008 (R1, not R2) for Itanium-Based Systems SP2 on QEMU's Itanium 2 virtual PC: one CPU, 2 GB RAM. See run.sh.
 rem The window is the screen. The terminal holds the QEMU monitor (Ctrl-A c).
 bin\windows-x86_64\qemu-system-ia64.exe ^
  -name "Windows Server 2008 IA64 VPC" ^

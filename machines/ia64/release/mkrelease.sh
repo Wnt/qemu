@@ -5,7 +5,7 @@
 # hpux1131: HP-UX 11.31 on the HP rx2660; VMDIR holds hpux1131.qcow2 and nvram.bin.
 # vms84: OpenVMS 8.4 on the HP rx2660; VMDIR holds vms84.qcow2 and nvram.bin.
 # w2k3: Windows Server 2003 SP2 on itanium2-vpc; VMDIR holds w2k3.qcow2 and nvram.bin.
-# w2k8: Windows Server 2008 SP2 on itanium2-vpc; VMDIR holds w2k8.qcow2 and nvram.bin.
+# w2k8: Windows Server 2008 (R1, not R2) SP2 on itanium2-vpc; VMDIR holds w2k8.qcow2 and nvram.bin.
 # aix51: AIX 5.1 on the HP i2000; VMDIR holds aix51.qcow2 and nvram.bin.
 # nvram.bin holds the EFI boot options of the installed system.
 # The pack converts the disk, which leaves its snapshots (savevm) out.

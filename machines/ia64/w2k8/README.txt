@@ -1,4 +1,4 @@
-Windows Server 2008 for Itanium-Based Systems SP2 on QEMU's Itanium 2 virtual PC (itanium2-vpc: one Itanium 2 CPU, 2 GB, LSI 53C895A SCSI disk, VGA, Intel e1000 network, USB keyboard and tablet)
+Windows Server 2008 (R1, not R2) for Itanium-Based Systems SP2, version 6.0 build 6002, on QEMU's Itanium 2 virtual PC (itanium2-vpc: one Itanium 2 CPU, 2 GB, LSI 53C895A SCSI disk, VGA, Intel e1000 network, USB keyboard and tablet)
 
 Run ./run.sh (macOS 26+ arm64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64).
 Windows starts in the QEMU window in about 2 minutes. At "Press CTRL + ALT + DELETE to log on", press Ctrl-Alt-Del in the window, or type sendkey ctrl-alt-delete in the QEMU monitor. Log in as Administrator, password password (it never expires). The screen is 1280x1024.
