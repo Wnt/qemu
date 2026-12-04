@@ -2701,14 +2701,14 @@ DO_CMP2(CMP, gen_sub_CC, false)
 
 /*
  * LEMU: TSTP, TEQP, CMPP and CMNP (Rd = 15) of the 26-bit modes write the
- * result into the PSR.  The ARM6 and ARM7 take them in the 32-bit modes
- * too, in the same way: NZCV, I and F from bits 31 to 26 of the result
+ * result into the PSR.  The ARM6, ARM7 and SA-110 take them in the
+ * 32-bit modes too, in the same way: NZCV, I and F from bits 31 to 26 of the result
  * and mode bits 1 and 0 from its bits 1 and 0, keeping mode bit 4; in
  * user mode only NZCV.  RISC OS 3.5's power-on test runs them in SVC32.
  */
 static bool a26_cmp2p_32(DisasContext *s)
 {
-    return !s->a26 && arm_dc_feature(s, ARM_FEATURE_V3) &&
+    return !s->a26 && arm_dc_feature(s, ARM_FEATURE_26BIT) &&
         !arm_dc_feature(s, ARM_FEATURE_ONLY26);
 }
 
