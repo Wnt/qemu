@@ -258,7 +258,19 @@ static void vidc20_fetch(AcornVIDC20State *s, uint32_t *addr, uint8_t *dst,
                          uint32_t len)
 {
     AcornIOMDState *m = s->iomd;
-    uint32_t start = m->vidstart, end = m->vidend + 16;
+    uint32_t start = m->vidstart, end;
+
+    /*
+     * VIDEND is the last transfer's address: 16 bytes before the end
+     * when the screen is in DRAM (VIDINIT bit 28), half the VRAM's
+     * serial access memory before it in VRAM, a length VIDCR's low four
+     * bits give in 256 bytes (2 KB with 2 MB of VRAM, 1 KB with 1 MB).
+     */
+    if (m->vidinit & 0x10000000) {
+        end = m->vidend + 16;
+    } else {
+        end = m->vidend + ((m->vidcr & 0xf) ? (m->vidcr & 0xf) * 256 : 2048);
+    }
 
     while (len) {
         uint32_t chunk = len;
