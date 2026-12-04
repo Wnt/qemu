@@ -2538,6 +2538,7 @@ bool vga_common_init(VGACommonState *s, Object *obj, Error **errp)
         s->vbe_size = s->vram_size;
     }
     s->vbe_size_mask = s->vbe_size - 1;
+    s->plane_addr_mask = VGA_VRAM_SIZE - 1;
 
     s->is_vbe_vmstate = 1;
 
