@@ -23,14 +23,23 @@
 # riscos371.rom), cmos.bin and the IDE hard disc hd.img (raw, formatted with HForm
 # and holding that version's boot sequence). No floppies or CDs go in these kits:
 # Acorn's boot sequence archives are installed on the disc, not shipped.
+# ar120a420: Arthur 1.20 on the A420. MEDIADIR holds arthur120.rom (512 KB), cmos.bin,
+# the ST506 hard disc hd.img (raw, 615/4/32 x 256 bytes, formatted with HFORM 1.72)
+# and the Arthur 1.20 Welcome disc welcome.adf.
 # usage: mkrelease.sh KIT MEDIADIR BINDIR OUT.tar.lz
 set -e
-kits="ro200a3000|riscix121a540|riscix121r140|ro310a5000|ro350rpc600|ro360rpc700|ro371rpcsa"
+kits="ar120a420|ro200a3000|riscix121a540|riscix121r140|ro310a5000|ro350rpc600|ro360rpc700|ro371rpcsa"
 [ $# -eq 4 ] || { echo "usage: $0 $kits MEDIADIR BINDIR OUT.tar.lz" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../../.." && pwd)
 os=$1 media=$2 bin=$3
 case $os in
+ar120a420)
+    rom=arthur120.rom
+    extra=
+    disc=hd.img
+    floppies=welcome.adf
+    ;;
 ro200a3000)
     rom=riscos200.rom
     extra=ics-ide.rom

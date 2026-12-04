@@ -2,7 +2,9 @@
 
 <!-- Copyright (c) 2026 Natalia Portillo <claunia@claunia.com> -->
 
-**TL;DR** `ro200a3000/run.sh` boots RISC OS 2.00 on `-M a3000`, the BBC
+**TL;DR** `ar120a420/run.sh` boots Arthur 1.20 on `-M a420`, the
+Archimedes 420, to the Arthur desktop with its 20 MB ST506 hard disc.
+`ro200a3000/run.sh` boots RISC OS 2.00 on `-M a3000`, the BBC
 A3000, to the desktop from its hard disc. `riscix121a540/run.sh` boots
 RISC iX 1.21 on `-M a540` to a multi-user login with X11 and the network;
 `riscix121r140/run.sh` does the same on `-M r140` from its ST506 discs.
@@ -17,6 +19,7 @@ sequences; the 700 and StrongARM also have an IDE CD-ROM drive.
 | Machine | CPU | Chips | State |
 |---|---|---|---|
 | `a3000` | `arm2` (also `arm250`, `arm3`) | MEMC1a, IOC, VIDC1a, WD1772, 6551, printer latch, PCF8583; ICS ideA IDE card (`ics-ide-rom=`) | RISC OS 2.00: desktop, floppy, hard disc, sound, serial, printer |
+| `a420` | `arm2` (also `arm3`) | as the A3000, 2 MB, four slots, the HD63463 ST506 controller with 4-head discs (`st506-heads=4`) | Arthur 1.20: desktop, floppy, 20 MB ST506 disc, sound |
 | `r140` | `arm2` (also `arm3`) | as the A3000, four slots, the HD63463 ST506 controller (`-drive if=ide,index=0|1`, `st506-heads=`, `st506-secs=`) | RISC OS 3.10; RISC iX 1.21 from ST506, X11, network |
 | `a5000` | `arm3` | MEMC1a, IOC, VIDC1a, IOEB, 82C710 (uPD72065 floppy, IDE `-drive if=ide`, 16450 serial, printer), PCF8583, four slots | RISC OS 3.10: desktop, floppy (DD and HD), IDE up to 512 MB, serial |
 | `riscpc600`, `riscpc700`, `riscpcsa` | `arm610`, `arm710`, `sa110` | IOMD (PS/2 keyboard, quadrature mouse, timers, video and sound DMA), VIDC20, FDC37C665 (uPD72065 floppy, IDE and ATAPI CD `-drive if=ide`, 16550 serial, printer), PCF8583; `-m` 4 to 128 MB, `vram=` 1 or 2 MB | RISC OS 3.50, 3.60, 3.70 and 3.71: desktop, floppy, IDE up to 2 GB, CD-ROM (3.6 on), 8-bit sound |
@@ -45,6 +48,7 @@ start the kit `ro200a3000-lemu` (see [README.txt](ro200a3000/README.txt));
 [release/mkrelease.sh](release/mkrelease.sh) packs it from the one build of
 [../release](../release/README.md):
 
+    sh release/mkrelease.sh ar120a420 MEDIADIR STAGE/arm ar120a420-lemu.tar.lz
     sh release/mkrelease.sh ro200a3000 MEDIADIR STAGE/arm ro200a3000-lemu.tar.lz
     sh release/mkrelease.sh riscix121a540 MEDIADIR STAGE/arm riscix121a540-lemu.tar.lz
     sh release/mkrelease.sh riscix121r140 MEDIADIR STAGE/arm riscix121r140-lemu.tar.lz
@@ -92,6 +96,33 @@ runs `!System` and `!Fonts`) with the disc's boot option set to Run.
   `media` tool. A disc change shows on IOC IRQ B bit 4 and clears when
   the head moves with a disc in, as on the real drive.
 - Copy-protected originals in other formats (APD, FDI, HFE) do not work.
+
+## Arthur on the A420
+
+- Arthur 1.20 is `ROM120` in the arcarc.nl archive, with one stray byte at
+  the end: the kit's `arthur120.rom` is its first 512 KB.
+- Arthur's ADFS checks for a floppy differently from RISC OS 2: it turns
+  the motor on, reads IOC IRQ B bit 4 (disc changed), and if it is set
+  pulses latch A bit 7 low to reset it and looks again. The machine now
+  resets the drive's disc changed line on that pulse when a disc is in.
+  It also reads the drive's READY on IOC control bit 2 (high when ready).
+- The disc: Acorn's 20 MB ST506 shape (Miniscribe 8425, Kalok KL320 in
+  HForm's list), 615 cylinders, 4 heads, 32 sectors of 256 bytes:
+  20,152,320 bytes, 20,148,736 free when empty. It was formatted under
+  Arthur with HFORM 1.72, the BASIC formatter from the RISC OS 2.00
+  Support disc (`Acorn.HFORM`): without FileCore it makes an old map
+  disc, the only kind Arthur reads. The Welcome disc was copied on, and
+  HFORM put in `Library`, as on the A440's disc.
+- A blank CMOS has no filing system, no drives, no sprite or font memory
+  and the sound off. The kit's: `Floppies 1`, `HardDiscs 1`,
+  `FileSystem ADFS`, `Drive 4`, `NoCaps`, `Mode 12`, `Language 3` (the
+  desktop, as the Welcome disc's `UseDeskTop` sets), `SpriteSize 32K`,
+  `FontSize 64K`, `RMASize 96K`, `SoundDefault 1 7 1`. Sizes are in K;
+  `ScreenSize 160K` is too big on 2 MB.
+- Arthur's `*Status` stops in paged mode at the bottom of the screen:
+  Shift goes on.
+- The Archimedes keyboard has @ over 2 and " over ': type with a US
+  layout.
 
 ## The A5000
 
