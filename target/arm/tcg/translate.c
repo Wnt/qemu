@@ -5611,9 +5611,23 @@ static bool trans_CLRM(DisasContext *s, arg_CLRM *a)
  * Branch, branch with link
  */
 
+/*
+ * LEMU: in a 26-bit mode the PC is 26 bits wide, so a branch wraps
+ * (RISC OS branches from the FIQ code in page zero up into the ROM).
+ */
+static int64_t a26_jmp_diff(DisasContext *s, int64_t diff)
+{
+    if (s->a26) {
+        uint32_t target = (s->pc_curr + diff) & 0x03fffffc;
+
+        return (int64_t)target - (int64_t)s->pc_curr;
+    }
+    return diff;
+}
+
 static bool trans_B(DisasContext *s, arg_i *a)
 {
-    gen_jmp(s, jmp_diff(s, a->imm));
+    gen_jmp(s, a26_jmp_diff(s, jmp_diff(s, a->imm)));
     return true;
 }
 
@@ -5642,7 +5656,7 @@ static bool trans_BL(DisasContext *s, arg_i *a)
         gen_helper_r15_psr26(psr, tcg_env);
         tcg_gen_or_i32(cpu_R[14], cpu_R[14], psr);
     }
-    gen_jmp(s, jmp_diff(s, a->imm));
+    gen_jmp(s, a26_jmp_diff(s, jmp_diff(s, a->imm)));
     return true;
 }
 
