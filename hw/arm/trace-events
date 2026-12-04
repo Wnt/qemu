@@ -114,3 +114,9 @@ acorn_kbd_queue(uint8_t rc, int down, int used) "key 0x%02x down %d (queued byte
 # acorn_ics_ide.c
 acorn_ics_ide_data_write(uint32_t addr, unsigned size, uint64_t val, uint64_t pc) "+0x%02x size %u val 0x%08"PRIx64" pc 0x%"PRIx64
 acorn_ics_ide_data_read(uint32_t addr, unsigned size, uint64_t val, uint64_t pc) "+0x%02x size %u val 0x%02"PRIx64" pc 0x%"PRIx64
+
+# acorn_aka31.c
+acorn_aka31_page(uint64_t val) "page register 0x%02" PRIx64
+acorn_aka31_dma(int to_mem, int n, uint32_t addr, uint16_t count) "dma to_mem %d %d bytes, next address 0x%04x count 0x%04x"
+acorn_aka31_dma_reg(unsigned reg, uint8_t val) "uPD71071 reg 0x%x = 0x%02x"
+acorn_aka31_ram_read(uint64_t addr, unsigned size, uint32_t off, uint64_t pc) "RAM read 0x%04" PRIx64 " size %u -> offset 0x%04x pc 0x%" PRIx64

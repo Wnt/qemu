@@ -1,5 +1,5 @@
 /*
- * Acorn Archimedes machines: the BBC A3000 and friends.
+ * Acorn Archimedes machines: the BBC A3000, the A540 and friends.
  *
  * An ARM2 or ARM3 with a MEMC (memory and MMU), an IOC (interrupts,
  * timers, keyboard link, I2C) and a VIDC (video and sound).  The MEMC
@@ -36,6 +36,7 @@
 #include "chardev/char-fe.h"
 #include "system/system.h"
 #include "hw/i2c/i2c.h"
+#include "hw/core/or-irq.h"
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
@@ -52,6 +53,8 @@ struct ArchimedesMachineClass {
     MachineClass parent_class;
     const char *rom_name;
     uint32_t rom_max;
+    unsigned podule_slots;      /* expansion card slots */
+    unsigned max_memcs;         /* MEMCs, 4 MB each past the first */
 };
 
 struct ArchimedesMachineState {
@@ -65,9 +68,11 @@ struct ArchimedesMachineState {
     MOS6551State *acia;
     MemoryRegion io;
 
-    /* the expansion card in the internal slot (slot 1), if any */
+    /* expansion cards */
     char *ics_ide_rom;
-    MemoryRegion podule_ioc_alias[4];
+    char *scsi_rom;
+    DeviceState *podule_or;
+    MemoryRegion podule_ioc_alias[4][4];
 
     /* the printer port */
     CharFrontend prn;
@@ -227,19 +232,48 @@ static void archimedes_load_rom(ArchimedesMachineState *ams)
     acorn_memc_set_rom(ams->memc, data, size);
 }
 
+/*
+ * Put an expansion card in a slot.  Its IOC space (region 0) answers in
+ * bank 4 at each of the four access timings, its MEMC space (region 1)
+ * at 0x3000000; its IRQ joins the others on IOC IRQ B bit 5.
+ */
+static void archimedes_add_podule(ArchimedesMachineState *ams,
+                                  unsigned slot, DeviceState *dev)
+{
+    MemoryRegion *sysmem = get_system_memory();
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+    MemoryRegion *ioc = sysbus_mmio_get_region(sbd, 0);
+
+    for (unsigned n = 0; n < 4; n++) {
+        memory_region_init_alias(&ams->podule_ioc_alias[slot][n], OBJECT(dev),
+                                 "acorn.podule-ioc", ioc, 0,
+                                 ACORN_PODULE_SPACE);
+        memory_region_add_subregion_overlap(sysmem,
+            0x03240000 + (n << 19) + slot * ACORN_PODULE_SPACE,
+            &ams->podule_ioc_alias[slot][n], 1);
+    }
+    memory_region_add_subregion_overlap(sysmem,
+        ACORN_IO_BASE + slot * ACORN_PODULE_SPACE,
+        sysbus_mmio_get_region(sbd, 1), 1);
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(ams->podule_or, slot));
+}
+
 static void archimedes_init(MachineState *machine)
 {
     ArchimedesMachineState *ams = ARCHIMEDES_MACHINE(machine);
+    ArchimedesMachineClass *amc = ARCHIMEDES_MACHINE_GET_CLASS(machine);
     MemoryRegion *sysmem = get_system_memory();
     DeviceState *dev;
     DriveInfo *dinfo;
     I2CSlave *rtc;
     unsigned n;
 
-    if (machine->ram_size > ACORN_PHYS_RAM_SIZE ||
+    if (machine->ram_size > MIN(ACORN_PHYS_RAM_SIZE,
+                                amc->max_memcs * 4 * MiB) ||
         machine->ram_size < 512 * KiB ||
         (machine->ram_size & (machine->ram_size - 1))) {
-        error_report("RAM size must be a power of two from 512 KB to 16 MB");
+        error_report("RAM size must be a power of two from 512 KB to %u MB",
+                     MIN(16, amc->max_memcs * 4));
         exit(1);
     }
 
@@ -259,6 +293,9 @@ static void archimedes_init(MachineState *machine)
 
     /* MEMC */
     ams->memc = ACORN_MEMC(qdev_new(TYPE_ACORN_MEMC));
+    /* one MEMC drives 4 MB; the A540 has a master and up to 3 slaves */
+    qdev_prop_set_uint32(DEVICE(ams->memc), "memc-count",
+                         MAX(1, machine->ram_size / (4 * MiB)));
     sysbus_realize(SYS_BUS_DEVICE(ams->memc), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(ams->memc), 0, ACORN_HIGH_BASE);
     sysbus_mmio_map(SYS_BUS_DEVICE(ams->memc), 1, ACORN_SINK_BASE);
@@ -345,33 +382,43 @@ static void archimedes_init(MachineState *machine)
      * ICS ideA IDE card in the internal expansion slot, slot 1, given its
      * ROM: IDEFS is in the ROM, so RISC OS needs nothing on disc.
      */
-    if (ams->ics_ide_rom) {
-        const unsigned slot = 1;
-        AcornICSIDEState *ics;
-        MemoryRegion *ioc;
+    /* Expansion cards: their IRQs are wired together */
+    ams->podule_or = qdev_new(TYPE_OR_IRQ);
+    qdev_prop_set_uint16(ams->podule_or, "num-lines", 4);
+    qdev_realize_and_unref(ams->podule_or, NULL, &error_fatal);
+    qdev_connect_gpio_out(ams->podule_or, 0,
+                          qdev_get_gpio_in(DEVICE(ams->ioc),
+                                           IOC_GPIO_IRQB(5)));
 
+    if (ams->ics_ide_rom) {
+        AcornICSIDEState *ics;
+
+        if (amc->podule_slots != 1) {
+            error_report("the ICS ideA card is for the A3000's internal slot");
+            exit(1);
+        }
         dev = qdev_new(TYPE_ACORN_ICS_IDE);
         qdev_prop_set_string(dev, "romfile", ams->ics_ide_rom);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         ics = ACORN_ICS_IDE(dev);
         acorn_ics_ide_attach(ics, drive_get(IF_IDE, 0, 0),
                              drive_get(IF_IDE, 0, 1));
-        ioc = sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0);
-        for (n = 0; n < 4; n++) {
-            /* bank 4 with each of the four access timings */
-            memory_region_init_alias(&ams->podule_ioc_alias[n], OBJECT(dev),
-                                     "acorn.podule-ioc", ioc, 0,
-                                     ACORN_PODULE_SPACE);
-            memory_region_add_subregion_overlap(sysmem,
-                0x03240000 + (n << 19) + slot * ACORN_PODULE_SPACE,
-                &ams->podule_ioc_alias[n], 1);
+        /* the A3000's internal slot answers as slot 1 */
+        archimedes_add_podule(ams, 1, dev);
+    }
+
+    /* Acorn AKA31 SCSI card in slot 0; -drive if=scsi gives its disks */
+    if (ams->scsi_rom) {
+        if (amc->podule_slots < 4) {
+            error_report("this machine has no slot for the AKA31 SCSI card");
+            exit(1);
         }
-        memory_region_add_subregion_overlap(sysmem,
-            ACORN_IO_BASE + slot * ACORN_PODULE_SPACE,
-            sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 1), 1);
-        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
-                           qdev_get_gpio_in(DEVICE(ams->ioc),
-                                            IOC_GPIO_IRQB(5)));
+        dev = qdev_new(TYPE_ACORN_AKA31);
+        qdev_prop_set_string(dev, "romfile", ams->scsi_rom);
+        object_property_add_child(OBJECT(machine), "aka31", OBJECT(dev));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        scsi_bus_legacy_handle_cmdline(acorn_aka31_scsi_bus(dev));
+        archimedes_add_podule(ams, 0, dev);
     }
 
     /* VIDC */
@@ -404,6 +451,20 @@ static void archimedes_set_ics_ide_rom(Object *obj, const char *value,
     ams->ics_ide_rom = g_strdup(value);
 }
 
+static char *archimedes_get_scsi_rom(Object *obj, Error **errp)
+{
+    return g_strdup(ARCHIMEDES_MACHINE(obj)->scsi_rom);
+}
+
+static void archimedes_set_scsi_rom(Object *obj, const char *value,
+                                    Error **errp)
+{
+    ArchimedesMachineState *ams = ARCHIMEDES_MACHINE(obj);
+
+    g_free(ams->scsi_rom);
+    ams->scsi_rom = g_strdup(value);
+}
+
 static void archimedes_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -419,6 +480,10 @@ static void archimedes_class_init(ObjectClass *oc, const void *data)
                                   archimedes_set_ics_ide_rom);
     object_class_property_set_description(oc, "ics-ide-rom",
         "ROM of an ICS ideA IDE card for the internal slot: fits the card");
+    object_class_property_add_str(oc, "scsi-rom", archimedes_get_scsi_rom,
+                                  archimedes_set_scsi_rom);
+    object_class_property_set_description(oc, "scsi-rom",
+        "ROM of an Acorn AKA31 SCSI card: fits the card in slot 0");
 }
 
 /* The BBC A3000: ARM2 at 8 MHz, up to 4 MB, one mini expansion slot */
@@ -439,6 +504,33 @@ static void a3000_class_init(ObjectClass *oc, const void *data)
     mc->default_ram_size = 4 * MiB;
     amc->rom_name = "riscos200.rom";
     amc->rom_max = 4 * MiB;
+    amc->podule_slots = 1;
+    amc->max_memcs = 1;
+}
+
+/*
+ * The A540: ARM3 at 26 MHz, 4 to 16 MB on up to four MEMCs, four
+ * expansion slots (SCSI as standard).  Acorn's R260 workstation is the
+ * same machine.
+ */
+static void a540_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+    ArchimedesMachineClass *amc = ARCHIMEDES_MACHINE_CLASS(oc);
+    static const char * const valid_cpu_types[] = {
+        ARM_CPU_TYPE_NAME("arm3"),
+        ARM_CPU_TYPE_NAME("arm2"),
+        NULL
+    };
+
+    mc->desc = "Acorn A540 (ARM3)";
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("arm3");
+    mc->valid_cpu_types = valid_cpu_types;
+    mc->default_ram_size = 4 * MiB;
+    amc->rom_name = "riscos310.rom";
+    amc->rom_max = 4 * MiB;
+    amc->podule_slots = 4;
+    amc->max_memcs = 4;
 }
 
 static const TypeInfo archimedes_types[] = {
@@ -453,6 +545,10 @@ static const TypeInfo archimedes_types[] = {
         .name = MACHINE_TYPE_NAME("a3000"),
         .parent = TYPE_ARCHIMEDES_MACHINE,
         .class_init = a3000_class_init,
+    }, {
+        .name = MACHINE_TYPE_NAME("a540"),
+        .parent = TYPE_ARCHIMEDES_MACHINE,
+        .class_init = a540_class_init,
     },
 };
 

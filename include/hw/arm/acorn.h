@@ -15,6 +15,7 @@
 #include "ui/console.h"
 #include "qemu/audio.h"
 #include "hw/i2c/bitbang_i2c.h"
+#include "hw/scsi/scsi.h"
 
 /* The 26-bit address map that the MEMC decodes. */
 #define ACORN_LOGICAL_SIZE   0x02000000  /* translated through the CAM */
@@ -209,6 +210,11 @@ void acorn_vidc_write(AcornVIDCState *s, uint32_t val);
  * its MEMC space (&3000000 + n * &4000).  IRQ 0 is its interrupt.
  */
 #define ACORN_PODULE_SPACE   0x4000
+
+#define TYPE_ACORN_AKA31 "acorn-aka31"
+
+/* The SCSI bus of an AKA31 card, for its disks */
+SCSIBus *acorn_aka31_scsi_bus(DeviceState *dev);
 
 #define TYPE_ACORN_ICS_IDE "acorn-ics-ide"
 OBJECT_DECLARE_SIMPLE_TYPE(AcornICSIDEState, ACORN_ICS_IDE)

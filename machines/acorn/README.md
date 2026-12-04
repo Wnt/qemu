@@ -70,8 +70,9 @@ runs `!System` and `!Fonts`) with the disc's boot option set to Run.
 
 ICS (Ian Copestake Software) made ideA IDE cards for the A3000's internal
 slot ("A3IN"). The ROM holds IDEFS and IDEFiler, so RISC OS 2 needs no
-drivers on disc; `*Podules` shows it as podule 1, "IDE Interface". No
-other emulator has it; the hardware was worked out from the ROM's code:
+drivers on disc; `*Podules` shows it as podule 1, "IDE Interface". MAME
+lacks it; Arculator has it (`ide_a3in.c`). The hardware was worked out
+from the ROM's code:
 
 - ROM: 2 KB pages shown one byte a word at the start of the card's IOC
   space (bank 4, slot 1); writes to +0 and +4 latch the page.
