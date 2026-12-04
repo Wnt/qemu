@@ -1,0 +1,60 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
+# Pack an Acorn kit: the ROM, the CMOS, the OS's own floppies, run.sh, run.cmd,
+# README.txt and qemu-system-arm for macOS, Linux and Windows.
+# ro200a3000: RISC OS 2.00 on the BBC A3000. MEDIADIR holds riscos200.rom, cmos.bin
+# and the RISC OS 2.00 floppies apps1.adf, apps2.adf, extras.adf and support.adf.
+# It is only read. The media are never kept in the QEMU source tree.
+# BINDIR is STAGE/arm from ../../release/stage.sh.
+# OUT names the kit: the folder inside is its file name without .tar.lz.
+# usage: mkrelease.sh ro200a3000 MEDIADIR BINDIR OUT.tar.lz
+set -e
+[ $# -eq 4 ] || { echo "usage: $0 ro200a3000 MEDIADIR BINDIR OUT.tar.lz" >&2; exit 1; }
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(cd "$here/../../.." && pwd)
+os=$1 media=$2 bin=$3
+case $os in
+ro200a3000)
+    rom=riscos200.rom
+    floppies="apps1.adf apps2.adf extras.adf support.adf"
+    ;;
+*) echo "unknown OS: $os" >&2; exit 1 ;;
+esac
+for f in $rom cmos.bin $floppies; do
+    [ -f "$media/$f" ] || { echo "$0: no $media/$f" >&2; exit 1; }
+done
+plats="macos-arm64 linux-x86_64 linux-aarch64 windows-x86_64"
+for p in $plats; do
+    [ -d "$bin/$p" ] || { echo "$0: no $bin/$p" >&2; exit 1; }
+done
+case $4 in
+*.tar.lz) name=$(basename "$4" .tar.lz) ;;
+*) echo "OUT must end in .tar.lz" >&2; exit 1 ;;
+esac
+out=$(cd "$(dirname "$4")" && pwd)/$(basename "$4")
+# the macOS binaries must be signed with the Developer ID and notarized
+sh "$here/../../release/sign-mac.sh" -c "$bin/macos-arm64"
+t=$(mktemp -d)
+trap 'rm -rf "$t"' EXIT
+r=$t/$name
+mkdir -p "$r/bin/share/qemu/keymaps" "$r/floppies"
+
+cp "$media/$rom" "$media/cmos.bin" "$r/"
+for f in $floppies; do
+    cp "$media/$f" "$r/floppies/"
+done
+cp "$here/../$os/run.sh" "$here/../$os/README.txt" "$r/"
+sed 's/$/\r/' "$here/../$os/run.cmd" > "$r/run.cmd"
+cp "$top/COPYING" "$top/COPYING.LIB" "$r/bin/"
+find "$top/pc-bios/keymaps" -type f ! -name meson.build \
+    -exec cp {} "$r/bin/share/qemu/keymaps/" \;
+for p in $plats; do
+    cp -a "$bin/$p" "$r/bin/"
+done
+chmod 644 "$r/$rom" "$r/cmos.bin" "$r"/floppies/*
+
+COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --uid 0 --gid 0 \
+    --uname root --gname root -C "$t" -cf - "$name" | plzip -9 > "$out.tmp"
+lzip -t "$out.tmp"
+mv "$out.tmp" "$out"
