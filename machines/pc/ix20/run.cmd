@@ -1,0 +1,17 @@
+@echo off
+cd /d "%~dp0"
+rem A 486 PC AT: see run.sh and README.txt.
+bin\windows-x86_64\qemu-system-i386.exe ^
+ -name "386/ix 2.0 486 PC AT" ^
+ -M isapc,fd-bootchk=off -cpu 486 -m 8 ^
+ -rtc base=localtime ^
+ -global i8042.kbd-reply-us=1000 ^
+ -vga std ^
+ -drive file=ix20.qcow2,if=none,id=hd0,format=qcow2 ^
+ -device ide-hd,drive=hd0,bus=ide.0,unit=0,cyls=1024,heads=16,secs=17,bios-chs-trans=none ^
+ -drive if=floppy,index=0,id=fd0 -global isa-fdc.fallback=120 ^
+ -boot order=c,menu=off ^
+ -serial telnet:127.0.0.1:20386,server=on,wait=off ^
+ -nic none ^
+ -monitor stdio ^
+ %*
