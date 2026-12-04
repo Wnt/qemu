@@ -9236,6 +9236,12 @@ static void take_aarch32_exception(CPUARMState *env, int new_mode,
     env->condexec_bits = 0;
     /* Switch to the new mode, and to the correct instruction set.  */
     env->uncached_cpsr = (env->uncached_cpsr & ~CPSR_M) | new_mode;
+    /*
+     * LEMU: an ARM6/ARM7 with PROG32 set, or the SA-110, takes exceptions
+     * in the 32-bit modes even from a 26-bit one; the SPSR above keeps
+     * the 26-bit mode to go back to.
+     */
+    env->a26 = false;
 
     /* This must be after mode switching. */
     new_el = arm_current_el(env);

@@ -2465,6 +2465,7 @@ typedef enum {
    STREG_EXC_RET,
    STREG_A26_PSR,      /* LEMU: 26-bit Rd=PC with S: write PC and PSR */
    STREG_A26_PSRONLY,  /* LEMU: 26-bit TEQP and friends: write the PSR */
+   STREG_A26_PSR32,    /* LEMU: TEQP and friends in an ARM6/7 32-bit mode */
 } StoreRegKind;
 
 static bool store_reg_kind(DisasContext *s, int rd,
@@ -2499,6 +2500,24 @@ static bool store_reg_kind(DisasContext *s, int rd,
         gen_helper_write_psr26(tcg_env, val, tcg_constant_i32(0));
         gen_lookup_tb(s);
         return true;
+    case STREG_A26_PSR32: {
+        /* NZCV stay put, I and F move down, mode bit 4 stays set */
+        TCGv_i32 t = tcg_temp_new_i32();
+        uint32_t mask = CPSR_NZCV;
+
+        tcg_gen_shri_i32(t, val, 20);
+        tcg_gen_andi_i32(t, t, CPSR_I | CPSR_F);
+        tcg_gen_andi_i32(val, val, CPSR_NZCV | 3);
+        tcg_gen_or_i32(t, t, val);
+        tcg_gen_ori_i32(t, t, 0x10);
+        if (!IS_USER(s)) {
+            mask |= CPSR_I | CPSR_F | CPSR_M;
+        }
+        translator_io_start(&s->base);
+        gen_set_cpsr(t, mask);
+        gen_lookup_tb(s);
+        return true;
+    }
     }
     g_assert_not_reached();
 }
@@ -2682,23 +2701,35 @@ DO_CMP2(CMP, gen_sub_CC, false)
 
 /*
  * LEMU: TSTP, TEQP, CMPP and CMNP (Rd = 15) of the 26-bit modes write the
- * result into the PSR.
+ * result into the PSR.  The ARM6 and ARM7 take them in the 32-bit modes
+ * too, in the same way: NZCV, I and F from bits 31 to 26 of the result
+ * and mode bits 1 and 0 from its bits 1 and 0, keeping mode bit 4; in
+ * user mode only NZCV.  RISC OS 3.5's power-on test runs them in SVC32.
  */
+static bool a26_cmp2p_32(DisasContext *s)
+{
+    return !s->a26 && arm_dc_feature(s, ARM_FEATURE_V3) &&
+        !arm_dc_feature(s, ARM_FEATURE_ONLY26);
+}
+
 #define DO_CMP2P(NAME, OP)                                              \
     static bool trans_##NAME##P_xrri(DisasContext *s, arg_s_rrr_shi *a) \
     {                                                                   \
-        return s->a26 &&                                                \
-            op_s_rrr_shi(s, a, OP, false, STREG_A26_PSRONLY);           \
+        return (s->a26 || a26_cmp2p_32(s)) &&                           \
+            op_s_rrr_shi(s, a, OP, false, s->a26 ? STREG_A26_PSRONLY :  \
+                         STREG_A26_PSR32);                              \
     }                                                                   \
     static bool trans_##NAME##P_xrrr(DisasContext *s, arg_s_rrr_shr *a) \
     {                                                                   \
-        return s->a26 &&                                                \
-            op_s_rrr_shr(s, a, OP, false, STREG_A26_PSRONLY);           \
+        return (s->a26 || a26_cmp2p_32(s)) &&                           \
+            op_s_rrr_shr(s, a, OP, false, s->a26 ? STREG_A26_PSRONLY :  \
+                         STREG_A26_PSR32);                              \
     }                                                                   \
     static bool trans_##NAME##P_xri(DisasContext *s, arg_s_rri_rot *a)  \
     {                                                                   \
-        return s->a26 &&                                                \
-            op_s_rri_rot(s, a, OP, false, STREG_A26_PSRONLY);           \
+        return (s->a26 || a26_cmp2p_32(s)) &&                           \
+            op_s_rri_rot(s, a, OP, false, s->a26 ? STREG_A26_PSRONLY :  \
+                         STREG_A26_PSR32);                              \
     }
 
 DO_CMP2P(TST, tcg_gen_and_i32)
