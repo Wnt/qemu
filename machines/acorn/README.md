@@ -90,12 +90,33 @@ runs `!System` and `!Fonts`) with the disc's boot option set to Run.
 ## Floppies
 
 - Plain sector images (`.adf`): ADFS D and E (800 KB), F (1.6 MB), L
-  (640 KB), M and S, and DOS 720 KB (and 1.44 MB on the A5000), told
-  apart by size.
+  (640 KB), M and S, DOS 720 KB and Atari ST 360 KB, and on the A5000
+  and Risc PC DOS 1.44 MB and 1.2 MB, told apart by size.
 - Change discs with `change floppy0 FILE` in the monitor or the MCP
   `media` tool. A disc change shows on IOC IRQ B bit 4 and clears when
   the head moves with a disc in, as on the real drive.
 - Copy-protected originals in other formats (APD, FDI, HFE) do not work.
+- A disc takes the format the guest writes on it, as a real floppy
+  does. Make a blank disc as an empty file (`: > blank.adf`); `*Format`
+  grows the image to the format's size, and formatting a disc again
+  in another format grows or shrinks it to the new one. A blank disc
+  reads as unformatted ("Disc not formatted"), not as an empty drive.
+- Formats tested on blank images, one of each size (all read back
+  after taking the image out and putting it in again):
+
+  | Format | Image size | A420 (Arthur) | A3000 (2.00) | R140, A540 (3.10) | A5000 (3.10) | Risc PC (3.50–3.71) |
+  |---|---|---|---|---|---|---|
+  | ADFS F 1.6 MB | 1,638,400 | – | – | "Density not supported" | yes | yes |
+  | ADFS E, D 800K | 819,200 | D | E, D | yes | yes | yes |
+  | ADFS L 640K | 655,360 | yes | yes | yes | yes | yes |
+  | DOS/Q 1.44 MB | 1,474,560 | – | – | – | yes | yes |
+  | DOS/H 1.2 MB | 1,228,800 | – | – | – | yes | yes |
+  | DOS/M, Atari/M 720K | 737,280 | – | – | yes | yes | yes |
+  | Atari/N 360K (one side) | 368,640 | – | – | yes | yes | yes |
+
+  Arthur offers only L and D, RISC OS 2.00 only L, D and E. `*Format`
+  is an ADFS command: on the A3000 kit, which starts in IDEFS, type
+  `*ADFS` first.
 
 ## Arthur on the A420
 
@@ -400,6 +421,9 @@ running.
 - No Econet. The A3000 has no expansion cards to model.
 - A5000: HForm's "Press Return to continue" after an error ignores
   Return; reset instead.
+- The 40-track 5.25-inch DOS formats (DOS/N, P, T, U) fail: DOSFS
+  steps twice per track on an 80-track drive, and the floppy models
+  place the head by step count.
 - Risc PC: LEMU's relative
   mouse moves the RISC OS pointer about half as far as it calibrates:
   the MCP mouse tools need `pointer-locate` between moves.
