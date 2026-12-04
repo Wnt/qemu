@@ -72,6 +72,7 @@ typedef struct VGACommonState {
     MemoryRegion vram;
     uint32_t vram_size;
     uint32_t vram_size_mb; /* property */
+    bool cga_crtc; /* property: keep CR0-9, scale CGA cursor shapes */
     uint32_t vbe_size;
     uint32_t vbe_size_mask;
     uint32_t latch;
