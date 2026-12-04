@@ -11,7 +11,8 @@
  *   0x02000000  VRAM (1 or 2 MB, mirrored through 16 MB)
  *   0x03000000  I/O: IOMD (bank 0), the Super I/O at 0x03010000 + port
  *               * 4 (floppy DMA at 0x03012000), the mouse buttons at
- *               0x03310000, expansion cards (banks 4 and 7)
+ *               0x03310000, expansion cards (banks 4 and 7, and their
+ *               MEMC space at 0x03000000 with bit 21 clear)
  *   0x03400000  VIDC20 (writes)
  *   0x08000000  expansion card EASI space
  *   0x10000000  DRAM, SIMM 0 (mirrored through 64 MB)
@@ -37,6 +38,7 @@
 #include "hw/arm/acorn.h"
 #include "hw/arm/acorn_riscpc.h"
 #include "hw/i2c/i2c.h"
+#include "net/net.h"
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
@@ -70,6 +72,7 @@ struct RiscPCMachineState {
     uint32_t vram_size;
 
     MemoryRegion rom, vram, io, easi, empty;
+    MemoryRegion podule_ioc_alias[4];
     MemoryRegion rom_alias[8], vram_alias[16], ram_alias[64];
 };
 
@@ -294,6 +297,41 @@ static void riscpc_init_superio(RiscPCMachineState *rms)
     }
 }
 
+/*
+ * An Acorn AEH54 Ethernet card (Ether3) in slot 0, when -nic asks for
+ * one.  Its IOC space answers at &3240000 at each of the four access
+ * timings, its MEMC space at &3000000 (address bit 21 clear; IOMD is at
+ * &3200000), and its interrupt is IOMD IRQ B bit 5.  As on the
+ * Archimedes, the card takes 32-bit writes from data lines 16-31.
+ */
+static void riscpc_init_ether3(RiscPCMachineState *rms)
+{
+    MemoryRegion *sysmem = get_system_memory();
+    DeviceState *dev = qemu_create_nic_device(TYPE_ACORN_ETHER3, true,
+                                              "ether3");
+    SysBusDevice *sbd;
+
+    if (!dev) {
+        return;
+    }
+    sbd = SYS_BUS_DEVICE(dev);
+    qdev_prop_set_string(dev, "romfile", "ether3.rom");
+    object_property_add_child(OBJECT(rms), "ether3", OBJECT(dev));
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    for (unsigned n = 0; n < 4; n++) {
+        memory_region_init_alias(&rms->podule_ioc_alias[n], OBJECT(dev),
+                                 "riscpc.podule-ioc",
+                                 sysbus_mmio_get_region(sbd, 0), 0,
+                                 ACORN_PODULE_SPACE);
+        memory_region_add_subregion_overlap(sysmem,
+            RPC_IO_BASE + 0x240000 + (n << 19), &rms->podule_ioc_alias[n], 1);
+    }
+    memory_region_add_subregion_overlap(sysmem, RPC_IO_BASE,
+                                        sysbus_mmio_get_region(sbd, 1), 1);
+    sysbus_connect_irq(sbd, 0,
+                       qdev_get_gpio_in(DEVICE(rms->iomd), IOMD_GPIO_IRQB(5)));
+}
+
 static void riscpc_init(MachineState *machine)
 {
     RiscPCMachineState *rms = RISCPC_MACHINE(machine);
@@ -386,6 +424,7 @@ static void riscpc_init(MachineState *machine)
     i2c_slave_realize_and_unref(rtc, rms->iomd->i2c, &error_fatal);
 
     riscpc_init_superio(rms);
+    riscpc_init_ether3(rms);
 
     /* VIDC20 */
     dev = qdev_new(TYPE_ACORN_VIDC20);

@@ -191,6 +191,46 @@ The kit's disc:
   ARCHIMEDES extension keep the RISC OS file types: `mkmedia.py iso`
   makes them.
 
+### Ethernet: the AEH54 (Ether3)
+
+`-nic user,model=ether3` (the default model on the Risc PC) puts Acorn's
+AEH54 Ethernet card in slot 0 on the Risc PC, or slot 2 on the
+Archimedes (`-M a5000 -nic user,model=ether3`; there `-nic` alone still
+gives the Ether1). It needs the card's 128 KB ROM, `ether3.rom` (AEH54 in
+the arcarc.nl archive: Acorn and Atomwide's AUN client ROM with the
+Ether3 1.08 driver), next to the other ROMs.
+
+- The card (`hw/arm/acorn_ether3.c`): the ROM in IOC space in 4 KB pages
+  (a write picks the page), and the SEEQ 8005 in MEMC space, its
+  registers on address lines 6-8. Writes come on data lines 16-31 on
+  both machines. On the Risc PC, MEMC space is at &3000000 (bit 21
+  clear; IOMD is at &3200000), and the interrupt is IOMD IRQ B bit 5.
+- The card writes QEMU's MAC address into the ROM's description,
+  "Acorn Ether3 (52:54:00:12:34:56)", where the drivers read it.
+- The chip (`hw/net/seeq8005.c`): a 64 KB buffer split into a transmit
+  area and a receive ring, frames chained by 4-byte headers, reached
+  through the Buffer Window. It works out CRCs as the wire has them: the
+  newer driver's self-test loops frames back with its own CRC (and a
+  wrong one on purpose) and checks what comes back.
+- RISC OS 3.60 and 3.7x have the Internet stack in ROM, but it needs a
+  DCI 4 driver: the card ROM's Ether3 1.08 is an older one, for its own
+  InternetA. The 3.71 boot sequence has Acorn's DCI 4 driver,
+  `!System.310.Modules.Network.Ether3-16`. By hand:
+
+      *RMKill InternetA
+      *RMKill Ether3
+      *RMLoad System:310.Modules.Network.Ether3-16
+      *RMReInit Internet
+      *Boot:Resources.!Internet.bin.IfConfig ea0 10.0.2.15 netmask 255.255.255.0 up
+      *Boot:Resources.!Internet.bin.Route add default 10.0.2.2
+      *Boot:Resources.!Internet.bin.Ping 10.0.2.2
+
+  Tested 2026-12-04 on the StrongARM with RISC OS 3.71: `*E3Info`
+  shows "ea0: 8005 16 bit MEMC1a, slot 0, up" with no failed self-test,
+  and 30 pings of 1472 bytes to QEMU's gateway all come back. On the
+  A5000 (RISC OS 3.10) the card ROM's driver starts ("ea0: bussize 16,
+  slot 2"); 3.10 has no TCP/IP in ROM.
+
 The kits' discs:
 
 - RISC OS 3.50's FileCore is the 512 MB one (as 3.10): the 600's disc is
@@ -327,7 +367,7 @@ running.
 - No Econet. The A3000 has no expansion cards to model.
 - A5000: HForm's "Press Return to continue" after an error ignores
   Return; reset instead.
-- Risc PC: no network card yet (Ether3 is planned). LEMU's relative
+- Risc PC: LEMU's relative
   mouse moves the RISC OS pointer about half as far as it calibrates:
   the MCP mouse tools need `pointer-locate` between moves.
 

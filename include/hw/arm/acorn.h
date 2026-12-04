@@ -216,6 +216,7 @@ void acorn_vidc_set_clock(AcornVIDCState *s, uint32_t hz);
 #define ACORN_PODULE_SPACE   0x4000
 
 #define TYPE_ACORN_ETHER1 "acorn-ether1"
+#define TYPE_ACORN_ETHER3 "acorn-ether3"
 #define TYPE_ACORN_AKA31 "acorn-aka31"
 
 /* The SCSI bus of an AKA31 card, for its disks */

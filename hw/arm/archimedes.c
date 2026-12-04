@@ -673,6 +673,15 @@ static void archimedes_init(MachineState *machine)
             sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
             archimedes_add_podule(ams, 1, dev);
         }
+        /* Acorn AEH54 Ethernet (Ether3) in slot 2, for -nic model=ether3 */
+        dev = qemu_create_nic_device(TYPE_ACORN_ETHER3, false, "ether3");
+        if (dev) {
+            qdev_prop_set_string(dev, "romfile", "ether3.rom");
+            object_property_add_child(OBJECT(machine), "ether3",
+                                      OBJECT(dev));
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+            archimedes_add_podule(ams, 2, dev);
+        }
     }
 
     /* VIDC */
