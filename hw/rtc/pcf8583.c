@@ -43,6 +43,7 @@ struct PCF8583State {
     I2CSlave parent_obj;
 
     BlockBackend *blk;
+    int32_t year_addr;       /* RAM address of a two-byte year, or -1 */
     int64_t offset;          /* seconds from the host clock */
     uint8_t ram[PCF8583_SIZE];
     uint8_t ptr;
@@ -169,6 +170,21 @@ static void pcf8583_realize(DeviceState *dev, Error **errp)
     /* The clock always runs, in 24-hour mode. */
     s->ram[REG_CONTROL] = 0;
     s->ram[REG_HOURS] &= 0x3f;
+
+    /*
+     * The chip counts only the year modulo 4.  Acorn machines keep the
+     * full year in two RAM bytes (year in the century, then the century)
+     * and step it as the chip's year rolls over, which works only while
+     * the machine has power.  Load the host's year there, as if the
+     * clock had been kept running.
+     */
+    if (s->year_addr >= 0 && s->year_addr < PCF8583_SIZE - 1) {
+        struct tm now;
+
+        qemu_get_timedate(&now, 0);
+        s->ram[s->year_addr] = (now.tm_year + 1900) % 100;
+        s->ram[s->year_addr + 1] = (now.tm_year + 1900) / 100;
+    }
 }
 
 static const VMStateDescription vmstate_pcf8583 = {
@@ -187,6 +203,7 @@ static const VMStateDescription vmstate_pcf8583 = {
 
 static const Property pcf8583_properties[] = {
     DEFINE_PROP_DRIVE("drive", PCF8583State, blk),
+    DEFINE_PROP_INT32("year-addr", PCF8583State, year_addr, -1),
 };
 
 static void pcf8583_class_init(ObjectClass *klass, const void *data)

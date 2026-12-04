@@ -10,7 +10,7 @@ machines are still being written.
 
 | Machine | CPU | Chips | State |
 |---|---|---|---|
-| `a3000` | `arm2` (also `arm250`, `arm3`) | MEMC1a, IOC, VIDC1a, WD1772, 6551, printer latch, PCF8583 | RISC OS 2.00: desktop, floppy, sound, serial, printer |
+| `a3000` | `arm2` (also `arm250`, `arm3`) | MEMC1a, IOC, VIDC1a, WD1772, 6551, printer latch, PCF8583; ICS ideA IDE card (`ics-ide-rom=`) | RISC OS 2.00: desktop, floppy, hard disc, sound, serial, printer |
 
 The CPUs are new in `target/arm`: `arm2`, `arm250` and `arm3` have only
 the 26-bit modes and no MMU of their own (the MEMC translates, through
@@ -27,23 +27,35 @@ start the kit `ro200a3000-lemu` (see [README.txt](ro200a3000/README.txt));
 
     sh release/mkrelease.sh ro200a3000 MEDIADIR STAGE/arm ro200a3000-lemu.tar.lz
 
-`MEDIADIR` holds the ROM, the CMOS and the RISC OS 2.00 floppies. They are
-never committed: the kit gets them from there.
+`MEDIADIR` holds the ROMs, the CMOS, the hard disc and the floppies. They
+are never committed: the kit gets them from there.
 
 ## Files
 
 | File | Option | What it is |
 |---|---|---|
 | `riscos200.rom` | `-bios` | RISC OS 2.00, 512 KB (`ROM200` in the arcarc.nl archive) |
+| `ics-ide.rom` | `-M a3000,ics-ide-rom=` | ICS ideA A3000 internal IDE card, IDEFS 3.06 (22 Apr 1993) |
 | `cmos.bin` | `-drive if=mtd` | The PCF8583's 256 bytes: the `*Configure` settings |
-| `floppies/apps1.adf` | `-drive if=floppy,index=0` | RISC OS 2.00 Applications Disc 1 (ADFS D) |
+| `hd.qcow2` | `-drive if=ide,index=0` | 500 MB IDE disc (1015/16/63), IDEFS drive 4, "IDEDisc4" |
+| `floppies/apps1.adf` | | RISC OS 2.00 Applications Disc 1 (ADFS D) |
 | `floppies/apps2.adf` | | Applications Disc 2 (ADFS D) |
 | `floppies/extras.adf` | | Extras (ADFS E) |
 | `floppies/support.adf` | | Support (ADFS D) |
+| `floppies/icsutils.adf` | | ICS "IdeA Utilities 1991": !IDEFormat, !IDEIdent and others (ADFS E) |
 
 The kit's CMOS is RISC OS 2's defaults, then `*Configure NoCaps`,
-`FontSize 64K`, `Floppies 1` and `FileSystem ADFS`. The desktop starts by
-itself (Language 3) in mode 12.
+`FontSize 64K`, `Floppies 1`, `IDEFSDiscs 1`, `FileSystem IDEFS`,
+`IDEFSDrive 4` and `Boot`. The desktop starts by itself (Language 3) in
+mode 12, after `$.!Boot` on the hard disc has run.
+
+The hard disc was made in LEMU with ICS's own tools: `!IDEFormat` from
+the utilities disc, `*Configure IDEFSDiscs 1`, then the four RISC OS
+floppies and the utilities copied on, laid out as RISC OS 2 hard discs
+were: one `!System` and `!Fonts` in the root (the Extras disc's `!System`
+merged into it), the rest of each disc in `Apps1`, `Apps2`, `Extras`,
+`Support`, the utilities in `ICSUtils`, and `$.!Boot` (an Obey file that
+runs `!System` and `!Fonts`) with the disc's boot option set to Run.
 
 ## Floppies
 
@@ -53,6 +65,34 @@ itself (Language 3) in mode 12.
   `media` tool. A disc change shows on IOC IRQ B bit 4 and clears when
   the head moves with a disc in, as on the real drive.
 - Copy-protected originals in other formats (APD, FDI, HFE) do not work.
+
+## The ICS ideA IDE card
+
+ICS (Ian Copestake Software) made ideA IDE cards for the A3000's internal
+slot ("A3IN"). The ROM holds IDEFS and IDEFiler, so RISC OS 2 needs no
+drivers on disc; `*Podules` shows it as podule 1, "IDE Interface". No
+other emulator has it; the hardware was worked out from the ROM's code:
+
+- ROM: 2 KB pages shown one byte a word at the start of the card's IOC
+  space (bank 4, slot 1); writes to +0 and +4 latch the page.
+- IDE registers in the card's MEMC space at +&2000, &40 apart; the
+  control block (alternate status) at +&2380; IRQ status bit 0 at +0.
+- The data register is 8 bits wide on D16-D23: reading +0 reads the IDE
+  word and gives its low byte, +4 the high byte; writing +4 holds the
+  high byte, writing +0 the low byte and writes the word.
+- Format with `!IDEFormat` from ICS's utilities disc (found on stardot:
+  "IdeA Utilities 1991 ICS"), then `*Configure IDEFSDiscs 1` (IDEFS 3.06
+  calls it that; the manual says `IDEDiscs`). The card takes discs up to
+  1024 cylinders, 16 heads, 63 sectors (about 504 MB).
+- ROMs of the card are in arcarc.nl's `ROMS/Podule/Baildon Electrions
+  (unsorted)` (ICS A3IN 3v5 IDEFS 3.06, 3v6 IDEFS 3.14, A3IN3 IDEFS 3.13).
+
+## Clock
+
+The PCF8583 counts only the year modulo 4; RISC OS keeps the year in
+CMOS &80 (RAM &C0, &C1) and steps it while the machine has power. At
+power on LEMU loads the host's year there, as if the clock had kept
+running.
 
 ## Serial and printer ports
 
@@ -83,6 +123,8 @@ itself (Language 3) in mode 12.
   after `change floppy0 floppies/extras.adf`.
 - Zarch (Superior Software, 1987, an ADFS E disc) loads and runs its
   demo with 256 colours and sound. Ctrl-G beeps.
+- The kit's hard disc boots: `$.!Boot` runs `!System` and `!Fonts` from
+  IDEFS::4; 8 KB of random data saved to it reads back intact.
 
 ## Ground truth
 

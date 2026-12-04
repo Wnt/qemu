@@ -3,9 +3,11 @@
 # Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
 # Pack an Acorn kit: the ROM, the CMOS, the OS's own floppies, run.sh, run.cmd,
 # README.txt and qemu-system-arm for macOS, Linux and Windows.
-# ro200a3000: RISC OS 2.00 on the BBC A3000. MEDIADIR holds riscos200.rom, cmos.bin
-# and the RISC OS 2.00 floppies apps1.adf, apps2.adf, extras.adf and support.adf.
-# It is only read. The media are never kept in the QEMU source tree.
+# ro200a3000: RISC OS 2.00 on the BBC A3000. MEDIADIR holds riscos200.rom, cmos.bin,
+# the ICS ideA card's ROM ics-ide.rom, the hard disc hd.img (raw, formatted with
+# ICS's !IDEFormat), the RISC OS 2.00 floppies apps1.adf, apps2.adf, extras.adf and
+# support.adf, and ICS's utilities disc icsutils.adf. It is only read. The media are
+# never kept in the QEMU source tree. The pack converts the disc to qcow2.
 # BINDIR is STAGE/arm from ../../release/stage.sh.
 # OUT names the kit: the folder inside is its file name without .tar.lz.
 # usage: mkrelease.sh ro200a3000 MEDIADIR BINDIR OUT.tar.lz
@@ -17,11 +19,13 @@ os=$1 media=$2 bin=$3
 case $os in
 ro200a3000)
     rom=riscos200.rom
-    floppies="apps1.adf apps2.adf extras.adf support.adf"
+    extra=ics-ide.rom
+    disc=hd.img
+    floppies="apps1.adf apps2.adf extras.adf support.adf icsutils.adf"
     ;;
 *) echo "unknown OS: $os" >&2; exit 1 ;;
 esac
-for f in $rom cmos.bin $floppies; do
+for f in $rom $extra $disc cmos.bin $floppies; do
     [ -f "$media/$f" ] || { echo "$0: no $media/$f" >&2; exit 1; }
 done
 plats="macos-arm64 linux-x86_64 linux-aarch64 windows-x86_64"
@@ -41,6 +45,12 @@ r=$t/$name
 mkdir -p "$r/bin/share/qemu/keymaps" "$r/floppies"
 
 cp "$media/$rom" "$media/cmos.bin" "$r/"
+for f in $extra; do
+    cp "$media/$f" "$r/"
+done
+if [ -n "$disc" ]; then
+    qemu-img convert -O qcow2 "$media/$disc" "$r/hd.qcow2"
+fi
 for f in $floppies; do
     cp "$media/$f" "$r/floppies/"
 done
@@ -53,6 +63,8 @@ for p in $plats; do
     cp -a "$bin/$p" "$r/bin/"
 done
 chmod 644 "$r/$rom" "$r/cmos.bin" "$r"/floppies/*
+for f in $extra; do chmod 644 "$r/$f"; done
+[ -z "$disc" ] || chmod 644 "$r/hd.qcow2"
 
 COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --uid 0 --gid 0 \
     --uname root --gname root -C "$t" -cf - "$name" | plzip -9 > "$out.tmp"

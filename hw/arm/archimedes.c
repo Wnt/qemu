@@ -292,6 +292,8 @@ static void archimedes_init(MachineState *machine)
         qdev_prop_set_drive(DEVICE(rtc), "drive",
                             blk_by_legacy_dinfo(dinfo));
     }
+    /* RISC OS keeps the full year in CMOS &80, which is RAM &C0 */
+    qdev_prop_set_int32(DEVICE(rtc), "year-addr", 0xc0);
     i2c_slave_realize_and_unref(rtc, ams->ioc->i2c, &error_fatal);
 
     /* WD1772 floppy controller: DRQ and INTRQ are FIQ sources */
