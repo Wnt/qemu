@@ -32,6 +32,7 @@
 #include "hw/core/irq.h"
 #include "hw/arm/acorn.h"
 #include "hw/block/wd1772.h"
+#include "hw/block/hd63463.h"
 #include "hw/char/mos6551.h"
 #include "chardev/char-fe.h"
 #include "system/system.h"
@@ -55,6 +56,7 @@ struct ArchimedesMachineClass {
     const char *rom_name;
     uint32_t rom_max;
     unsigned podule_slots;      /* expansion card slots */
+    bool st506;                 /* the A4x0/R140 ST506 controller */
     unsigned max_memcs;         /* MEMCs, 4 MB each past the first */
 };
 
@@ -66,6 +68,8 @@ struct ArchimedesMachineState {
     AcornIOCState *ioc;
     AcornVIDCState *vidc;
     WD1772State *fdc;
+    HD63463State *hdc;
+    uint32_t st506_heads, st506_secs;
     MOS6551State *acia;
     MemoryRegion io;
 
@@ -155,6 +159,13 @@ static uint64_t archimedes_io_read(void *opaque, hwaddr addr, unsigned size)
     case 3:
         return mos6551_read(ams->acia, addr >> 2);
     case 5:
+        /* the A4x0/R140 ST506 controller shares the bank with the latches */
+        if (ams->hdc) {
+            switch (addr & 0xfffc) {
+            case 0x08: case 0x0c: case 0x20: case 0x24:
+                return hd63463_read(ams->hdc, addr & 0xfffc);
+            }
+        }
         /* the latches are write only */
         return 0xffffffff;
     default:
@@ -185,6 +196,15 @@ static void archimedes_io_write(void *opaque, hwaddr addr, uint64_t val,
         mos6551_write(ams->acia, addr >> 2, val);
         break;
     case 5:
+        if (ams->hdc) {
+            switch (addr & 0xfffc) {
+            case 0x00: case 0x04: case 0x08: case 0x0c: case 0x28: case 0x2c:
+                /* like all I/O writes, the word comes on lines 16-31 */
+                hd63463_write(ams->hdc, addr & 0xfffc,
+                              (size == 4 ? val >> 16 : val) & 0xffff);
+                return;
+            }
+        }
         archimedes_latch_write(ams, addr & 0xfffc, val & 0xff);
         break;
     default:
@@ -383,6 +403,50 @@ static void archimedes_init(MachineState *machine)
      * ICS ideA IDE card in the internal expansion slot, slot 1, given its
      * ROM: IDEFS is in the ROM, so RISC OS needs nothing on disc.
      */
+    /*
+     * ST506 discs on the A4x0/R140 board: -drive if=ide,index=0 and 1, of
+     * 256-byte sectors; the cylinders follow from the size.
+     */
+    if (amc->st506) {
+        if (ams->st506_heads < 1 || ams->st506_heads > 16 ||
+            ams->st506_secs < 1 || ams->st506_secs > 64) {
+            error_report("st506-heads must be 1 to 16, st506-secs 1 to 64");
+            exit(1);
+        }
+        dev = qdev_new(TYPE_HD63463);
+        for (n = 0; n < HD63463_DRIVES; n++) {
+            DriveInfo *di = drive_get(IF_IDE, 0, n);
+            BlockBackend *blk;
+            int64_t len;
+            char prop[8];
+
+            if (!di) {
+                continue;
+            }
+            blk = blk_by_legacy_dinfo(di);
+            len = blk_getlength(blk);
+            if (len <= 0) {
+                error_report("cannot get the size of ST506 disc %u", n);
+                exit(1);
+            }
+            snprintf(prop, sizeof(prop), "drive%u", n);
+            qdev_prop_set_drive(dev, prop, blk);
+            snprintf(prop, sizeof(prop), "cyls%u", n);
+            qdev_prop_set_uint32(dev, prop,
+                                 len / (ams->st506_heads * ams->st506_secs *
+                                        256));
+            snprintf(prop, sizeof(prop), "heads%u", n);
+            qdev_prop_set_uint32(dev, prop, ams->st506_heads);
+            snprintf(prop, sizeof(prop), "secs%u", n);
+            qdev_prop_set_uint32(dev, prop, ams->st506_secs);
+        }
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        ams->hdc = HD63463(dev);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           qdev_get_gpio_in(DEVICE(ams->ioc),
+                                            IOC_GPIO_IRQB(3)));
+    }
+
     /* Expansion cards: their IRQs are wired together */
     ams->podule_or = qdev_new(TYPE_OR_IRQ);
     qdev_prop_set_uint16(ams->podule_or, "num-lines", 4);
@@ -477,6 +541,14 @@ static void archimedes_set_scsi_rom(Object *obj, const char *value,
     ams->scsi_rom = g_strdup(value);
 }
 
+static void archimedes_instance_init(Object *obj)
+{
+    ArchimedesMachineState *ams = ARCHIMEDES_MACHINE(obj);
+
+    ams->st506_heads = 8;
+    ams->st506_secs = 32;
+}
+
 static void archimedes_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -496,6 +568,16 @@ static void archimedes_class_init(ObjectClass *oc, const void *data)
                                   archimedes_set_scsi_rom);
     object_class_property_set_description(oc, "scsi-rom",
         "ROM of an Acorn AKA31 SCSI card: fits the card in slot 0");
+    object_class_property_add_uint32_ptr(oc, "st506-heads",
+        offsetof(ArchimedesMachineState, st506_heads),
+        OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "st506-heads",
+        "Heads of the ST506 discs (default 8)");
+    object_class_property_add_uint32_ptr(oc, "st506-secs",
+        offsetof(ArchimedesMachineState, st506_secs),
+        OBJ_PROP_FLAG_READWRITE);
+    object_class_property_set_description(oc, "st506-secs",
+        "Sectors (256 bytes) a track of the ST506 discs (default 32)");
 }
 
 /* The BBC A3000: ARM2 at 8 MHz, up to 4 MB, one mini expansion slot */
@@ -545,12 +627,38 @@ static void a540_class_init(ObjectClass *oc, const void *data)
     amc->max_memcs = 4;
 }
 
+/*
+ * The R140: Acorn's RISC iX workstation on the A440 board. ARM2 at 8 MHz,
+ * 4 MB, the internal ST506 controller (HD63463), four expansion slots.
+ */
+static void r140_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+    ArchimedesMachineClass *amc = ARCHIMEDES_MACHINE_CLASS(oc);
+    static const char * const valid_cpu_types[] = {
+        ARM_CPU_TYPE_NAME("arm2"),
+        ARM_CPU_TYPE_NAME("arm3"),
+        NULL
+    };
+
+    mc->desc = "Acorn R140 (ARM2, ST506)";
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("arm2");
+    mc->valid_cpu_types = valid_cpu_types;
+    mc->default_ram_size = 4 * MiB;
+    amc->rom_name = "riscos200.rom";
+    amc->rom_max = 4 * MiB;
+    amc->podule_slots = 4;
+    amc->max_memcs = 1;
+    amc->st506 = true;
+}
+
 static const TypeInfo archimedes_types[] = {
     {
         .name = TYPE_ARCHIMEDES_MACHINE,
         .parent = TYPE_MACHINE,
         .abstract = true,
         .instance_size = sizeof(ArchimedesMachineState),
+        .instance_init = archimedes_instance_init,
         .class_size = sizeof(ArchimedesMachineClass),
         .class_init = archimedes_class_init,
     }, {
@@ -561,6 +669,10 @@ static const TypeInfo archimedes_types[] = {
         .name = MACHINE_TYPE_NAME("a540"),
         .parent = TYPE_ARCHIMEDES_MACHINE,
         .class_init = a540_class_init,
+    }, {
+        .name = MACHINE_TYPE_NAME("r140"),
+        .parent = TYPE_ARCHIMEDES_MACHINE,
+        .class_init = r140_class_init,
     },
 };
 

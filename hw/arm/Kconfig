@@ -226,6 +226,7 @@ config ACORN_ARCHIMEDES
     select OR_IRQ
     select WD33C93
     select I82586
+    select HD63463
 
 config COLLIE
     bool
