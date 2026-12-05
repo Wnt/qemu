@@ -319,7 +319,7 @@ def d_write_dir(img, node, parent_addr):
     if len(kids) > D_DIR_ENTRIES:
         die(f"'{node.name}' has more than {D_DIR_ENTRIES} objects")
     buf = bytearray(D_DIR_SIZE)
-    buf[0:5] = b"\0Nick"
+    buf[0:5] = b"\0Hugo"
     pos = 5
     for k in kids:
         length = D_DIR_SIZE if k.is_dir() else len(k.data)
@@ -336,7 +336,7 @@ def d_write_dir(img, node, parent_addr):
                                                                       b"\0")
     buf[t + 25:t + 35] = d_name(node.name)
     buf[D_DIR_SIZE - 6] = 0                     # end master sequence
-    buf[D_DIR_SIZE - 5:D_DIR_SIZE - 1] = b"Nick"
+    buf[D_DIR_SIZE - 5:D_DIR_SIZE - 1] = b"Hugo"
     buf[D_DIR_SIZE - 1] = d_check_byte(buf, len(kids))
     img[node.addr:node.addr + D_DIR_SIZE] = buf
     for k in kids:
