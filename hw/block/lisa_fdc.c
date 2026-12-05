@@ -127,6 +127,7 @@ static void floppy_unload(LisaFloppy *d)
     d->data = d->tags = d->track = NULL;
     d->inserted = false;
     d->track_cyl = -1;
+    d->track_dirty = false;
 }
 
 static bool floppy_load(LisaFloppy *d, Error **errp)
@@ -606,6 +607,10 @@ static void sony_command(LisaFDCState *s, LisaFloppy *d)
         floppy_flush_track(d);
         floppy_unload(d);
         d->motor = false;
+        /* the disk is out of the drive: let go of the image too */
+        if (d->blk && blk_is_inserted(d->blk)) {
+            blk_remove_bs(d->blk);
+        }
         break;
     case 0xc:   /* clear the disk switched signal */
         d->dskchg = false;
