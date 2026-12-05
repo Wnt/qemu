@@ -1,4 +1,4 @@
-Lisa Workshop 2.0 with BASIC-Plus on QEMU's Lisa 2/5 (68000, 1 MB, 720x364 black and white, 10 MB ProFile, 400K micro diskette)
+Lisa Workshop 2.0 with BASIC-Plus on QEMU's Lisa 2/5 (68000, 1 MB, 720x364 black and white, 5 MB ProFile, 400K micro diskette)
 
 Run ./run.sh (macOS 26+ arm64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64).
 The Lisa tests itself, starts from the ProFile and within a minute shows the Workshop's command line:

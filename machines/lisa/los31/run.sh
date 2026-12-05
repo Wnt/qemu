@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
 # Lisa Office System 3.1 on a Lisa 2/5 (lisa2): 68000, 1 MB RAM, 720x364 screen,
-# a 10 MB ProFile on the parallel port and a 400K micro diskette drive.
+# a 5 MB ProFile on the parallel port and a 400K micro diskette drive.
 cd "$(dirname "$0")" || exit 1
 case "$(uname -s)-$(uname -m)" in
 Darwin-arm64) q=bin/macos-arm64/qemu-system-m68k ;;
