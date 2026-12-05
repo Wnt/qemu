@@ -36,8 +36,20 @@
  * after MAME's flopimg.cpp (BSD-3-Clause), and what the ROM writes is
  * decoded back into the image.
  *
- * Images are AaruFormat images of Sony diskettes or DiskCopy 4.2 files (both
- * keep the tags), or raw 400 KB images.
+ * The Lisa 1's two Twiggy drives (DR1 the upper, DR2 the lower) are
+ * driven by I/O ROM 341-0138-F as the Lisa hardware manual (chapters 6 and
+ * 9) has it: PH0-PH3 drive a stepper that moves both heads on one
+ * carriage in steps of 1/8 track, and that clamps the disk as it comes
+ * over it and throws the disk out past the outer tracks; HDS and PH0 pick
+ * the sense line (calibration sensor, disk in place, eject button, write
+ * protect); MT0 and MT1 clock each drive's speed code in from PH0.  The
+ * spindle turns at the speed the code gives, and the ROM times it on the
+ * bottom side's track -1.  Its tracks are those of the Sony with track,
+ * sector, side and volume in their headers, in eight zones of 22 to 15
+ * sectors.
+ *
+ * Images are AaruFormat images of Sony or Twiggy diskettes or DiskCopy 4.2
+ * files (both keep the tags), or raw ones.
  */
 
 #include "qemu/osdep.h"
@@ -107,6 +119,112 @@ static uint32_t sony_track_nibbles(int cyl)
     return 60 * 1000000 / rpm[MIN(cyl / 16, 4)] / 16;
 }
 
+/*
+ * -------- the Twiggy geometry --------
+ *
+ * A Twiggy disk has 46 tracks on each side, in eight zones turned at eight
+ * speeds: 22 sectors on tracks 0-3 at 218.3 rpm down to 15 on tracks 42-45
+ * at 320.1 rpm, 851 sectors a side (the Lisa hardware manual, figure 6-11).
+ * The two heads are on one carriage, but the bottom one's tracks run the
+ * other way: where the top head is on track t, the bottom one is on track
+ * 45 - t.  The I/O ROM counts the carriage in steps of 1/8 track from its
+ * calibration point: the bottom head's track b is at step 16 + 8b, so step
+ * 8 is the bottom side's track -1, kept for timing the spindle.
+ */
+#define TW_TRACKS       46
+#define TW_SIDE         851
+#define TW_SECTORS      (2 * TW_SIDE)
+#define TW_STEP_TRACK0  16      /* bottom track 0, top track 45 */
+#define TW_STEP_CAL     13      /* the optical sensor sees the carriage */
+#define TW_STEP_EJECT   400     /* above this the disk is out of the clamp */
+#define TW_STEP_PARK    472     /* where the carriage waits for a disk */
+#define TW_STEP_MAX     520
+
+static const uint8_t tw_zone_track[8] = { 0, 4, 11, 17, 23, 29, 35, 42 };
+static const uint8_t tw_zone_code[8] = {
+    0xdc, 0xcc, 0xb8, 0xa4, 0x8e, 0x75, 0x59, 0x38
+};
+static const double tw_zone_rpm[8] = {
+    218.3, 228.7, 240.1, 252.7, 266.8, 282.5, 300.1, 320.1
+};
+
+static int twiggy_zone(int track)
+{
+    int z = 0;
+
+    for (int i = 1; i < 8; i++) {
+        if (track >= tw_zone_track[i]) {
+            z = i;
+        }
+    }
+    return z;
+}
+
+static int twiggy_sectors(int track)
+{
+    return 22 - twiggy_zone(track);
+}
+
+static int twiggy_first_sector(int track)
+{
+    int n = 0;
+
+    for (int t = 0; t < track; t++) {
+        n += twiggy_sectors(t);
+    }
+    return n;
+}
+
+/* nibbles in one turn at the zone's speed: 60 / rpm / 16 us */
+static uint32_t twiggy_track_nibbles(int track)
+{
+    return 60e6 / tw_zone_rpm[twiggy_zone(track)] / 16;
+}
+
+/* the drive's speed for a speed code: on the lines through the table */
+static double twiggy_rpm(uint8_t code)
+{
+    int z = 0;
+
+    while (z < 6 && code < tw_zone_code[z + 1]) {
+        z++;
+    }
+    return tw_zone_rpm[z] + (tw_zone_code[z] - code) *
+           (tw_zone_rpm[z + 1] - tw_zone_rpm[z]) /
+           (tw_zone_code[z] - tw_zone_code[z + 1]);
+}
+
+/*
+ * The sector of an image for sector @p of the disk (side 0's tracks 0-45,
+ * then side 1's, the order of DiskCopy 4.2 Twiggy images).  An AaruFormat
+ * image keeps the Lisa OS's block order: side 1's tracks 45 to 24, 22 to
+ * 0, and last 23, its spare track.
+ */
+static uint32_t twiggy_image_sector(LisaFloppy *d, uint32_t p)
+{
+    uint32_t n = TW_SIDE;
+    int track = 0;
+
+    if (!d->tagged || p < TW_SIDE) {
+        return p;
+    }
+    p -= TW_SIDE;
+    while (track < TW_TRACKS - 1 &&
+           p >= twiggy_first_sector(track + 1)) {
+        track++;
+    }
+    p -= twiggy_first_sector(track);
+    if (track == 23) {
+        return TW_SECTORS - twiggy_sectors(23) + p;
+    }
+    for (int t = TW_TRACKS - 1; t > track; t--) {
+        if (t != 23) {
+            n += twiggy_sectors(t);
+        }
+    }
+    return n + p;
+}
+
 /* -------- images -------- */
 
 static uint32_t dc42_checksum(const uint8_t *p, size_t len)
@@ -135,7 +253,7 @@ static bool floppy_load(LisaFloppy *d, Error **errp)
 {
     int64_t size;
     uint8_t h[DC42_HEADER];
-    uint32_t dsize, tsize;
+    uint32_t dsize, tsize, sectors;
     int tag_size;
 
     floppy_unload(d);
@@ -155,30 +273,32 @@ static bool floppy_load(LisaFloppy *d, Error **errp)
     d->wprot = !blk_is_writable(d->blk);
     d->track_cyl = -1;
 
+    sectors = d->type == LISA_DRIVE_TWIGGY ? TW_SECTORS : 800;
     tag_size = blk_sector_tag_size(d->blk);
     if (tag_size > 0) {
         /* an image that keeps each sector's tag beside it (AaruFormat) */
-        if (tag_size != TAG_SIZE || size != 409600) {
-            error_setg(errp, "lisa-fdc: the image is not a 400 KB Sony "
-                       "diskette with 12-byte tags");
+        if (tag_size != TAG_SIZE || size != sectors * SECTOR_SIZE) {
+            error_setg(errp, "lisa-fdc: the image is not a %s diskette with "
+                       "12-byte tags", d->type == LISA_DRIVE_TWIGGY ?
+                       "Twiggy" : "400 KB Sony");
             return false;
         }
         d->dc42 = false;
         d->tagged = true;
-        d->sectors = 800;
-        d->format = 0x02;
+        d->sectors = sectors;
+        d->format = d->type == LISA_DRIVE_TWIGGY ? 0x01 : 0x02;
         d->data = g_malloc(size);
         d->tags = g_malloc0(d->sectors * TAG_SIZE);
         d->tags_present = true;
-        if (blk_pread(d->blk, 0, size, d->data, 0) < 0) {
-            error_setg(errp, "lisa-fdc: cannot read the image");
-            floppy_unload(d);
-            return false;
-        }
         for (uint32_t i = 0; i < d->sectors; i++) {
-            if (blk_pread_sector_tag(d->blk, i, d->tags + i * TAG_SIZE,
+            uint32_t f = d->type == LISA_DRIVE_TWIGGY ?
+                         twiggy_image_sector(d, i) : i;
+
+            if (blk_pread(d->blk, (int64_t)f * SECTOR_SIZE, SECTOR_SIZE,
+                          d->data + i * SECTOR_SIZE, 0) < 0 ||
+                blk_pread_sector_tag(d->blk, f, d->tags + i * TAG_SIZE,
                                      BLOCK_SECTOR_TAG_SONY) < 0) {
-                error_setg(errp, "lisa-fdc: cannot read the tags");
+                error_setg(errp, "lisa-fdc: cannot read the image");
                 floppy_unload(d);
                 return false;
             }
@@ -187,11 +307,11 @@ static bool floppy_load(LisaFloppy *d, Error **errp)
         return true;
     }
 
-    if (size == 409600) {
+    if (size == sectors * SECTOR_SIZE) {
         /* a raw image: data only */
         d->dc42 = false;
-        d->sectors = 800;
-        d->format = 0x02;
+        d->sectors = sectors;
+        d->format = d->type == LISA_DRIVE_TWIGGY ? 0x01 : 0x02;
         d->data = g_malloc(size);
         d->tags = g_malloc0(d->sectors * TAG_SIZE);
         d->tags_present = false;
@@ -214,15 +334,16 @@ static bool floppy_load(LisaFloppy *d, Error **errp)
         DC42_HEADER + (int64_t)dsize + tsize > size ||
         dsize % SECTOR_SIZE) {
         error_setg(errp, "lisa-fdc: the image is neither a DiskCopy 4.2 "
-                   "image nor a raw 400 KB one");
+                   "image nor a raw one");
         return false;
     }
     d->dc42 = true;
     d->format = h[0x51];
     d->sectors = dsize / SECTOR_SIZE;
-    if (d->type == LISA_DRIVE_SONY && d->sectors != 800) {
-        error_setg(errp, "lisa-fdc: a Sony drive takes 400 KB disks, not "
-                   "%u sectors", d->sectors);
+    if (d->sectors != sectors) {
+        error_setg(errp, "lisa-fdc: a %s drive takes disks of %u sectors, "
+                   "not %u", d->type == LISA_DRIVE_TWIGGY ? "Twiggy" : "Sony",
+                   sectors, d->sectors);
         return false;
     }
     d->data = g_malloc(dsize);
@@ -242,23 +363,26 @@ static bool floppy_load(LisaFloppy *d, Error **errp)
 /* Write sectors back, and the DC42 checksums */
 static void floppy_save_sector(LisaFloppy *d, uint32_t lba)
 {
+    uint32_t f = d->type == LISA_DRIVE_TWIGGY ?
+                 twiggy_image_sector(d, lba) : lba;
+
     if (!d->blk || d->wprot) {
         return;
     }
     if (!d->dc42) {
-        blk_pwrite(d->blk, lba * SECTOR_SIZE, SECTOR_SIZE,
+        blk_pwrite(d->blk, (int64_t)f * SECTOR_SIZE, SECTOR_SIZE,
                    d->data + lba * SECTOR_SIZE, 0);
         if (d->tagged) {
-            blk_pwrite_sector_tag(d->blk, lba, d->tags + lba * TAG_SIZE,
+            blk_pwrite_sector_tag(d->blk, f, d->tags + lba * TAG_SIZE,
                                   BLOCK_SECTOR_TAG_SONY);
         }
         return;
     }
-    blk_pwrite(d->blk, DC42_HEADER + lba * SECTOR_SIZE, SECTOR_SIZE,
+    blk_pwrite(d->blk, DC42_HEADER + (int64_t)f * SECTOR_SIZE, SECTOR_SIZE,
                d->data + lba * SECTOR_SIZE, 0);
     if (d->tags_present) {
-        blk_pwrite(d->blk, DC42_HEADER + d->sectors * SECTOR_SIZE +
-                   lba * TAG_SIZE, TAG_SIZE, d->tags + lba * TAG_SIZE, 0);
+        blk_pwrite(d->blk, DC42_HEADER + (int64_t)d->sectors * SECTOR_SIZE +
+                   f * TAG_SIZE, TAG_SIZE, d->tags + lba * TAG_SIZE, 0);
     }
 }
 
@@ -285,6 +409,55 @@ static void floppy_save_checksums(LisaFloppy *d)
 static void track_put(uint8_t *t, uint32_t *pos, uint8_t v)
 {
     t[(*pos)++] = v;
+}
+
+/*
+ * The 12 tag and 512 data bytes of a sector, 6-and-2 encoded with three
+ * running checksums, as the Sony and Twiggy I/O ROMs read them
+ */
+static void gcr_put_data(uint8_t *t, uint32_t *pos, const uint8_t *tag,
+                         const uint8_t *data)
+{
+    uint8_t ca = 0, cb = 0, cc = 0;
+
+    for (int i = 0; i < 175; i++) {
+        uint8_t v[3];
+        uint8_t va, vb, vc;
+        uint16_t suma, sumb;
+
+        for (int k = 0; k < 3; k++) {
+            int b = 3 * i + k;
+
+            v[k] = b < TAG_SIZE ? tag[b] :
+                   b < TAG_SIZE + SECTOR_SIZE ? data[b - TAG_SIZE] : 0;
+        }
+        va = v[0];
+        vb = v[1];
+        vc = v[2];
+        cc = (cc << 1) | (cc >> 7);
+        suma = ca + va + (cc & 1);
+        ca = suma;
+        va ^= cc;
+        sumb = cb + vb + (suma >> 8);
+        cb = sumb;
+        vb ^= ca;
+        if (i != 174) {
+            cc = cc + vc + (sumb >> 8);
+        }
+        vc ^= cb;
+        track_put(t, pos, gcr6fw[((va >> 2) & 0x30) | ((vb >> 4) & 0x0c) |
+                                 ((vc >> 6) & 0x03)]);
+        track_put(t, pos, gcr6fw[va & 0x3f]);
+        track_put(t, pos, gcr6fw[vb & 0x3f]);
+        if (i != 174) {
+            track_put(t, pos, gcr6fw[vc & 0x3f]);
+        }
+    }
+    track_put(t, pos, gcr6fw[((ca >> 2) & 0x30) | ((cb >> 4) & 0x0c) |
+                             ((cc >> 6) & 0x03)]);
+    track_put(t, pos, gcr6fw[ca & 0x3f]);
+    track_put(t, pos, gcr6fw[cb & 0x3f]);
+    track_put(t, pos, gcr6fw[cc & 0x3f]);
 }
 
 /* Build the track under the head of a Sony drive from the image */
@@ -330,7 +503,6 @@ static void sony_build_track(LisaFloppy *d)
         uint8_t fmt = d->format & 0x3f;
         const uint8_t *tag = d->tags + lba * TAG_SIZE;
         const uint8_t *data = d->data + lba * SECTOR_SIZE;
-        uint8_t ca = 0, cb = 0, cc = 0;
 
         for (int i = 0; i < 6; i++) {
             track_put(d->track, &pos, 0xff);
@@ -354,47 +526,7 @@ static void sony_build_track(LisaFloppy *d)
         track_put(d->track, &pos, 0xaa);
         track_put(d->track, &pos, 0xad);
         track_put(d->track, &pos, gcr6fw[sec & 0x3f]);
-
-        for (int i = 0; i < 175; i++) {
-            uint8_t v[3];
-            uint8_t va, vb, vc;
-            uint16_t suma, sumb;
-
-            for (int k = 0; k < 3; k++) {
-                int b = 3 * i + k;
-
-                v[k] = b < TAG_SIZE ? tag[b] :
-                       b < TAG_SIZE + SECTOR_SIZE ? data[b - TAG_SIZE] : 0;
-            }
-            va = v[0];
-            vb = v[1];
-            vc = v[2];
-            cc = (cc << 1) | (cc >> 7);
-            suma = ca + va + (cc & 1);
-            ca = suma;
-            va ^= cc;
-            sumb = cb + vb + (suma >> 8);
-            cb = sumb;
-            vb ^= ca;
-            if (i != 174) {
-                cc = cc + vc + (sumb >> 8);
-            }
-            vc ^= cb;
-            track_put(d->track, &pos, gcr6fw[((va >> 2) & 0x30) |
-                                             ((vb >> 4) & 0x0c) |
-                                             ((vc >> 6) & 0x03)]);
-            track_put(d->track, &pos, gcr6fw[va & 0x3f]);
-            track_put(d->track, &pos, gcr6fw[vb & 0x3f]);
-            if (i != 174) {
-                track_put(d->track, &pos, gcr6fw[vc & 0x3f]);
-            }
-        }
-        track_put(d->track, &pos, gcr6fw[((ca >> 2) & 0x30) |
-                                         ((cb >> 4) & 0x0c) |
-                                         ((cc >> 6) & 0x03)]);
-        track_put(d->track, &pos, gcr6fw[ca & 0x3f]);
-        track_put(d->track, &pos, gcr6fw[cb & 0x3f]);
-        track_put(d->track, &pos, gcr6fw[cc & 0x3f]);
+        gcr_put_data(d->track, &pos, tag, data);
         track_put(d->track, &pos, 0xde);
         track_put(d->track, &pos, 0xaa);
         track_put(d->track, &pos, 0xff);
@@ -406,6 +538,50 @@ static void sony_build_track(LisaFloppy *d)
 static uint8_t track_nib(LisaFloppy *d, uint32_t pos)
 {
     return d->track[pos % d->track_len];
+}
+
+/*
+ * Decode a data field at nibble @q of the track into @buf (tag, then data):
+ * false if its checksums are wrong
+ */
+static bool gcr_get_data(LisaFloppy *d, uint32_t q, uint8_t *buf)
+{
+    uint8_t ca = 0, cb = 0, cc = 0;
+    uint8_t e0, e1, e2, e3;
+
+    for (int i = 0; i < 175; i++) {
+        uint8_t va, vb, vc;
+        uint16_t suma, sumb;
+
+        e0 = gcr6bw[track_nib(d, q++)];
+        e1 = gcr6bw[track_nib(d, q++)];
+        e2 = gcr6bw[track_nib(d, q++)];
+        e3 = i < 174 ? gcr6bw[track_nib(d, q++)] : 0;
+        va = ((e0 << 2) & 0xc0) | e1;
+        vb = ((e0 << 4) & 0xc0) | e2;
+        vc = ((e0 << 6) & 0xc0) | e3;
+        cc = (cc << 1) | (cc >> 7);
+        va ^= cc;
+        suma = ca + va + (cc & 1);
+        ca = suma;
+        vb ^= ca;
+        sumb = cb + vb + (suma >> 8);
+        cb = sumb;
+        vc ^= cb;
+        buf[3 * i] = va;
+        buf[3 * i + 1] = vb;
+        if (i != 174) {
+            cc = cc + vc + (sumb >> 8);
+            buf[3 * i + 2] = vc;
+        }
+    }
+    e0 = gcr6bw[track_nib(d, q)];
+    e1 = gcr6bw[track_nib(d, q + 1)];
+    e2 = gcr6bw[track_nib(d, q + 2)];
+    e3 = gcr6bw[track_nib(d, q + 3)];
+    return (((e0 << 2) & 0xc0) | e1) == ca &&
+           (((e0 << 4) & 0xc0) | e2) == cb &&
+           (((e0 << 6) & 0xc0) | e3) == cc;
 }
 
 /* Decode the sectors of a written track back into the image */
@@ -422,7 +598,6 @@ static void sony_decode_track(LisaFloppy *d)
     }
     for (uint32_t p = 0; p < len; p++) {
         uint8_t h[7], buf[TAG_SIZE + SECTOR_SIZE + 3];
-        uint8_t ca = 0, cb = 0, cc = 0;
         uint32_t q, lba;
         uint8_t tr, se, v2, v3;
         bool found = false;
@@ -455,44 +630,10 @@ static void sony_decode_track(LisaFloppy *d)
             continue;
         }
         q += 4;     /* the marks and the sector number */
-        for (int i = 0; i < 175; i++) {
-            uint8_t e0 = gcr6bw[track_nib(d, q++)];
-            uint8_t e1 = gcr6bw[track_nib(d, q++)];
-            uint8_t e2 = gcr6bw[track_nib(d, q++)];
-            uint8_t e3 = i < 174 ? gcr6bw[track_nib(d, q++)] : 0;
-            uint8_t va = ((e0 << 2) & 0xc0) | e1;
-            uint8_t vb = ((e0 << 4) & 0xc0) | e2;
-            uint8_t vc = ((e0 << 6) & 0xc0) | e3;
-            uint16_t suma, sumb;
-
-            cc = (cc << 1) | (cc >> 7);
-            va ^= cc;
-            suma = ca + va + (cc & 1);
-            ca = suma;
-            vb ^= ca;
-            sumb = cb + vb + (suma >> 8);
-            cb = sumb;
-            vc ^= cb;
-            buf[3 * i] = va;
-            buf[3 * i + 1] = vb;
-            if (i != 174) {
-                cc = cc + vc + (sumb >> 8);
-                buf[3 * i + 2] = vc;
-            }
-        }
-        {
-            uint8_t e0 = gcr6bw[track_nib(d, q)];
-            uint8_t e1 = gcr6bw[track_nib(d, q + 1)];
-            uint8_t e2 = gcr6bw[track_nib(d, q + 2)];
-            uint8_t e3 = gcr6bw[track_nib(d, q + 3)];
-
-            if ((((e0 << 2) & 0xc0) | e1) != ca ||
-                (((e0 << 4) & 0xc0) | e2) != cb ||
-                (((e0 << 6) & 0xc0) | e3) != cc) {
-                qemu_log_mask(LOG_GUEST_ERROR, "lisa-fdc: bad data checksum "
-                              "writing track %d sector %d\n", cyl, se);
-                continue;
-            }
+        if (!gcr_get_data(d, q, buf)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "lisa-fdc: bad data checksum "
+                          "writing track %d sector %d\n", cyl, se);
+            continue;
         }
         lba = sony_first_sector(cyl) + se;
         if (memcmp(d->tags + lba * TAG_SIZE, buf, TAG_SIZE) ||
@@ -510,10 +651,179 @@ static void sony_decode_track(LisaFloppy *d)
     }
 }
 
+/*
+ * The track under the head of @side of a Twiggy whose bottom head is on
+ * track @cyl: false off the disk
+ */
+static bool twiggy_track(int cyl, bool side, int *track)
+{
+    *track = side ? cyl : TW_TRACKS - 1 - cyl;
+    return *track >= 0 && *track < TW_TRACKS;
+}
+
+/*
+ * Build the track under the head of a Twiggy from the image, as the I/O
+ * ROM formats it: sectors in 2:1 interleave (0, n/2, 1, n/2 + 1...), ten
+ * A9 nibbles before sector 0, by which the ROM times a turn, headers of
+ * track, sector, side, volume (1, a Lisa disk) and their XOR.  The bottom
+ * side's track -1 has the A9 nibbles and a header nothing reads.
+ */
+static void twiggy_build_track(LisaFloppy *d)
+{
+    int track, ns;
+    bool on = twiggy_track(d->cyl, d->side, &track);
+    uint32_t len = twiggy_track_nibbles(MAX(0, MIN(track, TW_TRACKS - 1)));
+    uint32_t per, pos;
+    int order[22], half;
+
+    g_free(d->track);
+    d->track = g_malloc(len);
+    memset(d->track, 0xff, len);
+    d->track_len = len;
+    d->track_cyl = d->cyl;
+    d->track_side = d->side;
+    d->track_dirty = false;
+    if (!d->inserted) {
+        memset(d->track, 0, len);
+        return;
+    }
+    if (!on) {
+        if (d->side && track == -1) {
+            pos = 64;
+            for (int i = 0; i < 10; i++) {
+                track_put(d->track, &pos, 0xa9);
+            }
+            track_put(d->track, &pos, 0xd5);
+            track_put(d->track, &pos, 0xaa);
+            track_put(d->track, &pos, 0x96);
+            for (int i = 0; i < 5; i++) {
+                track_put(d->track, &pos, gcr6fw[0x3f]);
+            }
+        }
+        return;
+    }
+
+    ns = twiggy_sectors(track);
+    half = (ns + 1) / 2;
+    for (int i = 0; i < ns; i++) {
+        order[i] = (i & 1) ? half + i / 2 : i / 2;
+    }
+    per = (len - 64) / ns;
+    pos = 32;
+    for (int s = 0; s < ns; s++) {
+        uint32_t start = pos;
+        uint8_t sec = order[s];
+        uint32_t lba = d->side * TW_SIDE + twiggy_first_sector(track) + sec;
+
+        for (int i = 0; i < 6; i++) {
+            track_put(d->track, &pos, 0xff);
+        }
+        if (s == 0) {
+            for (int i = 0; i < 10; i++) {
+                track_put(d->track, &pos, 0xa9);
+            }
+        }
+        track_put(d->track, &pos, 0xd5);
+        track_put(d->track, &pos, 0xaa);
+        track_put(d->track, &pos, 0x96);
+        track_put(d->track, &pos, gcr6fw[track]);
+        track_put(d->track, &pos, gcr6fw[sec]);
+        track_put(d->track, &pos, gcr6fw[d->side]);
+        track_put(d->track, &pos, gcr6fw[1]);
+        track_put(d->track, &pos, gcr6fw[track ^ sec ^ d->side ^ 1]);
+        track_put(d->track, &pos, 0xde);
+        track_put(d->track, &pos, 0xaa);
+        track_put(d->track, &pos, 0xff);
+        for (int i = 0; i < 5; i++) {
+            track_put(d->track, &pos, 0xff);
+        }
+        track_put(d->track, &pos, 0xd5);
+        track_put(d->track, &pos, 0xaa);
+        track_put(d->track, &pos, 0xad);
+        track_put(d->track, &pos, gcr6fw[sec]);
+        gcr_put_data(d->track, &pos, d->tags + lba * TAG_SIZE,
+                     d->data + lba * SECTOR_SIZE);
+        track_put(d->track, &pos, 0xde);
+        track_put(d->track, &pos, 0xaa);
+        track_put(d->track, &pos, 0xff);
+        pos = start + per;
+    }
+}
+
+/* Decode the sectors of a written Twiggy track back into the image */
+static void twiggy_decode_track(LisaFloppy *d)
+{
+    int track, ns;
+    uint32_t len = d->track_len;
+    bool changed = false;
+
+    d->track_dirty = false;
+    if (!d->inserted || !d->track ||
+        !twiggy_track(d->track_cyl, d->track_side, &track)) {
+        return;
+    }
+    ns = twiggy_sectors(track);
+    for (uint32_t p = 0; p < len; p++) {
+        uint8_t h[7], buf[TAG_SIZE + SECTOR_SIZE + 3];
+        uint8_t tr, se, sd, vol;
+        uint32_t q, lba;
+        bool found = false;
+
+        if (track_nib(d, p) != 0xd5 || track_nib(d, p + 1) != 0xaa ||
+            track_nib(d, p + 2) != 0x96) {
+            continue;
+        }
+        for (int i = 0; i < 7; i++) {
+            h[i] = track_nib(d, p + 3 + i);
+        }
+        tr = gcr6bw[h[0]];
+        se = gcr6bw[h[1]];
+        sd = gcr6bw[h[2]];
+        vol = gcr6bw[h[3]];
+        if ((tr ^ se ^ sd ^ vol) != gcr6bw[h[4]] || h[5] != 0xde ||
+            h[6] != 0xaa || tr != track || sd != d->track_side || se >= ns) {
+            continue;
+        }
+        for (q = p + 10; q < p + 10 + 64; q++) {
+            if (track_nib(d, q) == 0xd5 && track_nib(d, q + 1) == 0xaa) {
+                if (track_nib(d, q + 2) == 0xad) {
+                    found = true;
+                }
+                break;
+            }
+        }
+        if (!found) {
+            continue;
+        }
+        if (!gcr_get_data(d, q + 4, buf)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "lisa-fdc: bad data checksum "
+                          "writing side %d track %d sector %d\n", sd, tr, se);
+            continue;
+        }
+        lba = sd * TW_SIDE + twiggy_first_sector(track) + se;
+        if (memcmp(d->tags + lba * TAG_SIZE, buf, TAG_SIZE) ||
+            memcmp(d->data + lba * SECTOR_SIZE, buf + TAG_SIZE,
+                   SECTOR_SIZE)) {
+            memcpy(d->tags + lba * TAG_SIZE, buf, TAG_SIZE);
+            memcpy(d->data + lba * SECTOR_SIZE, buf + TAG_SIZE, SECTOR_SIZE);
+            floppy_save_sector(d, lba);
+            changed = true;
+        }
+    }
+    if (changed) {
+        floppy_save_checksums(d);
+    }
+}
+
 static void floppy_flush_track(LisaFloppy *d)
 {
-    if (d->track_dirty && d->type == LISA_DRIVE_SONY) {
+    if (!d->track_dirty) {
+        return;
+    }
+    if (d->type == LISA_DRIVE_SONY) {
         sony_decode_track(d);
+    } else {
+        twiggy_decode_track(d);
     }
 }
 
@@ -529,17 +839,15 @@ static LisaFloppy *fdc_track(LisaFDCState *s)
     if (d->type == LISA_DRIVE_NONE) {
         return NULL;
     }
+    if (d->type == LISA_DRIVE_TWIGGY) {
+        d->side = s->hds;   /* the bottom head is side 1 */
+    }
     if (d->track_cyl != d->cyl || d->track_side != d->side || !d->track) {
         floppy_flush_track(d);
         if (d->type == LISA_DRIVE_SONY) {
             sony_build_track(d);
         } else {
-            /* Twiggy: not yet */
-            g_free(d->track);
-            d->track_len = 4096;
-            d->track = g_malloc0(d->track_len);
-            d->track_cyl = d->cyl;
-            d->track_side = d->side;
+            twiggy_build_track(d);
         }
     }
     return d;
@@ -657,6 +965,88 @@ static void sony_command(LisaFDCState *s, LisaFloppy *d)
     }
 }
 
+/* -------- the Twiggy drive -------- */
+
+/*
+ * Where the energized phases pull the stepper, in half steps (mod 8): one
+ * phase holds it on that phase, two neighbouring ones between them.  The
+ * I/O ROM steps the carriage with two phases on at a time and leaves it
+ * held by one, PH0 on a track (the Lisa hardware manual, 9.3.2).
+ */
+static const int8_t tw_phase_pull[16] = {
+    -1, 0, 2, 1, 4, -1, 3, -1, 6, 7, -1, -1, 5, -1, -1, -1,
+};
+
+/* Bring the spindle's turns up to the 6504's time */
+static void twiggy_spin(LisaFDCState *s, LisaFloppy *d)
+{
+    int64_t c = fdc_cycles(s);
+
+    if (d->motor) {
+        d->turns += (c - d->turns_cycles) * twiggy_rpm(d->speed) /
+                    (60.0 * FDC_HZ);
+    }
+    d->turns_cycles = c;
+}
+
+/* The nibble under the head, counted since the spindle first turned */
+static int64_t twiggy_head_pos(LisaFDCState *s, LisaFloppy *d)
+{
+    twiggy_spin(s, d);
+    return (int64_t)(d->turns * d->track_len);
+}
+
+static void twiggy_set_cyl(LisaFloppy *d)
+{
+    /* the bottom head's track, to the nearest one */
+    int h = d->hstep - 2 * TW_STEP_TRACK0 + 8;
+
+    d->cyl = h >= 0 ? h / 16 : -((15 - h) / 16);
+}
+
+static void twiggy_step(LisaFDCState *s, LisaFloppy *d)
+{
+    int pull = tw_phase_pull[s->phases & 15];
+    int old = d->hstep, delta;
+
+    if (pull < 0) {
+        return;
+    }
+    delta = (pull - d->hstep) & 7;
+    if (delta == 4) {
+        return;     /* pulled from straight across: it stays */
+    }
+    if (delta > 4) {
+        delta -= 8;
+    }
+    d->hstep = MAX(0, MIN(d->hstep + delta, 2 * TW_STEP_MAX));
+    twiggy_set_cyl(d);
+    if (old <= 2 * TW_STEP_EJECT && d->hstep > 2 * TW_STEP_EJECT &&
+        d->inserted) {
+        /* out of the clamp, the eject mechanism throws the disk out */
+        floppy_flush_track(d);
+        floppy_unload(d);
+        if (d->blk && blk_is_inserted(d->blk)) {
+            blk_remove_bs(d->blk);
+        }
+    }
+}
+
+/*
+ * HDS and PH0 pick what the sense line tells: the optical sensor at the
+ * calibration point, the disk in place, the eject button and the write
+ * protect slot (the Lisa hardware manual, 6.3.5).
+ */
+static bool twiggy_sense(LisaFDCState *s, LisaFloppy *d)
+{
+    bool ph0 = s->phases & 1;
+
+    if (s->hds) {
+        return ph0 && d->inserted;
+    }
+    return ph0 ? d->hstep <= 2 * TW_STEP_CAL : d->inserted && d->wprot;
+}
+
 static bool fdc_sense(LisaFDCState *s)
 {
     LisaFloppy *d = fdc_selected(s);
@@ -670,8 +1060,7 @@ static bool fdc_sense(LisaFDCState *s)
         trace_lisa_fdc_sense((s->phases & 7) | (s->hds ? 8 : 0), v, d->cyl);
         return v;
     }
-    /* Twiggy: write protect on the sense line; no disk yet */
-    return true;
+    return twiggy_sense(s, d);
 }
 
 /* -------- the data path -------- */
@@ -679,12 +1068,14 @@ static bool fdc_sense(LisaFDCState *s)
 static uint8_t fdc_read_data(LisaFDCState *s)
 {
     LisaFloppy *d = fdc_track(s);
-    int64_t pos = fdc_cycles(s) / NIBBLE_CYCLES;
+    int64_t pos;
     uint8_t v;
 
     if (!d || !d->inserted || !d->motor || !d->track) {
         return 0;
     }
+    pos = d->type == LISA_DRIVE_TWIGGY ? twiggy_head_pos(s, d) :
+          fdc_cycles(s) / NIBBLE_CYCLES;
     v = track_nib(d, pos);
     if (pos == s->last_read_pos) {
         /* already read: the next nibble is still coming in */
@@ -731,6 +1122,8 @@ static void fdc_set_latch(LisaFDCState *s, int n, bool v)
         d = fdc_selected(s);
         if (n == L_PH3 && v && d && d->type == LISA_DRIVE_SONY) {
             sony_command(s, d);
+        } else if (d && d->type == LISA_DRIVE_TWIGGY) {
+            twiggy_step(s, d);
         }
         break;
     case L_HDS:
@@ -742,7 +1135,7 @@ static void fdc_set_latch(LisaFDCState *s, int n, bool v)
             break;
         }
         if (d) {
-            d->side = v;
+            d->side = !v;
         }
         break;
     case L_Q6:
@@ -751,7 +1144,10 @@ static void fdc_set_latch(LisaFDCState *s, int n, bool v)
     case L_Q7:
         if (v && !s->q7) {
             /* writing starts under the head */
-            s->write_pos = fdc_cycles(s) / NIBBLE_CYCLES;
+            d = fdc_track(s);
+            s->write_pos = d && d->type == LISA_DRIVE_TWIGGY ?
+                           twiggy_head_pos(s, d) :
+                           fdc_cycles(s) / NIBBLE_CYCLES;
         }
         s->q7 = v;
         if (!v) {
@@ -761,8 +1157,20 @@ static void fdc_set_latch(LisaFDCState *s, int n, bool v)
             }
         }
         break;
+    case L_MT0:
     case L_MT1:
-        if (v) {
+        d = &s->drive[n - L_MT0];
+        if (d->type == LISA_DRIVE_TWIGGY) {
+            if (v) {
+                /*
+                 * MT0 and MT1 clock the speed code into each Twiggy, least
+                 * significant bit first, from PH0; it turns at once
+                 */
+                twiggy_spin(s, d);
+                d->speed = (d->speed >> 1) | ((s->phases & 1) << 7);
+                d->motor = true;
+            }
+        } else if (n == L_MT1 && v) {
             /* the speed byte comes in, most significant bit first */
             s->speed = (s->speed << 1) | (s->phases & 1);
         }
@@ -797,7 +1205,8 @@ static uint8_t fdc_io(LisaFDCState *s, uint16_t addr, bool write, uint8_t val)
         return 0xff;
     }
     if (s->q6) {
-        return fdc_sense(s) ? 0x80 : 0x00;
+        /* the state machine shifts the sense line into every bit */
+        return fdc_sense(s) ? 0xff : 0x00;
     }
     return fdc_read_data(s);
 }
@@ -1053,8 +1462,18 @@ static void lisa_fdc_reset_hold(Object *obj, ResetType type)
     m6502_reset(&s->cpu);
     timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SLICE_NS);
     for (int i = 0; i < LISA_FDC_DRIVES; i++) {
-        s->drive[i].motor = false;
-        s->drive[i].cyl = 0;
+        LisaFloppy *d = &s->drive[i];
+
+        d->motor = false;
+        d->cyl = 0;
+        d->speed = 0;
+        d->turns = 0;
+        d->turns_cycles = 0;
+        if (d->type == LISA_DRIVE_TWIGGY) {
+            /* a Twiggy's carriage waits above the clamp */
+            d->hstep = 2 * TW_STEP_PARK;
+            twiggy_set_cyl(d);
+        }
     }
 }
 

@@ -52,6 +52,12 @@ typedef struct LisaFloppy {
     bool motor;
     bool dskchg;            /* set when a disk was inserted */
 
+    /* a Twiggy: its head carriage, spindle speed and turning */
+    int hstep;              /* the carriage, in half steps of the stepper */
+    uint8_t speed;          /* the speed code shifted in */
+    double turns;           /* how far the spindle has turned... */
+    int64_t turns_cycles;   /* ...at this 6504 cycle */
+
     /* the track under the head, as nibbles */
     uint8_t *track;
     uint32_t track_len;
