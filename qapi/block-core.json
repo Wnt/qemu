@@ -3556,7 +3556,7 @@
 #     with 12-byte tags
 #
 # @apple-fileware: a Twiggy (FileWare) diskette (1702 sectors), with
-#     20-byte tags
+#     12-byte tags
 #
 # @priam-datatower: a Priam DataTower (142460 sectors), with 24-byte
 #     tags

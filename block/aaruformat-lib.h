@@ -101,7 +101,7 @@ int aaru_lib_read_subchannel(AaruLib *img, uint64_t lba, uint8_t *buf);
 
 /*
  * Apple disks keep a tag beside each sector's data: its size for the
- * AaruFormat MediaType @media_type (12 on a Sony diskette, 20 on a Twiggy,
+ * AaruFormat MediaType @media_type (12 on a Sony or Twiggy diskette, 20 on a
  * ProFile or Widget, 24 on a Priam), 0 if the media has none. The tag of
  * @lba, @length bytes: AARU_LIB_NOT_DUMPED if the image has no tags yet.
  */

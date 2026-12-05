@@ -201,8 +201,8 @@ uint32_t aaru_lib_sector_tag_size(uint32_t media_type)
     switch (media_type) {
     case AppleSonySS:
     case AppleSonyDS:
-        return 12;
     case AppleFileWare:
+        return 12;
     case AppleProfile:
     case AppleWidget:
         return 20;
