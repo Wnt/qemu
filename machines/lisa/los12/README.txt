@@ -1,7 +1,7 @@
 Lisa Office System 1.2 on QEMU's Lisa (the Lisa 1 of 1983: 68000, 1 MB, 720x364 black and white, 5 MB ProFile, two Twiggy 860K diskette drives)
 
 Run ./run.sh (macOS 26+ arm64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64).
-The Lisa tests itself, starts from the ProFile and within a minute shows the Office System desktop.
+The Lisa tests itself, starts from the ProFile and within a minute shows the Office System desktop. Preferences has the ProFile connected to the parallel port and starts up from it; pram.bin keeps that. Without pram.bin the Lisa still starts from the ProFile, but the Office System then saves the upper diskette drive as the startup disk, and the next start asks for a diskette: in Preferences, connect the ProFile under Device Connections, then choose it under Startup.
 Installed on the ProFile, from the Office System 1.2 diskettes, with the 1.0 tools: LisaWrite, LisaDraw, LisaGraph and LisaProject, version 1.0 - each with its stationery pad ("Paper") and its folder of examples - the Calculator, the Clock and the Empty Folders pad. LisaCalc, LisaList and LisaTerminal 1.0 are not included.
 To make a document, open a Paper pad: the Lisa tears off a new sheet; open that. File/Print > Save & Put Away closes it.
 The ProFile's window shows its icons one on top of another until View > Straighten up Icons; View > Alphabetical lists them.
