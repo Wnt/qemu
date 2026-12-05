@@ -36,6 +36,7 @@ struct LisaProfileState {
     bool lisa_reads;        /* the R/W line: the Lisa reads the bus */
 
     bool widget;            /* the Lisa 2/10's Widget */
+    bool tags_first;        /* a Widget whose system takes tags first */
     uint8_t command[16];
     int ncommand;
     uint32_t multi_block;   /* a Widget's next block to read or write */

@@ -25,16 +25,18 @@
  * XENIX among them) take its rising edge as an interrupt through CA1.
  *
  * The image is an AaruFormat one of an Apple ProFile or Widget (whose
- * sectors keep their 20-byte tags beside them), raw 532-byte blocks, tags
- * first, or a DiskCopy 4.2 file with 20-byte tags (as LisaEm makes them).
+ * sectors keep their 20-byte tags beside them), raw 532-byte blocks, data
+ * first, then the tag, or a DiskCopy 4.2 file with 20-byte tags (as LisaEm
+ * makes them).
  * A 5 MB ProFile has 9728 blocks, a 10 MB one 19456.
  *
  * With "widget" set it is the Lisa 2/10's internal Widget, as the Lisa OS
  * driver (PROFILEASM) and boot loader (LDPROF) drive it.  Its blocks go
- * over the wire data first, then the 20-byte header, and a raw image keeps
- * them in that order.  Besides the ProFile's 6-byte commands (high nibble
- * 0), its commands give their length in the low nibble of the first byte
- * and end with a check byte:
+ * over the wire data first, then the 20-byte header, also for the ProFile's
+ * 6-byte commands (high nibble 0); "tags-first" makes it the disk of a
+ * system that takes them tag first (see wire_tag_first()).  Its own
+ * commands give their length in the low nibble of the first byte and end
+ * with a check byte:
  * - $26 cmd count block(3): read (cmd 0) or write (cmd 1) up to 127
  *   blocks.  A read answers $22 for each block, giving 4 status bytes and
  *   the block; a write takes each block straight after the command or the
@@ -90,7 +92,7 @@ static int64_t profile_tag_offset(LisaProfileState *s, uint32_t block)
     if (s->dc42) {
         return DC42_HEADER + (int64_t)s->blocks * 512 + block * PROFILE_TAG;
     }
-    return (int64_t)block * PROFILE_BLOCK + (s->widget ? 512 : 0);
+    return (int64_t)block * PROFILE_BLOCK + 512;
 }
 
 static int64_t profile_data_offset(LisaProfileState *s, uint32_t block)
@@ -98,18 +100,7 @@ static int64_t profile_data_offset(LisaProfileState *s, uint32_t block)
     if (s->dc42) {
         return DC42_HEADER + (int64_t)block * 512;
     }
-    return (int64_t)block * PROFILE_BLOCK + (s->widget ? 0 : PROFILE_TAG);
-}
-
-/* Where the tag and the data go in the 532 bytes on the wire */
-static uint8_t *wire_tag(LisaProfileState *s, uint8_t *b)
-{
-    return s->widget ? b + 512 : b;
-}
-
-static uint8_t *wire_data(LisaProfileState *s, uint8_t *b)
-{
-    return s->widget ? b : b + PROFILE_TAG;
+    return (int64_t)block * PROFILE_BLOCK;
 }
 
 /*
@@ -151,6 +142,38 @@ static bool widget_cmd(LisaProfileState *s)
     return s->widget && (s->command[0] >> 4) != 0;
 }
 
+/*
+ * Where the tag and the data go in the 532 bytes on the wire.  A ProFile
+ * sends the 20-byte tag first, then the data.  A Widget keeps and sends the
+ * data first, then its 20-byte header, whichever commands it is given: the
+ * Lisa OS reads it with ProFile commands and takes it so.  A system made
+ * for the ProFile (UniPlus, XENIX) takes the first 20 bytes as its tag
+ * there too; with "tags-first" set the Widget is that system's disk, and
+ * the image keeps what it means as data and as a ProFile tag (converted to
+ * the Widget's header and back).  Images keep each block's data, then its
+ * tag.
+ */
+static bool wire_tag_first(LisaProfileState *s)
+{
+    return !s->widget || (s->tags_first && !widget_cmd(s));
+}
+
+static uint8_t *wire_tag(LisaProfileState *s, uint8_t *b)
+{
+    return wire_tag_first(s) ? b : b + 512;
+}
+
+static uint8_t *wire_data(LisaProfileState *s, uint8_t *b)
+{
+    return wire_tag_first(s) ? b + PROFILE_TAG : b;
+}
+
+static BlockSectorTagFormat wire_tag_format(LisaProfileState *s)
+{
+    return wire_tag_first(s) ? BLOCK_SECTOR_TAG_PROFILE :
+                               BLOCK_SECTOR_TAG_WIDGET;
+}
+
 /* The bytes a command takes: a Widget's give their length, then a check */
 static int profile_cmd_len(LisaProfileState *s)
 {
@@ -162,7 +185,8 @@ static int profile_tagged_read(LisaProfileState *s, uint32_t block,
                                uint8_t *b)
 {
     if (blk_pread(s->blk, (int64_t)block * 512, 512, wire_data(s, b), 0) < 0 ||
-        blk_pread_sector_tag(s->blk, block, wire_tag(s, b)) < 0) {
+        blk_pread_sector_tag(s->blk, block, wire_tag(s, b),
+                             wire_tag_format(s)) < 0) {
         return -1;
     }
     return 0;
@@ -172,7 +196,8 @@ static int profile_tagged_write(LisaProfileState *s, uint32_t block,
                                 uint8_t *b)
 {
     if (blk_pwrite(s->blk, (int64_t)block * 512, 512, wire_data(s, b), 0) < 0 ||
-        blk_pwrite_sector_tag(s->blk, block, wire_tag(s, b)) < 0) {
+        blk_pwrite_sector_tag(s->blk, block, wire_tag(s, b),
+                              wire_tag_format(s)) < 0) {
         return -1;
     }
     return 0;
@@ -183,7 +208,7 @@ static void profile_read(LisaProfileState *s, uint32_t block)
     uint8_t *b = s->buf + 4;
 
     memset(s->buf, 0, 4);
-    trace_lisa_profile_read(block);
+    trace_lisa_profile_read(block, s->command[0]);
     if (block == 0xffffff) {
         profile_spare_table(s, b);
     } else if (s->tagged && block < s->blocks) {
@@ -207,7 +232,7 @@ static void profile_write(LisaProfileState *s, uint32_t block)
 {
     uint8_t *b = s->buf + 4;
 
-    trace_lisa_profile_write(block);
+    trace_lisa_profile_write(block, s->command[0]);
     if (block >= s->blocks || !blk_is_writable(s->blk) ||
         (s->tagged && profile_tagged_write(s, block, b) < 0) ||
         (!s->tagged &&
@@ -545,6 +570,7 @@ static const Property lisa_profile_properties[] = {
     DEFINE_PROP_DRIVE("drive", LisaProfileState, blk),
     /* the Lisa 2/10's internal Widget, not a ProFile */
     DEFINE_PROP_BOOL("widget", LisaProfileState, widget, false),
+    DEFINE_PROP_BOOL("tags-first", LisaProfileState, tags_first, false),
 };
 
 static void lisa_profile_class_init(ObjectClass *oc, const void *data)

@@ -132,5 +132,5 @@ lisa_fdc_error(uint8_t err, uint8_t track, uint8_t sector) "error 0x%02x at trac
 lisa_profile_bsy(int busy) "busy %d"
 lisa_profile_reply(uint8_t r) "reply 0x%02x"
 lisa_profile_answer(uint8_t a) "answer 0x%02x"
-lisa_profile_read(uint32_t block) "read block 0x%06x"
-lisa_profile_write(uint32_t block) "write block 0x%06x"
+lisa_profile_read(uint32_t block, uint8_t cmd) "read block 0x%06x, command 0x%02x"
+lisa_profile_write(uint32_t block, uint8_t cmd) "write block 0x%06x, command 0x%02x"
