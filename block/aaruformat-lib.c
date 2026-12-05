@@ -213,14 +213,30 @@ uint32_t aaru_lib_sector_tag_size(uint32_t media_type)
     }
 }
 
-static int32_t sector_tag_type(uint32_t length)
+/*
+ * The tag type the image keeps for its media: the library converts a tag
+ * asked for in another type, and a Widget's 20-byte headers are laid out
+ * unlike a ProFile's 20-byte tags, so the type follows the media, not the
+ * size.
+ */
+static int32_t sector_tag_type(AaruLib *img, uint32_t length)
 {
-    switch (length) {
-    case 12:
+    const aaruformat_context *ctx = (const aaruformat_context *)img;
+
+    if (length != aaru_lib_sector_tag_size(ctx->image_info.MediaType)) {
+        return -1;
+    }
+
+    switch (ctx->image_info.MediaType) {
+    case AppleSonySS:
+    case AppleSonyDS:
+    case AppleFileWare:
         return kSectorTagAppleSony;
-    case 20:
+    case AppleProfile:
         return kSectorTagAppleProfile;
-    case 24:
+    case AppleWidget:
+        return kSectorTagAppleWidget;
+    case PriamDataTower:
         return kSectorTagPriamDataTower;
     default:
         return -1;
@@ -230,7 +246,7 @@ static int32_t sector_tag_type(uint32_t length)
 int aaru_lib_read_sector_tag(AaruLib *img, uint64_t lba, uint8_t *buf,
                              uint32_t length)
 {
-    int32_t type = sector_tag_type(length);
+    int32_t type = sector_tag_type(img, length);
     uint32_t got = length;
     int32_t ret;
 
@@ -250,7 +266,7 @@ int aaru_lib_read_sector_tag(AaruLib *img, uint64_t lba, uint8_t *buf,
 int aaru_lib_write_sector_tag(AaruLib *img, uint64_t lba, const uint8_t *buf,
                               uint32_t length)
 {
-    int32_t type = sector_tag_type(length);
+    int32_t type = sector_tag_type(img, length);
 
     if (type < 0) {
         return AARU_LIB_ERROR;

@@ -1,6 +1,6 @@
 [wrap-git]
 url = https://github.com/aaru-dps/libaaruformat.git
-# v1.0.0-beta4.1, with Apple sector tags kept in the media's own format
-revision = 86243584bf005ed386d7a8b496e6223a03ed99e9
+# v1.0.0-beta4.3 (Widget sector headers in their own format)
+revision = 1bc26a520ef6738320818ac14e3be044f9322a3b
 clone-recursive = true
 method = cmake
