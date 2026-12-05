@@ -72,6 +72,7 @@ static void m68k_restore_state_to_opc(CPUState *cs,
     int cc_op = data[1];
 
     cpu->env.pc = data[0];
+    cpu->env.insn_ir = data[2];
     if (cc_op != CC_OP_DYNAMIC) {
         cpu->env.cc_op = cc_op;
     }
@@ -748,6 +749,7 @@ static const TCGCPUOps m68k_tcg_ops = {
     .cpu_exec_reset = cpu_reset,
     .do_interrupt = m68k_cpu_do_interrupt,
     .do_transaction_failed = m68k_cpu_transaction_failed,
+    .do_unaligned_access = m68k_cpu_do_unaligned_access,
 #endif /* !CONFIG_USER_ONLY */
 };
 

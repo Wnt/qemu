@@ -1,4 +1,5 @@
 DEF_HELPER_1(bitrev, i32, i32)
+DEF_HELPER_1(addr_error_fetch, noreturn, env)
 DEF_HELPER_1(ff1, i32, i32)
 DEF_HELPER_FLAGS_2(sats, TCG_CALL_NO_RWG_SE, i32, i32, i32)
 DEF_HELPER_4(divuw, void, env, int, i32, int)
