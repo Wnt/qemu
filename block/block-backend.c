@@ -2352,7 +2352,8 @@ int coroutine_fn blk_co_sector_tag_size(BlockBackend *blk)
 }
 
 int coroutine_fn blk_co_pread_sector_tag(BlockBackend *blk, int64_t sector,
-                                         uint8_t *tag)
+                                         uint8_t *tag,
+                                         BlockSectorTagFormat format)
 {
     BlockDriverState *bs = blk_bs(blk);
     IO_CODE();
@@ -2362,11 +2363,12 @@ int coroutine_fn blk_co_pread_sector_tag(BlockBackend *blk, int64_t sector,
         return -ENOMEDIUM;
     }
 
-    return bdrv_co_rw_sector_tag(bs, sector, tag, false);
+    return bdrv_co_rw_sector_tag(bs, sector, tag, format, false);
 }
 
 int coroutine_fn blk_co_pwrite_sector_tag(BlockBackend *blk, int64_t sector,
-                                          const uint8_t *tag)
+                                          const uint8_t *tag,
+                                          BlockSectorTagFormat format)
 {
     BlockDriverState *bs = blk_bs(blk);
     IO_CODE();
@@ -2379,7 +2381,7 @@ int coroutine_fn blk_co_pwrite_sector_tag(BlockBackend *blk, int64_t sector,
         return -EPERM;
     }
 
-    return bdrv_co_rw_sector_tag(bs, sector, (uint8_t *)tag, true);
+    return bdrv_co_rw_sector_tag(bs, sector, (uint8_t *)tag, format, true);
 }
 
 bool coroutine_fn blk_co_is_available(BlockBackend *blk)

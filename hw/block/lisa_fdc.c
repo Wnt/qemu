@@ -176,7 +176,8 @@ static bool floppy_load(LisaFloppy *d, Error **errp)
             return false;
         }
         for (uint32_t i = 0; i < d->sectors; i++) {
-            if (blk_pread_sector_tag(d->blk, i, d->tags + i * TAG_SIZE) < 0) {
+            if (blk_pread_sector_tag(d->blk, i, d->tags + i * TAG_SIZE,
+                                     BLOCK_SECTOR_TAG_SONY) < 0) {
                 error_setg(errp, "lisa-fdc: cannot read the tags");
                 floppy_unload(d);
                 return false;
@@ -248,7 +249,8 @@ static void floppy_save_sector(LisaFloppy *d, uint32_t lba)
         blk_pwrite(d->blk, lba * SECTOR_SIZE, SECTOR_SIZE,
                    d->data + lba * SECTOR_SIZE, 0);
         if (d->tagged) {
-            blk_pwrite_sector_tag(d->blk, lba, d->tags + lba * TAG_SIZE);
+            blk_pwrite_sector_tag(d->blk, lba, d->tags + lba * TAG_SIZE,
+                                  BLOCK_SECTOR_TAG_SONY);
         }
         return;
     }

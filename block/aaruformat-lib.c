@@ -219,10 +219,29 @@ uint32_t aaru_lib_sector_tag_size(uint32_t media_type)
  * unlike a ProFile's 20-byte tags, so the type follows the media, not the
  * size.
  */
-static int32_t sector_tag_type(AaruLib *img, uint32_t length)
+static int32_t sector_tag_type(AaruLib *img, uint32_t length, int format)
 {
     const aaruformat_context *ctx = (const aaruformat_context *)img;
+    static const struct {
+        int32_t type;
+        uint32_t size;
+    } formats[] = {
+        [AARU_LIB_TAG_SONY] = { kSectorTagAppleSony, 12 },
+        [AARU_LIB_TAG_PROFILE] = { kSectorTagAppleProfile, 20 },
+        [AARU_LIB_TAG_WIDGET] = { kSectorTagAppleWidget, 20 },
+        [AARU_LIB_TAG_PRIAM] = { kSectorTagPriamDataTower, 24 },
+    };
 
+    if (!aaru_lib_sector_tag_size(ctx->image_info.MediaType)) {
+        return -1;
+    }
+    if (format != AARU_LIB_TAG_NATIVE) {
+        if (format < AARU_LIB_TAG_SONY || format > AARU_LIB_TAG_PRIAM ||
+            length != formats[format].size) {
+            return -1;
+        }
+        return formats[format].type;
+    }
     if (length != aaru_lib_sector_tag_size(ctx->image_info.MediaType)) {
         return -1;
     }
@@ -244,9 +263,9 @@ static int32_t sector_tag_type(AaruLib *img, uint32_t length)
 }
 
 int aaru_lib_read_sector_tag(AaruLib *img, uint64_t lba, uint8_t *buf,
-                             uint32_t length)
+                             uint32_t length, int format)
 {
-    int32_t type = sector_tag_type(img, length);
+    int32_t type = sector_tag_type(img, length, format);
     uint32_t got = length;
     int32_t ret;
 
@@ -264,9 +283,9 @@ int aaru_lib_read_sector_tag(AaruLib *img, uint64_t lba, uint8_t *buf,
 }
 
 int aaru_lib_write_sector_tag(AaruLib *img, uint64_t lba, const uint8_t *buf,
-                              uint32_t length)
+                              uint32_t length, int format)
 {
-    int32_t type = sector_tag_type(img, length);
+    int32_t type = sector_tag_type(img, length, format);
 
     if (type < 0) {
         return AARU_LIB_ERROR;

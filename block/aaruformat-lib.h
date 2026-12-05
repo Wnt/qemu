@@ -103,13 +103,21 @@ int aaru_lib_read_subchannel(AaruLib *img, uint64_t lba, uint8_t *buf);
  * Apple disks keep a tag beside each sector's data: its size for the
  * AaruFormat MediaType @media_type (12 on a Sony or Twiggy diskette, 20 on a
  * ProFile or Widget, 24 on a Priam), 0 if the media has none. The tag of
- * @lba, @length bytes: AARU_LIB_NOT_DUMPED if the image has no tags yet.
+ * @lba, @length bytes, in @format (AARU_LIB_TAG_*: the media's own, or one
+ * the library converts it to and from): AARU_LIB_NOT_DUMPED if the image
+ * has no tags yet.
  */
+#define AARU_LIB_TAG_NATIVE     0
+#define AARU_LIB_TAG_SONY       1
+#define AARU_LIB_TAG_PROFILE    2
+#define AARU_LIB_TAG_WIDGET     3
+#define AARU_LIB_TAG_PRIAM      4
+
 uint32_t aaru_lib_sector_tag_size(uint32_t media_type);
 int aaru_lib_read_sector_tag(AaruLib *img, uint64_t lba, uint8_t *buf,
-                             uint32_t length);
+                             uint32_t length, int format);
 int aaru_lib_write_sector_tag(AaruLib *img, uint64_t lba, const uint8_t *buf,
-                              uint32_t length);
+                              uint32_t length, int format);
 
 int aaru_lib_write_sector(AaruLib *img, uint64_t lba, const uint8_t *buf,
                           uint32_t length);

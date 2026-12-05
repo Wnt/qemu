@@ -205,6 +205,8 @@ typedef struct AaruFormatIO {
     uint64_t count;
     uint8_t *buf;
     uint8_t *subchannel;
+    int tag_format;         /* AARU_LIB_TAG_* */
+    uint32_t tag_length;
 } AaruFormatIO;
 
 /* Puts the 2048 bytes of user data of a CD or DVD sector in @out */
@@ -324,7 +326,10 @@ static int aaruformat_raw_worker(void *opaque)
     return 0;
 }
 
-/* io->buf: the tag of sector io->sector; io->count: 1 to write it */
+/*
+ * io->buf: the tag of sector io->sector, io->tag_length bytes in
+ * io->tag_format; io->count: 1 to write it
+ */
 static int aaruformat_tag_worker(void *opaque)
 {
     AaruFormatIO *io = opaque;
@@ -333,12 +338,14 @@ static int aaruformat_tag_worker(void *opaque)
 
     if (io->count) {
         return aaru_lib_write_sector_tag(s->ctx, io->sector, io->buf,
-                                         s->tag_size) < 0 ? -EIO : 0;
+                                         io->tag_length,
+                                         io->tag_format) < 0 ? -EIO : 0;
     }
 
-    ret = aaru_lib_read_sector_tag(s->ctx, io->sector, io->buf, s->tag_size);
+    ret = aaru_lib_read_sector_tag(s->ctx, io->sector, io->buf,
+                                   io->tag_length, io->tag_format);
     if (ret == AARU_LIB_NOT_DUMPED) {
-        memset(io->buf, 0, s->tag_size);
+        memset(io->buf, 0, io->tag_length);
         return 0;
     }
     return ret < 0 ? -EIO : 0;
@@ -1065,19 +1072,38 @@ static int aaruformat_get_sector_tag_size(BlockDriverState *bs)
 
 static int coroutine_fn GRAPH_RDLOCK
 aaruformat_co_rw_sector_tag(BlockDriverState *bs, int64_t sector,
-                            uint8_t *tag, bool write)
+                            uint8_t *tag, BlockSectorTagFormat format,
+                            bool write)
 {
+    static const struct {
+        int format;
+        uint32_t length;
+    } formats[] = {
+        [BLOCK_SECTOR_TAG_SONY] = { AARU_LIB_TAG_SONY, 12 },
+        [BLOCK_SECTOR_TAG_PROFILE] = { AARU_LIB_TAG_PROFILE, 20 },
+        [BLOCK_SECTOR_TAG_WIDGET] = { AARU_LIB_TAG_WIDGET, 20 },
+        [BLOCK_SECTOR_TAG_PRIAM] = { AARU_LIB_TAG_PRIAM, 24 },
+    };
     BDRVAaruFormatState *s = bs->opaque;
     AaruFormatIO io = {
         .s = s,
         .sector = sector,
         .count = write,
         .buf = tag,
+        .tag_format = AARU_LIB_TAG_NATIVE,
+        .tag_length = s->tag_size,
     };
     int ret;
 
     if (!s->tag_size) {
         return -ENOTSUP;
+    }
+    if (format != BLOCK_SECTOR_TAG_NATIVE) {
+        if (format >= ARRAY_SIZE(formats) || !formats[format].length) {
+            return -EINVAL;
+        }
+        io.tag_format = formats[format].format;
+        io.tag_length = formats[format].length;
     }
     if (sector < 0 || sector >= s->sectors) {
         return -EINVAL;
