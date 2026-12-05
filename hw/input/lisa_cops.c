@@ -42,8 +42,6 @@
 
 /* ns between two bytes to the CPU */
 #define COPS_BYTE_NS        (300 * SCALE_US)
-/* ns to wait for the CPU to read a byte before sending the next anyway */
-#define COPS_ACK_TIMEOUT_NS (50 * SCALE_MS)
 
 #define CODE_RESET          0x80
 #define CODE_POWER          0xfb
@@ -160,18 +158,21 @@ static void cops_send_next(LisaCopsState *s)
     s->qcount--;
     s->presenting = true;
     trace_lisa_cops_send(s->out);
-    /* positive edge: the VIA latches port A */
+    /*
+     * positive edge: the VIA latches port A.  The byte stays there until
+     * the CPU reads it (CA2, the handshake, goes to the COPS's SI): the
+     * boot ROM holds the keyboard in reset and waits 1.7 s before it reads
+     * the $80 and the keyboard id.
+     */
     via6522_set_ca1(s->via, 0);
     via6522_set_ca1(s->via, 1);
-    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-              COPS_ACK_TIMEOUT_NS);
 }
 
 static void cops_timer(void *opaque)
 {
     LisaCopsState *s = opaque;
 
-    /* either the gap after a byte, or a byte the CPU never read */
+    /* the gap after a byte */
     cops_send_next(s);
 }
 
