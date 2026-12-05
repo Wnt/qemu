@@ -14,7 +14,7 @@ Diskettes: the drive takes 400K DiskCopy 4.2 images (.dc42, .image) or raw 409,6
 Turn the Lisa off: type sync twice, then press its power button: system_powerdown in the terminal. UNIX syncs, the Lisa turns off and QEMU exits. quit in the terminal stops QEMU at once, like pulling the plug: run fsck at the next start.
 The boot program is serialized to one Lisa: vidstate.rom holds that Lisa's serial number. Keep it, or the boot program stops with "Sorry, but this is not the right computer".
 Click in the QEMU window to grab the mouse; Ctrl-Alt-G (Ctrl-Option-G on a Mac) lets it go.
-The hard disk is widget.aif, an AaruFormat image (https://github.com/aaru-dps/Aaru) that keeps the 20-byte header the Lisa writes beside every block; Aaru and other AaruFormat tools open it.
+The hard disk is widget.aif, an AaruFormat image (https://github.com/aaru-dps/Aaru) that keeps each block's 512 bytes of data and its 20-byte tag; UniPlus sends ProFile tags, which the image keeps as the Widget's headers. Aaru and other AaruFormat tools open it.
 Extra QEMU options are passed through, e.g. ./run.sh -display vnc=127.0.0.1:1.
 ROMs: boot ROM H (341-0175-h, 341-0176-h), I/O ROM 88 (341-0281-d) and the video state ROM (vidstate.rom, with a serial number set) are Apple's.
 macOS: if the binary is blocked, run xattr -cr . in this folder.

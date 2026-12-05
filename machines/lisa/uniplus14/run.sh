@@ -17,6 +17,8 @@ esac
 # not the right computer". QEMU finds all of them in this folder.
 # pram.bin holds the parameter memory (what the battery keeps). widget.aif is the
 # internal Widget, an AaruFormat image that keeps the 20-byte header of every block.
+# UniPlus drives the Widget as a ProFile, which sends each block's tag first:
+# tags-first keeps UniPlus's data and tag in their places in the image.
 # Serial A (/dev/tty0) is not connected; Serial B (/dev/tty1, a login at 9600 baud) is
 # a terminal in the QEMU window (View menu).
 # Notes: machines/lisa in the QEMU source.
@@ -29,6 +31,7 @@ exec "$q" \
 	-icount shift=11,align=off,sleep=on \
 	-global lisa-fdc.pram=pram.bin \
 	-drive file=widget.aif,if=ide,format=aaruformat \
+	-global lisa-profile.tags-first=on \
 	-drive if=floppy \
 	-serial null -serial vc \
 	-monitor stdio \

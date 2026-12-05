@@ -3,11 +3,10 @@
 # Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
 """Turn a raw ProFile or Widget image (532-byte blocks) into a BLU image.
 
-QEMU's lisa-profile device keeps a raw image's blocks as they go over the
-wire: a ProFile's tag (20 bytes) first, then its 512 bytes of data; a
-Widget's data first, then the tag. A Basic Lisa Utility (BLU) image starts
-with the drive's description block, then has every block data first, tag
-after. Aaru converts BLU to AaruFormat with the tags:
+QEMU's lisa-profile device keeps a raw image's blocks data first (512
+bytes), then the tag (20 bytes), for a ProFile and a Widget alike. A Basic
+Lisa Utility (BLU) image starts with the drive's description block, then has
+every block in that order. Aaru converts BLU to AaruFormat with the tags:
 
     raw2blu.py profile.img profile.blu
     aaru image convert profile.blu profile.aif
@@ -21,7 +20,6 @@ import argparse
 import sys
 
 BLOCK = 532
-TAG = 20
 
 
 def header(blocks, widget):
@@ -45,7 +43,7 @@ def header(blocks, widget):
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--widget", action="store_true",
-                   help="the image is a Widget's (data first)")
+                   help="the image is a Widget's")
     p.add_argument("raw")
     p.add_argument("blu")
     a = p.parse_args()
@@ -58,12 +56,7 @@ def main():
 
     with open(a.blu, "wb") as out:
         out.write(header(blocks, a.widget))
-        for i in range(blocks):
-            b = raw[i * BLOCK:(i + 1) * BLOCK]
-            if a.widget:
-                out.write(b)
-            else:
-                out.write(b[TAG:] + b[:TAG])
+        out.write(raw)
 
 
 if __name__ == "__main__":

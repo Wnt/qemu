@@ -7,6 +7,7 @@ bin\windows-x86_64\qemu-system-m68k.exe ^
  -icount shift=11,align=off,sleep=on ^
  -global lisa-fdc.pram=pram.bin ^
  -drive file=widget.aif,if=ide,format=aaruformat ^
+ -global lisa-profile.tags-first=on ^
  -drive if=floppy ^
  -serial null -serial vc ^
  -monitor stdio ^
