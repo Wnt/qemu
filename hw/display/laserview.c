@@ -15,11 +15,17 @@
  *   649h               bit 7: video on
  *   A48h, 4649h        written, meaning unknown; kept
  *
- * The screen is a QEMU console of its own, as the card had its own
- * monitor; the VGA keeps the text console. Xlvp puts the window where
- * the fifth field of its Xconfig display string says (a to e: A0000 to
- * E0000). The default, A0000, covers the VGA's memory, and the window
- * stays on if Xlvp quits without its vt_close: use e.
+ * The card had a monitor of its own. With shared=on (the default) its
+ * screen takes the VGA's window (the first graphic console) while its
+ * video is on: Xlvp turns the video on while its VT is active, and off
+ * when it quits or another VT comes up. shared=off: a console of its own,
+ * a second monitor.
+ *
+ * Xlvp puts the window where the fifth field of its Xconfig display
+ * string says (a to e: A0000 to E0000). The default, A0000, covers the
+ * VGA's memory, and the window stays on if Xlvp quits without its
+ * vt_close: use e. The INTERACTIVE UNIX kd driver maps only the VGA's
+ * memory until E0000-EFFFF is in kdvmemtab (/etc/conf/pack.d/kd/space.c).
  */
 
 #include "qemu/osdep.h"
@@ -57,6 +63,10 @@ struct LaserViewState {
     MemoryRegion part[4];
     LaserViewPort ports[12];
     uint16_t iobase;
+    bool shared;
+    bool showing;        /* shared: the LaserView is in the VGA's window */
+    const GraphicHwOps *vga_ops;
+    void *vga_hw;
     bool full_update;
     uint8_t bank[4];     /* 248h + n * 4000h */
     uint8_t ctl[4];      /* 249h + n * 4000h */
@@ -229,6 +239,106 @@ static const GraphicHwOps lv_ops = {
     .gfx_update = lv_update_display,
 };
 
+/* shared=on: the VGA's console calls these, and the VGA's own when off. */
+static bool lv_shared_on(LaserViewState *s)
+{
+    bool on = s->video & 0x80;
+
+    if (on != s->showing) {
+        s->showing = on;
+        s->full_update = true;
+        if (!on && s->vga_ops->invalidate) {
+            s->vga_ops->invalidate(s->vga_hw);   /* resize, redraw */
+        }
+    }
+    return on;
+}
+
+static int lv_shared_get_flags(void *opaque)
+{
+    LaserViewState *s = opaque;
+
+    return s->vga_ops->get_flags ? s->vga_ops->get_flags(s->vga_hw) : 0;
+}
+
+static void lv_shared_invalidate(void *opaque)
+{
+    LaserViewState *s = opaque;
+
+    s->full_update = true;
+    if (s->vga_ops->invalidate) {
+        s->vga_ops->invalidate(s->vga_hw);
+    }
+}
+
+static bool lv_shared_update(void *opaque)
+{
+    LaserViewState *s = opaque;
+
+    if (lv_shared_on(s)) {
+        return lv_update_display(s);
+    }
+    return s->vga_ops->gfx_update ? s->vga_ops->gfx_update(s->vga_hw) : true;
+}
+
+static void lv_shared_text_update(void *opaque, uint32_t *text)
+{
+    LaserViewState *s = opaque;
+
+    if (!lv_shared_on(s) && s->vga_ops->text_update) {
+        s->vga_ops->text_update(s->vga_hw, text);
+    }
+}
+
+static void lv_shared_ui_info(void *opaque, uint32_t head, QemuUIInfo *info)
+{
+    LaserViewState *s = opaque;
+
+    if (s->vga_ops->ui_info) {
+        s->vga_ops->ui_info(s->vga_hw, head, info);
+    }
+}
+
+static void lv_shared_gl_block(void *opaque, bool block)
+{
+    LaserViewState *s = opaque;
+
+    if (s->vga_ops->gl_block) {
+        s->vga_ops->gl_block(s->vga_hw, block);
+    }
+}
+
+static bool lv_shared_cursor_state(void *opaque, QemuCursorState *cs)
+{
+    LaserViewState *s = opaque;
+
+    return !s->showing && s->vga_ops->cursor_state &&
+           s->vga_ops->cursor_state(s->vga_hw, cs);
+}
+
+static const GraphicHwOps lv_shared_ops = {
+    .get_flags = lv_shared_get_flags,
+    .invalidate = lv_shared_invalidate,
+    .gfx_update = lv_shared_update,
+    .text_update = lv_shared_text_update,
+    .ui_info = lv_shared_ui_info,
+    .gl_block = lv_shared_gl_block,
+    .cursor_state = lv_shared_cursor_state,
+};
+
+static QemuConsole *lv_vga_console(void)
+{
+    QemuConsole *con;
+    int i;
+
+    for (i = 0; (con = qemu_console_lookup_by_index(i)); i++) {
+        if (qemu_console_is_graphic(con)) {
+            return con;
+        }
+    }
+    return NULL;
+}
+
 static void lv_reset(DeviceState *dev)
 {
     LaserViewState *s = LASERVIEW(dev);
@@ -281,8 +391,15 @@ static void lv_realize(DeviceState *dev, Error **errp)
         memory_region_add_subregion(isa_address_space_io(isa), p->port,
                                     &p->mr);
     }
-    s->con = qemu_graphic_console_create(dev, 0, &lv_ops, s);
-    qemu_console_resize(s->con, LV_WIDTH, LV_HEIGHT);
+    s->con = s->shared ? lv_vga_console() : NULL;
+    if (s->con) {
+        /* The VGA, made before this card, keeps its console: take turns. */
+        qemu_graphic_console_get_hwops(s->con, &s->vga_ops, &s->vga_hw);
+        qemu_graphic_console_set_hwops(s->con, &lv_shared_ops, s);
+    } else {
+        s->con = qemu_graphic_console_create(dev, 0, &lv_ops, s);
+        qemu_console_resize(s->con, LV_WIDTH, LV_HEIGHT);
+    }
     s->full_update = true;
 }
 
@@ -292,6 +409,7 @@ static int lv_post_load(void *opaque, int version_id)
 
     lv_update_window(s);
     s->full_update = true;
+    s->showing = !(s->video & 0x80);   /* shared: switch at the next update */
     return 0;
 }
 
@@ -310,6 +428,7 @@ static const VMStateDescription lv_vmstate = {
 
 static const Property lv_properties[] = {
     DEFINE_PROP_UINT16("iobase", LaserViewState, iobase, 0x248),
+    DEFINE_PROP_BOOL("shared", LaserViewState, shared, true),
 };
 
 static void lv_class_init(ObjectClass *klass, const void *data)
