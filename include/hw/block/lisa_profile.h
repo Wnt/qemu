@@ -1,5 +1,5 @@
 /*
- * Apple ProFile hard disk, on a Lisa parallel port
+ * Apple ProFile and Widget hard disks, on a Lisa parallel port
  *
  * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  *
@@ -34,8 +34,11 @@ struct LisaProfileState {
     bool cmd;               /* CMD asserted */
     bool lisa_reads;        /* the R/W line: the Lisa reads the bus */
 
-    uint8_t command[6];
+    bool widget;            /* the Lisa 2/10's Widget */
+    uint8_t command[16];
     int ncommand;
+    uint32_t multi_block;   /* a Widget's next block to read or write */
+    int multi_left;
     uint8_t buf[4 + PROFILE_BLOCK];
     int pos, len;
     QEMUTimer *timer;

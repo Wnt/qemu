@@ -27,6 +27,21 @@
  * The image is raw 532-byte blocks, tags first, or a DiskCopy 4.2 file
  * with 20-byte tags (as LisaEm makes them).  A 5 MB ProFile has 9728
  * blocks, a 10 MB one 19456.
+ *
+ * With "widget" set it is the Lisa 2/10's internal Widget, as the Lisa OS
+ * driver (PROFILEASM) and boot loader (LDPROF) drive it.  Its blocks go
+ * over the wire data first, then the 20-byte header, and a raw image keeps
+ * them in that order.  Besides the ProFile's 6-byte commands (high nibble
+ * 0), its commands give their length in the low nibble of the first byte
+ * and end with a check byte:
+ * - $26 cmd count block(3): read (cmd 0) or write (cmd 1) up to 127
+ *   blocks.  A read answers $22 for each block, giving 4 status bytes and
+ *   the block; a write takes each block straight after the command or the
+ *   last block, answers $23 for each, then $27 and 4 status bytes.
+ * - $12 $0D: the spare table, answered $0F, then 4 status bytes and 512
+ *   bytes; the driver checks the interleave in it.
+ * - $13 $01 $05: the controller's state, answered $03 and 4 bytes.
+ * The Lisa answers $69 when it is done with the drive.
  */
 
 #include "qemu/osdep.h"
@@ -55,6 +70,7 @@ enum {
     P_RECEIVE,      /* taking a block to write */
     P_SEND,         /* giving status and data */
     P_WAIT,         /* busy, then next_state */
+    P_WDONE,        /* a Widget's blocks are all written: answer $27 */
 };
 
 static void profile_set_busy(LisaProfileState *s, bool busy)
@@ -73,7 +89,7 @@ static int64_t profile_tag_offset(LisaProfileState *s, uint32_t block)
     if (s->dc42) {
         return DC42_HEADER + (int64_t)s->blocks * 512 + block * PROFILE_TAG;
     }
-    return (int64_t)block * PROFILE_BLOCK;
+    return (int64_t)block * PROFILE_BLOCK + (s->widget ? 512 : 0);
 }
 
 static int64_t profile_data_offset(LisaProfileState *s, uint32_t block)
@@ -81,16 +97,34 @@ static int64_t profile_data_offset(LisaProfileState *s, uint32_t block)
     if (s->dc42) {
         return DC42_HEADER + (int64_t)block * 512;
     }
-    return (int64_t)block * PROFILE_BLOCK + PROFILE_TAG;
+    return (int64_t)block * PROFILE_BLOCK + (s->widget ? 0 : PROFILE_TAG);
 }
 
-/* The description of the drive, in block $FFFFFF */
+/* Where the tag and the data go in the 532 bytes on the wire */
+static uint8_t *wire_tag(LisaProfileState *s, uint8_t *b)
+{
+    return s->widget ? b + 512 : b;
+}
+
+static uint8_t *wire_data(LisaProfileState *s, uint8_t *b)
+{
+    return s->widget ? b : b + PROFILE_TAG;
+}
+
+/*
+ * The description of the drive, in block $FFFFFF, from the first byte on
+ * the wire: the Lisa OS takes byte 14 (non-zero for a Widget) and the size
+ * in bytes 18-20.
+ */
 static void profile_spare_table(LisaProfileState *s, uint8_t *b)
 {
     memset(b, 0, PROFILE_BLOCK);
-    b += PROFILE_TAG;
-    memcpy(b, "PROFILE      ", 13);
-    b[15] = s->blocks > 9728 ? 0x10 : 0x00;     /* 10 MB or 5 MB */
+    memcpy(b, s->widget ? "Widget-10    " : "PROFILE      ", 13);
+    if (s->widget) {
+        b[14] = 0x01;                           /* the device: a Widget */
+    } else {
+        b[15] = s->blocks > 9728 ? 0x10 : 0x00; /* 10 MB or 5 MB */
+    }
     b[16] = 0x03;                               /* firmware revision */
     b[17] = 0x98;
     b[18] = s->blocks >> 16;
@@ -109,9 +143,20 @@ static uint32_t profile_block(LisaProfileState *s)
     return (s->command[1] << 16) | (s->command[2] << 8) | s->command[3];
 }
 
-static void profile_read(LisaProfileState *s)
+/* A Widget command: its class in the high nibble of its first byte */
+static bool widget_cmd(LisaProfileState *s)
 {
-    uint32_t block = profile_block(s);
+    return s->widget && (s->command[0] >> 4) != 0;
+}
+
+/* The bytes a command takes: a Widget's give their length, then a check */
+static int profile_cmd_len(LisaProfileState *s)
+{
+    return widget_cmd(s) ? (s->command[0] & 15) + 1 : 6;
+}
+
+static void profile_read(LisaProfileState *s, uint32_t block)
+{
     uint8_t *b = s->buf + 4;
 
     memset(s->buf, 0, 4);
@@ -120,9 +165,9 @@ static void profile_read(LisaProfileState *s)
         profile_spare_table(s, b);
     } else if (block >= s->blocks ||
                blk_pread(s->blk, profile_tag_offset(s, block), PROFILE_TAG,
-                         b, 0) < 0 ||
+                         wire_tag(s, b), 0) < 0 ||
                blk_pread(s->blk, profile_data_offset(s, block), 512,
-                         b + PROFILE_TAG, 0) < 0) {
+                         wire_data(s, b), 0) < 0) {
         memset(b, 0, PROFILE_BLOCK);
         s->buf[0] = 0x04;       /* unrecoverable read error */
     }
@@ -130,17 +175,16 @@ static void profile_read(LisaProfileState *s)
     s->len = 4 + PROFILE_BLOCK;
 }
 
-static void profile_write(LisaProfileState *s)
+static void profile_write(LisaProfileState *s, uint32_t block)
 {
-    uint32_t block = profile_block(s);
     uint8_t *b = s->buf + 4;
 
     trace_lisa_profile_write(block);
     if (block >= s->blocks || !blk_is_writable(s->blk) ||
         blk_pwrite(s->blk, profile_tag_offset(s, block), PROFILE_TAG,
-                   b, 0) < 0 ||
+                   wire_tag(s, b), 0) < 0 ||
         blk_pwrite(s->blk, profile_data_offset(s, block), 512,
-                   b + PROFILE_TAG, 0) < 0) {
+                   wire_data(s, b), 0) < 0) {
         memset(s->buf, 0, 4);
         s->buf[0] = 0x04;
     } else {
@@ -148,6 +192,37 @@ static void profile_write(LisaProfileState *s)
     }
     s->pos = 0;
     s->len = 4;
+}
+
+/* The Widget's spare table: the driver checks its interleave map */
+static void widget_spare_table(LisaProfileState *s)
+{
+    uint8_t *b = s->buf + 4;
+
+    memset(s->buf, 0, sizeof(s->buf));
+    b[9] = 0x01;                        /* soft interleave in use */
+    b[454] = 0x00;                      /* the interleave map */
+    b[455] = 0x0c;
+    b[456] = 0x05;
+    b[457] = 0x11;
+    s->pos = 0;
+    s->len = 4 + 512;
+}
+
+/* A Widget command is complete */
+static void widget_command_done(LisaProfileState *s)
+{
+    if (s->command[0] == 0x26) {
+        s->multi_block = (s->command[3] << 16) | (s->command[4] << 8) |
+                         s->command[5];
+        s->multi_left = MAX(s->command[2], 1);
+        if (s->command[1] == 1) {
+            /* the first block to write follows at once */
+            s->state = P_RECEIVE;
+            s->pos = 0;
+            s->len = PROFILE_BLOCK;
+        }
+    }
 }
 
 /* -------- the handshake -------- */
@@ -171,6 +246,18 @@ static uint8_t profile_reply_for(LisaProfileState *s, int state)
 {
     switch (state) {
     case P_COMMAND:
+        if (widget_cmd(s)) {
+            switch (s->command[0]) {
+            case 0x26:
+                return 0x22;    /* a read: here comes the first block */
+            case 0x12:
+                return 0x0f;    /* the spare table */
+            case 0x13:
+                return 0x03;    /* the controller's state */
+            default:
+                return 0x01;
+            }
+        }
         switch (s->command[0]) {
         case 1:
             return 0x03;
@@ -180,7 +267,18 @@ static uint8_t profile_reply_for(LisaProfileState *s, int state)
             return 0x02;
         }
     case P_RECEIVE:
+        if (widget_cmd(s)) {
+            return 0x23;        /* a block to write is in */
+        }
         return 0x06;
+    case P_WDONE:
+        return 0x27;
+    case P_SEND:
+        if (widget_cmd(s) && s->command[0] == 0x26 && s->command[1] == 0 &&
+            s->multi_left > 0) {
+            return 0x22;        /* the next block of a read */
+        }
+        return 0x01;
     default:
         return 0x01;
     }
@@ -213,23 +311,58 @@ void lisa_profile_control(LisaProfileState *s, bool cmd_low, bool lisa_reads,
             case 0x01:
                 s->ncommand = 0;
                 memset(s->command, 0, sizeof(s->command));
+                s->multi_left = 0;
                 s->next_state = P_COMMAND;
                 break;
             case 0x02:
-                profile_read(s);
+                profile_read(s, profile_block(s));
                 s->next_state = P_SEND;
                 delay = SEEK_NS;
                 break;
             case 0x03:
+                if (widget_cmd(s)) {
+                    /* the controller's state: all well */
+                    memset(s->buf, 0, 4);
+                    s->pos = 0;
+                    s->len = 4;
+                    s->next_state = P_SEND;
+                    break;
+                }
+                /* fall through */
             case 0x04:
                 s->pos = 0;
                 s->len = PROFILE_BLOCK;
                 s->next_state = P_RECEIVE;
                 break;
             case 0x06:
-                profile_write(s);
+                profile_write(s, profile_block(s));
                 s->next_state = P_SEND;
                 delay = SEEK_NS;
+                break;
+            case 0x0f:
+                widget_spare_table(s);
+                s->next_state = P_SEND;
+                delay = SEEK_NS;
+                break;
+            case 0x22:
+                profile_read(s, s->multi_block++);
+                s->multi_left--;
+                s->next_state = P_SEND;
+                delay = SEEK_NS;
+                break;
+            case 0x23:
+                profile_write(s, s->multi_block++);
+                s->multi_left--;
+                s->pos = 0;
+                s->len = PROFILE_BLOCK;
+                s->next_state = s->multi_left > 0 ? P_RECEIVE : P_WDONE;
+                delay = SEEK_NS;
+                break;
+            case 0x27:
+                memset(s->buf, 0, 4);
+                s->pos = 0;
+                s->len = 4;
+                s->next_state = P_SEND;
                 break;
             }
         }
@@ -246,8 +379,12 @@ void lisa_profile_strobe(LisaProfileState *s, uint8_t bus)
 {
     switch (s->state) {
     case P_COMMAND:
-        if (s->ncommand < 6) {
+        if (s->ncommand < sizeof(s->command)) {
             s->command[s->ncommand++] = bus;
+        }
+        if (s->widget && s->ncommand == profile_cmd_len(s) &&
+            widget_cmd(s)) {
+            widget_command_done(s);
         }
         break;
     case P_RECEIVE:
@@ -340,15 +477,17 @@ static void lisa_profile_init(Object *obj)
 
 static const VMStateDescription vmstate_lisa_profile = {
     .name = "lisa-profile",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_INT32(state, LisaProfileState),
         VMSTATE_BOOL(busy, LisaProfileState),
         VMSTATE_UINT8(reply, LisaProfileState),
         VMSTATE_BOOL(cmd, LisaProfileState),
         VMSTATE_BOOL(lisa_reads, LisaProfileState),
-        VMSTATE_UINT8_ARRAY(command, LisaProfileState, 6),
+        VMSTATE_UINT8_ARRAY(command, LisaProfileState, 16),
+        VMSTATE_UINT32(multi_block, LisaProfileState),
+        VMSTATE_INT32(multi_left, LisaProfileState),
         VMSTATE_INT32(ncommand, LisaProfileState),
         VMSTATE_UINT8_ARRAY(buf, LisaProfileState, 4 + PROFILE_BLOCK),
         VMSTATE_INT32(pos, LisaProfileState),
@@ -361,6 +500,8 @@ static const VMStateDescription vmstate_lisa_profile = {
 
 static const Property lisa_profile_properties[] = {
     DEFINE_PROP_DRIVE("drive", LisaProfileState, blk),
+    /* the Lisa 2/10's internal Widget, not a ProFile */
+    DEFINE_PROP_BOOL("widget", LisaProfileState, widget, false),
 };
 
 static void lisa_profile_class_init(ObjectClass *oc, const void *data)
