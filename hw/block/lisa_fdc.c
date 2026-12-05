@@ -763,6 +763,86 @@ static uint8_t fdc_io(LisaFDCState *s, uint16_t addr, bool write, uint8_t val)
     return fdc_read_data(s);
 }
 
+/*
+ * The Lisa 2/10's I/O board (I/O ROM 88) has an IWM in place of the latches
+ * at $400: its eight state lines at $800-$80F (CA0-CA2, LSTRB, ENABLE,
+ * SELECT, Q6, Q7, each with an off and an on address), and after them
+ * latches for the speed counter, the side (the Sony's SEL), the 68000's
+ * memory, DSKDIAG and FDIR, and the speed itself at $820.  The IWM's
+ * registers come out on any read: data with Q6 and Q7 low, status (the
+ * sense line, ENABLE and the mode) with Q6 high, the write handshake with
+ * Q7 high, always ready here; a write with both high sets the mode while
+ * the drive is off, or else is a nibble to write.
+ */
+static void iwm_update_sel(LisaFDCState *s)
+{
+    s->sel = !s->iwm_enable ? 0 : s->iwm_select ? 2 : 1;
+}
+
+static uint8_t fdc_iwm_io(LisaFDCState *s, uint16_t addr, bool write,
+                          uint8_t val)
+{
+    bool on = addr & 1;
+
+    if (addr < 0x810) {
+        switch ((addr >> 1) & 7) {
+        case 0 ... 3:   /* CA0-CA2, LSTRB: the Sony's phases */
+            fdc_set_latch(s, L_PH0 + ((addr >> 1) & 3), on);
+            break;
+        case 4:
+            s->iwm_enable = on;
+            iwm_update_sel(s);
+            break;
+        case 5:
+            s->iwm_select = on;
+            iwm_update_sel(s);
+            break;
+        case 6:
+            fdc_set_latch(s, L_Q6, on);
+            break;
+        case 7:
+            fdc_set_latch(s, L_Q7, on);
+            break;
+        }
+        if (write) {
+            if (s->q6 && s->q7) {
+                if (s->iwm_enable) {
+                    fdc_write_data(s, val);
+                } else {
+                    s->iwm_mode = val & 0x1f;
+                }
+            }
+            return 0;
+        }
+        if (s->q7) {
+            return 0xff;    /* ready for the next nibble, no underrun */
+        }
+        if (s->q6) {
+            return (fdc_sense(s) ? 0x80 : 0) | (s->iwm_enable ? 0x20 : 0) |
+                   s->iwm_mode;
+        }
+        return s->iwm_enable ? fdc_read_data(s) : 0xff;
+    }
+    if (addr == 0x820) {
+        if (write) {
+            s->speed = val;     /* the PWM's value: higher is slower */
+        }
+        return 0;
+    }
+    switch (addr & 0x1e) {
+    case 0x1a:  /* side select: the Sony's SEL */
+        s->hds = on;
+        break;
+    case 0x1c:
+        fdc_set_latch(s, L_DIAG, on);
+        break;
+    case 0x1e:
+        fdc_set_latch(s, L_FDIR, on);
+        break;
+    }
+    return 0;
+}
+
 /* -------- the 6504 -------- */
 
 static uint8_t fdc_cpu_read(void *opaque, uint16_t addr)
@@ -775,6 +855,10 @@ static uint8_t fdc_cpu_read(void *opaque, uint16_t addr)
     }
     if (addr >= 0x1000) {
         return s->rom[addr & 0xfff];
+    }
+    if (s->iwm) {
+        return addr >= 0x800 && addr < 0x840 ?
+               fdc_iwm_io(s, addr, false, 0) : 0xff;
     }
     if (addr < 0x420) {
         return fdc_io(s, addr, false, 0);
@@ -821,6 +905,10 @@ static void fdc_cpu_write(void *opaque, uint16_t addr, uint8_t val)
             trace_lisa_fdc_error(val, s->ram[5], s->ram[4]);
         }
         ram_store(s, addr, val);
+    } else if (s->iwm) {
+        if (addr >= 0x800 && addr < 0x840) {
+            fdc_iwm_io(s, addr, true, val);
+        }
     } else if (addr < 0x420) {
         fdc_io(s, addr, true, val);
     }
@@ -1042,6 +1130,9 @@ static const VMStateDescription vmstate_lisa_fdc = {
         VMSTATE_BOOL(q7, LisaFDCState),
         VMSTATE_UINT8(sel, LisaFDCState),
         VMSTATE_UINT8(speed, LisaFDCState),
+        VMSTATE_BOOL(iwm_enable, LisaFDCState),
+        VMSTATE_BOOL(iwm_select, LisaFDCState),
+        VMSTATE_UINT8(iwm_mode, LisaFDCState),
         VMSTATE_INT64(last_read_pos, LisaFDCState),
         VMSTATE_INT64(write_pos, LisaFDCState),
         VMSTATE_TIMER_PTR(timer, LisaFDCState),
@@ -1051,6 +1142,8 @@ static const VMStateDescription vmstate_lisa_fdc = {
 
 static const Property lisa_fdc_properties[] = {
     DEFINE_PROP_STRING("rom", LisaFDCState, romfile),
+    /* the Lisa 2/10's board: an IWM drives the Sony */
+    DEFINE_PROP_BOOL("iwm", LisaFDCState, iwm, false),
     /* a 64-byte file for the parameter memory, made when first written */
     DEFINE_PROP_STRING("pram", LisaFDCState, pramfile),
     DEFINE_PROP_UINT32("drive0-type", LisaFDCState, drive[0].type,

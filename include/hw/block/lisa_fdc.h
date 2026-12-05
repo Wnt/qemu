@@ -85,6 +85,11 @@ struct LisaFDCState {
     uint8_t sel;            /* DR1 | DR2 << 1 */
     uint8_t speed;          /* the Sony motor speed, shifted in on MT1 */
 
+    /* the Lisa 2/10's IWM */
+    bool iwm;
+    bool iwm_enable, iwm_select;
+    uint8_t iwm_mode;
+
     /* the data path */
     int64_t last_read_pos;
     int64_t write_pos;
