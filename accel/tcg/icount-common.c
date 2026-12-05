@@ -2,6 +2,7 @@
  * QEMU System Emulator
  *
  * Copyright (c) 2003-2008 Fabrice Bellard
+ * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -45,8 +46,12 @@
  * is TCG-specific, and does not need to be built for other accels.
  */
 static bool icount_sleep = true;
-/* Arbitrarily pick 1MIPS as the minimum allowable speed.  */
-#define MAX_ICOUNT_SHIFT 10
+/*
+ * The slowest allowed speed: 2^11 ns per instruction, about 0.5 MIPS, as fast
+ * as a 5 MHz 68000 such as the Apple Lisa's, whose ROMs time the hardware
+ * with loops of instructions.
+ */
+#define MAX_ICOUNT_SHIFT 11
 
 bool icount_align_option;
 
