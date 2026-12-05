@@ -1,0 +1,9 @@
+# runtime artifacts: never commit disks, firmware, logs or sockets
+logs/
+*.log
+*.sock
+nvram.bin
+hd0.raw
+*.iso
+fw/
+bin/
