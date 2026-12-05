@@ -13,6 +13,7 @@ Diskettes: the drive takes 400K DiskCopy 4.2 images (.dc42, .image) or raw 409,6
 Turn the Lisa off from the Workshop: Q (Quit), Y, then P (Power_off). The Lisa turns off and QEMU exits. The power button (system_powerdown in the terminal) does nothing at the Workshop's command line. quit in the terminal stops QEMU at once, like pulling the plug.
 The clock shows a year in the 1980s or 1990s: the Lisa's clock counts years from 1980 to 1995 only.
 Click in the QEMU window to grab the mouse; Ctrl-Alt-G (Ctrl-Option-G on a Mac) lets it go.
+The hard disk is widget.aif, an AaruFormat image (https://github.com/aaru-dps/Aaru) that keeps the 20-byte tag the Lisa writes beside every block; Aaru and other AaruFormat tools open it.
 Extra QEMU options are passed through, e.g. ./run.sh -display vnc=127.0.0.1:1.
 ROMs: boot ROM H (341-0175-h, 341-0176-h), I/O ROM 88 (341-0281-d) and the video state ROM (vidstate.rom) are Apple's.
 macOS: if the binary is blocked, run xattr -cr . in this folder.

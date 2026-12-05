@@ -10,6 +10,7 @@ The tools were copied for this Lisa's serial number, which is in vidstate.rom: k
 Diskettes: the drive takes 400K DiskCopy 4.2 images (.dc42, .image) or raw 409,600-byte images. In the terminal: change floppy0 mydisk.dc42 puts one in. Take it out from the Lisa, with Housekeeping > Eject Micro Diskette, and put the next one in only after it is out (info block in the terminal shows floppy0 with no file). The Lisa writes to the image, so use copies.
 Turn the Lisa off with its power button: type system_powerdown in the terminal. The Lisa puts everything away, turns off and QEMU exits. quit in the terminal stops QEMU at once, like pulling the plug: the Lisa then checks the ProFile at the next start.
 Click in the QEMU window to grab the mouse; Ctrl-Alt-G (Ctrl-Option-G on a Mac) lets it go.
+The hard disk is profile.aif, an AaruFormat image (https://github.com/aaru-dps/Aaru) that keeps the 20-byte tag the Lisa writes beside every block; Aaru and other AaruFormat tools open it.
 Extra QEMU options are passed through, e.g. ./run.sh -display vnc=127.0.0.1:1.
 ROMs: boot ROM H (341-0175-h, 341-0176-h), I/O ROM A8 (341-0290-b) and the video state ROM (vidstate.rom) are Apple's.
 macOS: if the binary is blocked, run xattr -cr . in this folder.

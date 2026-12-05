@@ -6,7 +6,7 @@ bin\windows-x86_64\qemu-system-m68k.exe ^
  -M lisa210 -m 1 ^
  -icount shift=11,align=off,sleep=on ^
  -global lisa-fdc.pram=pram.bin ^
- -drive file=widget.qcow2,if=ide,format=qcow2 ^
+ -drive file=widget.aif,if=ide,format=aaruformat ^
  -drive if=floppy ^
  -monitor stdio ^
  %*

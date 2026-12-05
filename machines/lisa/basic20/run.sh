@@ -14,7 +14,8 @@ esac
 # The I/O board's floppy controller runs I/O ROM A8 (341-0290-b), and vidstate.rom is
 # the video state ROM. QEMU finds all of them in this folder.
 # pram.bin holds the parameter memory (what the battery keeps).
-# profile.qcow2 is the ProFile. Notes: machines/lisa in the QEMU source.
+# profile.aif is the ProFile, an AaruFormat image that keeps the 20-byte tag
+# of every block. Notes: machines/lisa in the QEMU source.
 # -icount runs the 68000 at about 0.5 MIPS, as fast as the real one: the ROMs time the
 # hardware with loops of instructions.
 # The terminal holds the QEMU monitor.
@@ -23,7 +24,7 @@ exec "$q" \
 	-M lisa2 -m 1 \
 	-icount shift=11,align=off,sleep=on \
 	-global lisa-fdc.pram=pram.bin \
-	-drive file=profile.qcow2,if=ide,format=qcow2 \
+	-drive file=profile.aif,if=ide,format=aaruformat \
 	-drive if=floppy \
 	-monitor stdio \
 	"$@"

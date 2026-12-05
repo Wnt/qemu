@@ -9,6 +9,7 @@ The Apple (Command) key is Ctrl or the Windows/Command key. Option is Alt.
 Diskettes: the drive takes 400K DiskCopy 4.2 images (.dc42, .image) or raw 409,600-byte images. In the terminal: change floppy0 mydisk.dc42 puts one in. The Lisa ejects it itself; put the next one in only after it is out (info block in the terminal shows floppy0 with no file). The Lisa writes to the image, so use copies.
 Turn the Lisa off from the Workshop: Q (Quit), Y, then P (Power_off). The Lisa turns off and QEMU exits. The power button (system_powerdown in the terminal) does nothing at the Workshop's command line. quit in the terminal stops QEMU at once, like pulling the plug.
 Click in the QEMU window to grab the mouse; Ctrl-Alt-G (Ctrl-Option-G on a Mac) lets it go.
+The hard disk is profile.aif, an AaruFormat image (https://github.com/aaru-dps/Aaru) that keeps the 20-byte tag the Lisa writes beside every block; Aaru and other AaruFormat tools open it.
 Extra QEMU options are passed through, e.g. ./run.sh -display vnc=127.0.0.1:1.
 ROMs: boot ROM H (341-0175-h, 341-0176-h), I/O ROM A8 (341-0290-b) and the video state ROM (vidstate.rom) are Apple's.
 macOS: if the binary is blocked, run xattr -cr . in this folder.

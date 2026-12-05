@@ -15,7 +15,8 @@ esac
 # the video state ROM, which also holds the machine's serial number: the Office System
 # tools installed here are bound to it. QEMU finds all of them in this folder.
 # pram.bin holds the parameter memory (what the battery keeps): the Lisa OS keeps its
-# device list there. profile.qcow2 is the ProFile. Notes: machines/lisa in the QEMU source.
+# device list there. profile.aif is the ProFile, an AaruFormat image that keeps the 20-byte tag
+# of every block. Notes: machines/lisa in the QEMU source.
 # -icount runs the 68000 at about 0.5 MIPS, as fast as the real one: the ROMs time the
 # hardware with loops of instructions.
 # The terminal holds the QEMU monitor.
@@ -24,7 +25,7 @@ exec "$q" \
 	-M lisa2 -m 1 \
 	-icount shift=11,align=off,sleep=on \
 	-global lisa-fdc.pram=pram.bin \
-	-drive file=profile.qcow2,if=ide,format=qcow2 \
+	-drive file=profile.aif,if=ide,format=aaruformat \
 	-drive if=floppy \
 	-monitor stdio \
 	"$@"

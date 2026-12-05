@@ -15,7 +15,8 @@ esac
 # the video state ROM, which also holds the machine's serial number: the Office System
 # tools installed here are bound to it. QEMU finds all of them in this folder.
 # pram.bin holds the parameter memory (what the battery keeps): the Lisa OS keeps its
-# device list there. widget.qcow2 is the internal Widget.
+# device list there. widget.aif is the internal Widget, an AaruFormat image that keeps the
+# 20-byte tag of every block.
 # Notes: machines/lisa in the QEMU source.
 # -icount runs the 68000 at about 0.5 MIPS, as fast as the real one: the ROMs time the
 # hardware with loops of instructions.
@@ -25,7 +26,7 @@ exec "$q" \
 	-M lisa210 -m 1 \
 	-icount shift=11,align=off,sleep=on \
 	-global lisa-fdc.pram=pram.bin \
-	-drive file=widget.qcow2,if=ide,format=qcow2 \
+	-drive file=widget.aif,if=ide,format=aaruformat \
 	-drive if=floppy \
 	-monitor stdio \
 	"$@"
