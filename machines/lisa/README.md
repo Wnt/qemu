@@ -74,8 +74,8 @@ real I/O ROM, with the Twiggy and Sony drives), `hw/block/lisa_profile.c`
 
 | Kit (`<name>.tar.lz`) | Guest | Machine | Disk | Starts at |
 |---|---|---|---|---|
-| [lisaos-1.0-lisa-lemu](los10/run.sh) | Lisa Office System 1.0, LisaWrite, LisaDraw, LisaGraph and LisaProject 1.0 | `lisa` | `profile.aif` (5 MB) | Office System desktop |
-| [lisaos-1.2-lisa-lemu](los12/run.sh) | Lisa Office System 1.2, the same 1.0 tools | `lisa` | `profile.aif` (5 MB) | Office System desktop |
+| [lisaos-1.0-lisa-lemu](los10/run.sh) | Lisa Office System 1.0, LisaWrite, LisaDraw, LisaGraph and LisaProject 1.0; LisaGuide 1.0 diskette | `lisa` | `profile.aif` (5 MB) | Office System desktop |
+| [lisaos-1.2-lisa-lemu](los12/run.sh) | Lisa Office System 1.2, the same 1.0 tools; LisaGuide 1.0 diskette | `lisa` | `profile.aif` (5 MB) | Office System desktop |
 | [lisaos-2.0-lisa2-lemu](los20/run.sh) | Lisa Office System 2.0, the seven 2.0 tools; LisaGuide diskette | `lisa2` | `profile.aif` (5 MB) | Office System desktop |
 | [lisaos-3.1-lisa2-lemu](los31/run.sh) | Lisa Office System 3.1, the seven tools | `lisa2` | `profile.aif` (5 MB) | Office System desktop |
 | [lisaos-3.0-lisa210-lemu](los30/run.sh) | Lisa Office System 3.0, the seven tools | `lisa210` | `widget.aif` | Office System desktop |
@@ -88,6 +88,10 @@ real I/O ROM, with the Twiggy and Sony drives), `hw/block/lisa_profile.c`
 
 - Every kit was installed in LEMU from the original diskettes, as their
   manuals say. Each kit's README tells how to use it.
+- LisaGuide runs from its diskette when the Lisa starts from the hard disk
+  with the diskette in the drive. The LisaGuide 1.0 diskette is not a
+  startup disk: started from it, the Lisa ejects it and stops with error 10735
+  (the loader finds no SYSTEM.LLD).
 - UniPlus's root diskette was damaged: its `/bin`, `/etc` and `/dev` were
   relinked from the files still on it. Its boot program is serialized to
   one Lisa, whose serial number the kit's `vidstate.rom` holds.
@@ -108,5 +112,4 @@ against [release/required.txt](release/required.txt).
 
 ## Not yet
 
-- LisaGuide 1.0 ejects its own diskette and stops with error 10735.
 - MacWorks can lose a key typed in a burst; type at a person's pace.
