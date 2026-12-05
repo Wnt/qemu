@@ -1,0 +1,18 @@
+@echo off
+cd /d "%~dp0"
+rem A 486 PC AT: see run.sh and README.txt.
+bin\windows-x86_64\qemu-system-i386.exe ^
+ -name "INTERACTIVE UNIX 2.2 486 PC AT" ^
+ -M isapc,fd-bootchk=off -cpu 486 -m 16 ^
+ -rtc base=localtime ^
+ -global i8042.kbd-reply-us=1000 ^
+ -vga none -device et3000 -device laserview ^
+ -drive file=isc22.qcow2,if=none,id=hd0,format=qcow2 ^
+ -device ide-hd,drive=hd0,bus=ide.0,unit=0,cyls=1024,heads=16,secs=63,bios-chs-trans=none,cmd-during-drq=on ^
+ -drive if=floppy,index=0,id=fd0 -global isa-fdc.fallback=120 ^
+ -boot order=c,menu=off ^
+ -serial telnet:127.0.0.1:20222,server=on,wait=off ^
+ -netdev user,id=n0,hostfwd=tcp:127.0.0.1:20223-:23 ^
+ -device wd8003,netdev=n0 ^
+ -monitor stdio ^
+ %*
