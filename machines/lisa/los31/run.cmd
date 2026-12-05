@@ -1,0 +1,12 @@
+@echo off
+cd /d "%~dp0"
+rem Lisa Office System 3.1 on a Lisa 2/5 (lisa2): 68000, 1 MB RAM, 720x364 screen, 10 MB ProFile. See run.sh.
+bin\windows-x86_64\qemu-system-m68k.exe ^
+ -name "Lisa Office System 3.1 68000 LISA 2/5" ^
+ -M lisa2 -m 1 ^
+ -icount shift=11,align=off,sleep=on ^
+ -global lisa-fdc.pram=pram.bin ^
+ -drive file=profile.qcow2,if=ide,format=qcow2 ^
+ -drive if=floppy ^
+ -monitor stdio ^
+ %*
