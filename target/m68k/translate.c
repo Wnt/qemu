@@ -1546,6 +1546,20 @@ DISAS_INSN(undef)
     gen_exception(s, s->base.pc_next, EXCP_ILLEGAL);
 }
 
+/*
+ * The operand size in bits 7-6 of an instruction: 3 is no size, and a CPU
+ * without an instruction that encoding stands for (CMP2, CHK2, CAS...)
+ * takes an illegal instruction trap there, as a 68000 does.
+ */
+#define INSN_OPSIZE(var)                                                \
+    do {                                                                \
+        if (((insn >> 6) & 3) == 3) {                                   \
+            disas_undef(env, s, insn);                                  \
+            return;                                                     \
+        }                                                               \
+        (var) = insn_opsize(insn);                                      \
+    } while (0)
+
 DISAS_INSN(mulw)
 {
     TCGv reg;
@@ -1867,7 +1881,7 @@ DISAS_INSN(addsub)
     int opsize;
 
     add = (insn & 0x4000) != 0;
-    opsize = insn_opsize(insn);
+    INSN_OPSIZE(opsize);
     reg = gen_extend(s, DREG(insn, 9), opsize, 1);
     dest = tcg_temp_new();
     if (insn & 0x100) {
@@ -2262,7 +2276,7 @@ DISAS_INSN(arith_im)
     bool with_SR = ((insn & 0x3f) == 0x3c);
 
     op = (insn >> 9) & 7;
-    opsize = insn_opsize(insn);
+    INSN_OPSIZE(opsize);
     switch (opsize) {
     case OS_BYTE:
         im = tcg_constant_i32((int8_t)read_im8(env, s));
@@ -2571,7 +2585,7 @@ DISAS_INSN(negx)
     TCGv addr;
     int opsize;
 
-    opsize = insn_opsize(insn);
+    INSN_OPSIZE(opsize);
     SRC_EA(env, src, opsize, 1, &addr);
 
     gen_flush_flags(s); /* compute old Z */
@@ -2627,7 +2641,7 @@ DISAS_INSN(clr)
     TCGv zero;
 
     zero = tcg_constant_i32(0);
-    opsize = insn_opsize(insn);
+    INSN_OPSIZE(opsize);
     DEST_EA(env, insn, opsize, zero, NULL);
     gen_logic_cc(s, zero, opsize);
 }
@@ -2647,7 +2661,7 @@ DISAS_INSN(neg)
     TCGv addr;
     int opsize;
 
-    opsize = insn_opsize(insn);
+    INSN_OPSIZE(opsize);
     SRC_EA(env, src1, opsize, 1, &addr);
     dest = tcg_temp_new();
     tcg_gen_neg_i32(dest, src1);
@@ -2669,7 +2683,7 @@ DISAS_INSN(not)
     TCGv addr;
     int opsize;
 
-    opsize = insn_opsize(insn);
+    INSN_OPSIZE(opsize);
     SRC_EA(env, src1, opsize, 1, &addr);
     dest = tcg_temp_new();
     tcg_gen_not_i32(dest, src1);
@@ -2743,7 +2757,7 @@ DISAS_INSN(tst)
     int opsize;
     TCGv tmp;
 
-    opsize = insn_opsize(insn);
+    INSN_OPSIZE(opsize);
     SRC_EA(env, tmp, opsize, 1, NULL);
     gen_logic_cc(s, tmp, opsize);
 }
@@ -2992,7 +3006,7 @@ DISAS_INSN(addsubq)
         /* Operation on address register is always long.  */
         opsize = OS_LONG;
     } else {
-        opsize = insn_opsize(insn);
+        INSN_OPSIZE(opsize);
     }
     SRC_EA(env, src, opsize, 1, &addr);
     imm = (insn >> 9) & 7;
@@ -3197,7 +3211,7 @@ DISAS_INSN(or)
     TCGv addr;
     int opsize;
 
-    opsize = insn_opsize(insn);
+    INSN_OPSIZE(opsize);
     reg = gen_extend(s, DREG(insn, 9), opsize, 0);
     dest = tcg_temp_new();
     if (insn & 0x100) {
@@ -3261,7 +3275,7 @@ DISAS_INSN(subx_reg)
     TCGv src;
     int opsize;
 
-    opsize = insn_opsize(insn);
+    INSN_OPSIZE(opsize);
 
     src = gen_extend(s, DREG(insn, 0), opsize, 1);
     dest = gen_extend(s, DREG(insn, 9), opsize, 1);
@@ -3279,7 +3293,7 @@ DISAS_INSN(subx_mem)
     TCGv addr_dest;
     int opsize;
 
-    opsize = insn_opsize(insn);
+    INSN_OPSIZE(opsize);
 
     addr_src = AREG(insn, 0);
     tcg_gen_subi_i32(addr_src, addr_src, opsize_bytes(opsize));
@@ -3314,7 +3328,7 @@ DISAS_INSN(cmp)
     TCGv reg;
     int opsize;
 
-    opsize = insn_opsize(insn);
+    INSN_OPSIZE(opsize);
     SRC_EA(env, src, opsize, 1, NULL);
     reg = gen_extend(s, DREG(insn, 9), opsize, 1);
     gen_update_cc_cmp(s, reg, src, opsize);
@@ -3338,7 +3352,9 @@ DISAS_INSN(cmpa)
 
 DISAS_INSN(cmpm)
 {
-    int opsize = insn_opsize(insn);
+    int opsize;
+
+    INSN_OPSIZE(opsize);
     TCGv src, dst;
 
     /* Post-increment load (mode 3) from Ay.  */
@@ -3358,7 +3374,7 @@ DISAS_INSN(eor)
     TCGv addr;
     int opsize;
 
-    opsize = insn_opsize(insn);
+    INSN_OPSIZE(opsize);
 
     SRC_EA(env, src, opsize, 0, &addr);
     dest = tcg_temp_new();
@@ -3403,7 +3419,7 @@ DISAS_INSN(and)
 
     dest = tcg_temp_new();
 
-    opsize = insn_opsize(insn);
+    INSN_OPSIZE(opsize);
     reg = DREG(insn, 9);
     if (insn & 0x100) {
         SRC_EA(env, src, opsize, 0, &addr);
@@ -3465,7 +3481,7 @@ DISAS_INSN(addx_reg)
     TCGv src;
     int opsize;
 
-    opsize = insn_opsize(insn);
+    INSN_OPSIZE(opsize);
 
     dest = gen_extend(s, DREG(insn, 9), opsize, 1);
     src = gen_extend(s, DREG(insn, 0), opsize, 1);
@@ -3483,7 +3499,7 @@ DISAS_INSN(addx_mem)
     TCGv addr_dest;
     int opsize;
 
-    opsize = insn_opsize(insn);
+    INSN_OPSIZE(opsize);
 
     addr_src = AREG(insn, 0);
     tcg_gen_subi_i32(addr_src, addr_src, opsize_bytes(opsize));
@@ -4591,7 +4607,7 @@ DISAS_INSN(moves)
 
     ext = read_im16(env, s);
 
-    opsize = insn_opsize(insn);
+    INSN_OPSIZE(opsize);
 
     if (ext & 0x8000) {
         /* address register */
