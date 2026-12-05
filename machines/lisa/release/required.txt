@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
 # What qemu-system-m68k must have for the Lisa and Mac XL kits. check.sh fails
 # if one is missing. WHERE is all or a platform (macos, linux).
 #
@@ -12,3 +13,7 @@ all       machine  lisa                       # los10, los12 (Twiggy drives)
 all       machine  lisa2                      # los20, los31, basic20
 all       machine  lisa210                    # los30, lpw20, lpw30, uniplus14, xenix30
 all       machine  macxl                      # macxl
+all       device   lisa-speaker               # the speaker, on the keyboard VIA's shift register
+macos     audio    coreaudio                  # sound on the Mac
+linux     audio    pa                         # the default sound on Linux
+linux     audio    alsa                       # sound on Linux hosts without PulseAudio

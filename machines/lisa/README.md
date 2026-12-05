@@ -12,8 +12,9 @@ starts the kits below.
 SCC. The rest are devices: `hw/display/lisa_video.c` (the video, run by
 its video state ROM), `hw/input/lisa_cops.c` (keyboard, mouse, clock and
 soft power), `hw/block/lisa_fdc.c` (the 6504 floppy controller running the
-real I/O ROM, with the Twiggy and Sony drives) and `hw/block/lisa_profile.c`
-(the ProFile and the 2/10's internal Widget).
+real I/O ROM, with the Twiggy and Sony drives), `hw/block/lisa_profile.c`
+(the ProFile and the 2/10's internal Widget) and `hw/audio/lisa_speaker.c`
+(the speaker).
 
 ## Machines
 
@@ -36,6 +37,16 @@ real I/O ROM, with the Twiggy and Sony drives) and `hw/block/lisa_profile.c`
   the Lisa's upper Twiggy, index 1 the lower one or the Sony.
 - `-global lisa-fdc.pram=pram.bin` keeps the parameter memory (what the
   battery keeps) in a 64-byte file.
+- The speaker plays what the keyboard VIA's shift register sends out while
+  it runs free, at the volume of the VIA's PB1-PB3: the beeps of the boot
+  ROM, the Office System and MacWorks. `-audiodev` picks where it goes.
+- The VIAs run at 20.37504 MHz / 40 (509 kHz), and at / 16 (1.27 MHz) on
+  the 2/10 and the Mac XL, as their I/O ROM 88 tells the software. Their
+  beeps are an octave higher than the 2/5's.
+- The kits run `-icount shift=11,align=on`: the 68000 runs at about 0.5
+  MIPS, as the ROMs' timing loops want, and align holds it to real time.
+  Without align, UniPlus and XENIX, which wait in a loop, run their clocks
+  about twelve times too fast.
 - `system_powerdown` presses the power button. The soft power off of the
   Lisa OS, UniPlus, XENIX and MacWorks turns the machine off and QEMU
   exits.
@@ -97,6 +108,5 @@ against [release/required.txt](release/required.txt).
 
 ## Not yet
 
-- Sound: the speaker (VIA1's shift register) is silent.
 - LisaGuide 1.0 ejects its own diskette and stops with error 10735.
 - MacWorks can lose a key typed in a burst; type at a person's pace.

@@ -22,12 +22,13 @@ esac
 # in the QEMU window (View menu).
 # Notes: machines/lisa in the QEMU source.
 # -icount runs the 68000 at about 0.5 MIPS, as fast as the real one: the ROMs time the
-# hardware with loops of instructions.
+# hardware with loops of instructions. align holds it to real time, also when the guest
+# waits in a loop, so the clocks of UniPlus and XENIX keep time.
 # The terminal holds the QEMU monitor.
 exec "$q" \
 	-name "XENIX 3.0 68000 LISA 2/10" \
 	-M lisa210 -m 1 \
-	-icount shift=11,align=off,sleep=on \
+	-icount shift=11,align=on,sleep=on \
 	-global lisa-fdc.pram=pram.bin \
 	-drive file=widget.aif,if=ide,format=aaruformat \
 	-global lisa-profile.tags-first=on \

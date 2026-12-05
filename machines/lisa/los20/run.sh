@@ -18,12 +18,13 @@ esac
 # device list there. profile.aif is the ProFile, an AaruFormat image that keeps the 20-byte tag
 # of every block. Notes: machines/lisa in the QEMU source.
 # -icount runs the 68000 at about 0.5 MIPS, as fast as the real one: the ROMs time the
-# hardware with loops of instructions.
+# hardware with loops of instructions. align holds it to real time, also when the guest
+# waits in a loop, so the clocks of UniPlus and XENIX keep time.
 # The terminal holds the QEMU monitor.
 exec "$q" \
 	-name "Lisa Office System 2.0 68000 LISA 2/5" \
 	-M lisa2 -m 1 \
-	-icount shift=11,align=off,sleep=on \
+	-icount shift=11,align=on,sleep=on \
 	-global lisa-fdc.pram=pram.bin \
 	-drive file=profile.aif,if=ide,format=aaruformat \
 	-drive if=floppy \
