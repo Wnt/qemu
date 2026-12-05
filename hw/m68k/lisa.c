@@ -1,0 +1,1056 @@
+/*
+ * Apple Lisa and Lisa 2
+ *
+ * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * A 68000 at 5 MHz behind a segment MMU; the memory map and the MMU follow
+ * the Lisa Hardware Manual, the boot ROM listing (Rev H) and MAME's
+ * lisa.cpp and lisammu.cpp (Olivier Galibert, BSD-3-Clause).
+ *
+ * The MMU splits the 24-bit address into 128 segments of 128 KB.  Each of
+ * four contexts (SEG1 and SEG2) has a register pair per segment: the
+ * origin (SOR, in 512-byte pages) and the limit and type (SLR).  The
+ * supervisor always runs in context 0.  The types are read-only and
+ * read/write memory and stack (stacks grow down, so their limit is a
+ * floor), I/O space, special I/O (the boot ROM and the MMU registers) and
+ * invalid; a bad access is a bus error.  With SETUP on (as at reset)
+ * addresses with A14 clear go to the special I/O space whatever their
+ * segment, so the ROM runs at 0 and the MMU registers are at
+ * segment << 17 | $8000 (SLR) and | $8008 (SOR).
+ *
+ * The physical memory is 2 MB, with the RAM at its top; reads of empty
+ * memory see the last word written, which the boot ROM's sizing expects.
+ *
+ * QEMU's TLB works in 4 KB pages, but segments start on 512-byte pages.
+ * So each physical space appears 8 times in the CPU's address space, each
+ * copy shifted by 512 bytes more, and a segment is mapped through the copy
+ * that puts its origin on a 4 KB boundary: whole pages then translate once.
+ * Pages cut by a segment's limit come back to the MMU on every access, as
+ * does all of memory while the parity hardware is being tested.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "qemu/main-loop.h"
+#include "qemu/log.h"
+#include "qemu/datadir.h"
+#include "qemu/error-report.h"
+#include "qapi/error.h"
+#include "exec/target_page.h"
+#include "system/system.h"
+#include "system/reset.h"
+#include "system/address-spaces.h"
+#include "system/block-backend.h"
+#include "target/m68k/cpu.h"
+#include "hw/core/boards.h"
+#include "hw/core/loader.h"
+#include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/char/escc.h"
+#include "hw/misc/via6522.h"
+#include "hw/display/lisa_video.h"
+#include "hw/input/lisa_cops.h"
+#include "hw/block/lisa_fdc.h"
+#include "system/blockdev.h"
+#include "exec/cputlb.h"
+#include "exec/page-protection.h"
+#include "ui/console.h"
+#include "trace.h"
+
+#define TYPE_LISA_MACHINE MACHINE_TYPE_NAME("lisa-base")
+OBJECT_DECLARE_TYPE(LisaState, LisaMachineClass, LISA_MACHINE)
+
+#define LISA_PHYS_SIZE      (2 * MiB)
+#define LISA_ROM_SIZE       (16 * KiB)
+#define LISA_CPU_HZ         5093760         /* 20.37504 MHz / 4 */
+#define LISA_VIA_HZ         509376          /* 20.37504 MHz / 40 */
+#define LISA_SCC_HZ         7833600
+
+/* The copies of the physical spaces in the CPU's address space */
+#define WIN_STRIDE          0x02000000
+#define MEM_WIN(k)          (0x10000000 + (k) * WIN_STRIDE)
+#define IO_WIN(k)           (0x30000000 + (k) * WIN_STRIDE)
+#define SIO_WIN(k)          (0x50000000 + (k) * WIN_STRIDE)
+#define PAR_WIN(k)          (0x70000000 + (k) * WIN_STRIDE)
+#define MEM_SPACE_SIZE      (4 * MiB)       /* 2 MB and its mirror */
+#define IO_SPACE_SIZE       (4 * MiB)       /* 64 KB, mirrored */
+#define SIO_SPACE_SIZE      (16 * MiB)
+
+/* MMU segment types */
+enum {
+    SEG_INVALID,
+    SEG_RO_STACK,
+    SEG_RO,
+    SEG_RW_STACK,
+    SEG_RW,
+    SEG_IO,
+    SEG_SPECIAL,
+};
+
+static const uint8_t lisa_seg_types[16] = {
+    SEG_INVALID, SEG_INVALID, SEG_INVALID, SEG_INVALID,
+    SEG_RO_STACK, SEG_RO, SEG_RW_STACK, SEG_RW,
+    SEG_INVALID, SEG_IO, SEG_INVALID, SEG_INVALID,
+    SEG_INVALID, SEG_INVALID, SEG_INVALID, SEG_SPECIAL,
+};
+
+typedef struct LisaSegment {
+    uint32_t base;      /* physical origin */
+    uint32_t limit;     /* first invalid address, or for stacks the floor */
+    uint8_t type;
+} LisaSegment;
+
+/* interrupt sources */
+enum {
+    IRQ_FDIR,
+    IRQ_VINT,
+    IRQ_PARVIA,
+    IRQ_KBDVIA,
+    IRQ_SCC_A,
+    IRQ_SCC_B,
+    IRQ_NMI_KEY,
+    IRQ_COUNT,
+};
+
+struct LisaMachineClass {
+    MachineClass parent_class;
+
+    const char *fdc_rom;
+    uint32_t drive_type;
+    uint32_t drives;
+};
+
+struct LisaState {
+    MachineState parent_obj;
+
+    M68kCPU *cpu;
+
+    MemoryRegion phys;          /* the 2 MB physical memory */
+    MemoryRegion mem_space;     /* and it twice */
+    MemoryRegion mem_copy[2];
+    MemoryRegion empty;         /* where there is no RAM */
+    MemoryRegion io_space;
+    MemoryRegion io_block;      /* the 64 KB of I/O */
+    MemoryRegion io_mirror[IO_SPACE_SIZE / (64 * KiB)];
+    MemoryRegion sio_space;
+    MemoryRegion rom;
+    MemoryRegion rom_alias[128];
+    MemoryRegion mmu_regs;
+    MemoryRegion mmu_alias[128];
+    MemoryRegion mem_win[8], io_win[8], sio_win[8];
+    MemoryRegion slots, misc_io, fdc_io_alias;
+
+    uint32_t ram_base;
+    uint16_t open_bus;
+
+    /* MMU */
+    uint16_t sor[4][128], slr[4][128];
+    LisaSegment seg[4][128];
+    uint8_t seg_bits;
+    bool setup;
+
+    /* parity */
+    bool diag2;             /* write wrong parity */
+    bool hard_error;
+    bool hard_error_mask;   /* parity errors are ignored */
+    uint32_t bad_parity;    /* the word written with wrong parity, or ~0 */
+    uint32_t parity_address;
+    bool parity_tracking;
+    MemoryRegion parity_space;
+    MemoryRegion parity_win[8];
+
+    bool irq[IRQ_COUNT];
+    QEMUTimer *nmi_key_timer;
+
+    VIA6522State *kbd_via, *par_via;
+    LisaVideoState *video;
+    LisaCopsState *cops;
+    LisaFDCState *fdc;
+    DeviceState *scc;
+    bool fdc_diag;
+};
+
+/* -------- interrupts -------- */
+
+static void lisa_update_irq(LisaState *s)
+{
+    int level = 0;
+
+    if (s->irq[IRQ_FDIR] || s->irq[IRQ_VINT] || s->irq[IRQ_PARVIA]) {
+        level = 1;
+    }
+    if (s->irq[IRQ_KBDVIA]) {
+        level = 2;
+    }
+    if (s->irq[IRQ_SCC_A] || s->irq[IRQ_SCC_B]) {
+        level = 6;
+    }
+    if ((s->hard_error && !s->hard_error_mask) || s->irq[IRQ_NMI_KEY]) {
+        level = 7;
+    }
+    m68k_set_irq_level(s->cpu, level, level ? 24 + level : 0);
+}
+
+static void lisa_set_irq(void *opaque, int n, int level)
+{
+    LisaState *s = opaque;
+
+    s->irq[n] = level;
+    lisa_update_irq(s);
+}
+
+static void lisa_nmi_key_end(void *opaque)
+{
+    lisa_set_irq(opaque, IRQ_NMI_KEY, 0);
+}
+
+static void lisa_nmi_key(void *opaque, int n, int level)
+{
+    LisaState *s = opaque;
+
+    if (level) {
+        /* held long enough for the CPU to see it */
+        lisa_set_irq(s, IRQ_NMI_KEY, 1);
+        timer_mod(s->nmi_key_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
+    }
+}
+
+/* -------- MMU -------- */
+
+static void lisa_tlb_flush(LisaState *s)
+{
+    tlb_flush(CPU(s->cpu));
+}
+
+static void lisa_mmu_decode(LisaState *s, int ctx, int seg)
+{
+    LisaSegment *e = &s->seg[ctx][seg];
+    uint16_t sor = s->sor[ctx][seg], slr = s->slr[ctx][seg];
+
+    e->base = (sor & 0xfff) << 9;
+    e->type = lisa_seg_types[(slr >> 8) & 15];
+    if (e->type == SEG_RO_STACK || e->type == SEG_RW_STACK) {
+        e->limit = e->base + ((0xff - (slr & 0xff)) << 9);
+    } else {
+        e->limit = e->base + ((0x100 - (slr & 0xff)) << 9);
+    }
+}
+
+static void lisa_flush_segment(LisaState *s, int ctx, int seg)
+{
+    uint16_t idxmap = 0;
+
+    if (ctx == 0) {
+        idxmap |= 1 << MMU_KERNEL_IDX;
+    }
+    if (ctx == s->seg_bits || ctx == 0) {
+        idxmap |= 1 << MMU_USER_IDX;
+    }
+    tlb_flush_range_by_mmuidx(CPU(s->cpu), seg << 17, 1 << 17, idxmap, 24);
+}
+
+static void lisa_parity_update(LisaState *s)
+{
+    bool track = s->diag2 || s->bad_parity != ~0u;
+
+    if (track != s->parity_tracking) {
+        s->parity_tracking = track;
+        lisa_tlb_flush(s);
+    }
+}
+
+static void lisa_parity_access(LisaState *s, uint32_t paddr, bool write)
+{
+    paddr &= (LISA_PHYS_SIZE - 1) & ~1;
+    if (write) {
+        if (s->diag2) {
+            s->bad_parity = paddr;
+        } else if (paddr == s->bad_parity) {
+            s->bad_parity = ~0u;
+            lisa_parity_update(s);
+        }
+    } else if (paddr == s->bad_parity && !s->hard_error_mask) {
+        s->hard_error = true;
+        s->parity_address = paddr;
+        lisa_update_irq(s);
+    }
+}
+
+static bool lisa_mmu_translate(void *opaque, vaddr addr, MMUAccessType type,
+                               bool super, bool debug, hwaddr *phys,
+                               int *prot, int *lg_page_size)
+{
+    LisaState *s = opaque;
+    uint32_t a = addr & 0xffffff;
+    int segno = a >> 17;
+    uint32_t off = a & 0x1ffff;
+    uint32_t p, page_lo, page_hi;
+    const LisaSegment *e;
+    bool whole;
+    int k;
+
+    if (s->setup && !(a & 0x4000)) {
+        /* the special I/O space, segment by segment */
+        *phys = SIO_WIN(0) + a;
+        *prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
+        *lg_page_size = TARGET_PAGE_BITS;
+        return true;
+    }
+
+    e = &s->seg[s->setup || super ? 0 : s->seg_bits][segno];
+    p = e->base + off;
+    page_lo = e->base + (off & ~0xfff);
+    page_hi = page_lo + 0x1000;
+
+    switch (e->type) {
+    case SEG_RO:
+    case SEG_RW:
+    case SEG_IO:
+    case SEG_SPECIAL:
+        if (p >= e->limit) {
+            return false;
+        }
+        whole = page_hi <= e->limit;
+        break;
+    case SEG_RO_STACK:
+    case SEG_RW_STACK:
+        if (p < e->limit) {
+            return false;
+        }
+        whole = page_lo >= e->limit;
+        break;
+    default:
+        return false;
+    }
+    if (type == MMU_DATA_STORE &&
+        (e->type == SEG_RO || e->type == SEG_RO_STACK)) {
+        return false;
+    }
+
+    *prot = PAGE_READ | PAGE_EXEC;
+    if (e->type != SEG_RO && e->type != SEG_RO_STACK) {
+        *prot |= PAGE_WRITE;
+    }
+    *lg_page_size = whole ? TARGET_PAGE_BITS : 9;
+
+    k = (e->base >> 9) & 7;
+    switch (e->type) {
+    case SEG_IO:
+        *phys = IO_WIN(k) + p - k * 512;
+        break;
+    case SEG_SPECIAL:
+        *phys = SIO_WIN(k) + p - k * 512;
+        break;
+    default:
+        /* while parity is tested, memory goes through lisa_parity_ops */
+        *phys = (s->parity_tracking ? PAR_WIN(k) : MEM_WIN(k)) + p - k * 512;
+        break;
+    }
+    return true;
+}
+
+/* The MMU registers, in the special I/O space */
+static uint64_t lisa_mmu_regs_read(void *opaque, hwaddr addr, unsigned size)
+{
+    LisaState *s = opaque;
+    int seg = (addr >> 17) & 127;
+    uint16_t v = (addr & 8) ? s->sor[s->seg_bits][seg]
+                            : s->slr[s->seg_bits][seg];
+
+    v = (v & 0xfff) | (lisa_video_sn(s->video) ? 0x8000 : 0);
+    if (size == 1) {
+        return (addr & 1) ? (v & 0xff) : (v >> 8);
+    }
+    return v;
+}
+
+static void lisa_mmu_regs_write(void *opaque, hwaddr addr, uint64_t val,
+                                unsigned size)
+{
+    LisaState *s = opaque;
+    int seg = (addr >> 17) & 127;
+    int ctx = s->seg_bits;
+    uint16_t *reg = (addr & 8) ? &s->sor[ctx][seg] : &s->slr[ctx][seg];
+
+    if (size == 1) {
+        if (addr & 1) {
+            *reg = (*reg & 0xff00) | (val & 0xff);
+        } else {
+            *reg = (*reg & 0x00ff) | ((val & 0xff) << 8);
+        }
+    } else {
+        *reg = val;
+    }
+    trace_lisa_mmu_write(ctx, seg, (addr & 8) ? "sor" : "slr", *reg);
+    lisa_mmu_decode(s, ctx, seg);
+    lisa_flush_segment(s, ctx, seg);
+}
+
+static const MemoryRegionOps lisa_mmu_regs_ops = {
+    .read = lisa_mmu_regs_read,
+    .write = lisa_mmu_regs_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 2,
+    },
+};
+
+/*
+ * The physical memory while the parity logic is in use: every access
+ * comes here, where it can raise the NMI as it happens.
+ */
+static MemTxResult lisa_parity_read(void *opaque, hwaddr addr, uint64_t *val,
+                                    unsigned size, MemTxAttrs attrs)
+{
+    LisaState *s = opaque;
+    uint32_t p = addr & (LISA_PHYS_SIZE - 1);
+    MemTxResult r;
+
+    r = address_space_read(&address_space_memory, MEM_WIN(0) + p, attrs,
+                           val, size);
+    *val = size == 1 ? ldub_p(val) : size == 2 ? lduw_be_p(val) :
+           ldl_be_p(val);
+    if (!attrs.debug) {
+        lisa_parity_access(s, p, false);
+    }
+    return r;
+}
+
+static MemTxResult lisa_parity_write(void *opaque, hwaddr addr, uint64_t val,
+                                     unsigned size, MemTxAttrs attrs)
+{
+    LisaState *s = opaque;
+    uint32_t p = addr & (LISA_PHYS_SIZE - 1);
+    uint8_t buf[4];
+
+    if (size == 1) {
+        stb_p(buf, val);
+    } else if (size == 2) {
+        stw_be_p(buf, val);
+    } else {
+        stl_be_p(buf, val);
+    }
+    if (!attrs.debug) {
+        lisa_parity_access(s, p, true);
+    }
+    return address_space_write(&address_space_memory, MEM_WIN(0) + p, attrs,
+                               buf, size);
+}
+
+static const MemoryRegionOps lisa_parity_ops = {
+    .read_with_attrs = lisa_parity_read,
+    .write_with_attrs = lisa_parity_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+};
+
+/* Where there is no memory: the last word written stays on the bus */
+static uint64_t lisa_empty_read(void *opaque, hwaddr addr, unsigned size)
+{
+    LisaState *s = opaque;
+
+    if (size == 1) {
+        return (addr & 1) ? (s->open_bus & 0xff) : (s->open_bus >> 8);
+    }
+    return s->open_bus;
+}
+
+static void lisa_empty_write(void *opaque, hwaddr addr, uint64_t val,
+                             unsigned size)
+{
+    LisaState *s = opaque;
+
+    if (size == 1) {
+        s->open_bus = (val & 0xff) * 0x101;
+    } else {
+        s->open_bus = val;
+    }
+}
+
+static const MemoryRegionOps lisa_empty_ops = {
+    .read = lisa_empty_read,
+    .write = lisa_empty_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 2,
+    },
+};
+
+/* -------- the I/O space: strobes, status, slots -------- */
+
+static void lisa_strobe(LisaState *s, hwaddr addr)
+{
+    bool on = addr & 2;
+
+    trace_lisa_strobe((addr >> 2) & 7, on);
+    switch ((addr >> 2) & 7) {
+    case 0: /* DIAG1: soft errors, not modelled */
+        break;
+    case 1: /* DIAG2: write wrong parity */
+        s->diag2 = on;
+        lisa_parity_update(s);
+        break;
+    case 2: /* SEG1 */
+    case 3: /* SEG2 */
+        if (((addr >> 2) & 7) == 2) {
+            s->seg_bits = (s->seg_bits & ~1) | on;
+        } else {
+            s->seg_bits = (s->seg_bits & ~2) | (on << 1);
+        }
+        tlb_flush_by_mmuidx(CPU(s->cpu), 1 << MMU_USER_IDX);
+        break;
+    case 4: /* SETUP: on at $E010, off at $E012 */
+        if (s->setup != !on) {
+            s->setup = !on;
+            lisa_tlb_flush(s);
+        }
+        break;
+    case 5: /* SERR: soft error detection */
+        break;
+    case 6: /* VTMSK: $E018 disables the retrace interrupt */
+        lisa_video_set_vtmsk(s->video, !on);
+        break;
+    case 7: /* HERR: $E01C ignores parity errors, $E01E reports them */
+        if (!on) {
+            if (s->hard_error) {
+                s->hard_error = false;
+            }
+            s->hard_error_mask = true;
+        } else {
+            s->hard_error_mask = false;
+        }
+        lisa_update_irq(s);
+        break;
+    }
+}
+
+static uint64_t lisa_misc_read(void *opaque, hwaddr addr, unsigned size)
+{
+    LisaState *s = opaque;
+    uint16_t v = 0;
+
+    switch (addr & 0x3800) {
+    case 0x0000:    /* $E000: strobes */
+        if (addr < 0x20) {
+            lisa_strobe(s, addr);
+        }
+        return 0;
+    case 0x0800:    /* $E800: the video latch */
+        v = lisa_video_get_base(s->video) * 0x101;
+        break;
+    case 0x1000:    /* $F000: the parity error address */
+        v = s->parity_address >> 5;
+        break;
+    case 0x1800:    /* $F800: status */
+        v = lisa_video_status(s->video) | 0x01 | (s->hard_error ? 0 : 0x02);
+        break;
+    }
+    if (size == 1) {
+        return (addr & 1) ? (v & 0xff) : (v >> 8);
+    }
+    return v;
+}
+
+static void lisa_misc_write(void *opaque, hwaddr addr, uint64_t val,
+                            unsigned size)
+{
+    LisaState *s = opaque;
+
+    switch (addr & 0x3800) {
+    case 0x0000:
+        if (addr < 0x20) {
+            lisa_strobe(s, addr);
+        }
+        break;
+    case 0x0800:
+        lisa_video_set_base(s->video, size == 1 ? val : val >> 8);
+        break;
+    }
+}
+
+static const MemoryRegionOps lisa_misc_ops = {
+    .read = lisa_misc_read,
+    .write = lisa_misc_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 2,
+    },
+};
+
+/* The expansion slots: empty */
+static uint64_t lisa_slots_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return size == 1 ? 0xff : 0xffff;
+}
+
+static void lisa_slots_write(void *opaque, hwaddr addr, uint64_t val,
+                             unsigned size)
+{
+}
+
+static const MemoryRegionOps lisa_slots_ops = {
+    .read = lisa_slots_read,
+    .write = lisa_slots_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 2,
+    },
+};
+
+/* -------- the VIAs' pins -------- */
+
+static uint8_t lisa_kbd_via_pa(void *opaque)
+{
+    LisaState *s = opaque;
+
+    return lisa_cops_pa(s->cops);
+}
+
+static uint8_t lisa_kbd_via_pb(void *opaque)
+{
+    LisaState *s = opaque;
+    uint8_t v = 0xff & ~0x50;
+
+    /* PB4: the floppy controller's interrupt; PB6: CRDY */
+    if (s->irq[IRQ_FDIR]) {
+        v |= 0x10;
+    }
+    if (lisa_cops_crdy(s->cops)) {
+        v |= 0x40;
+    }
+    return v;
+}
+
+static void lisa_kbd_via_write_pa(void *opaque, uint8_t val, uint8_t ddr)
+{
+    LisaState *s = opaque;
+
+    lisa_cops_pa_written(s->cops, val, ddr);
+}
+
+static void lisa_kbd_via_write_pb(void *opaque, uint8_t val, uint8_t ddr)
+{
+    LisaState *s = opaque;
+
+    /* PB0 low resets the keyboard; PB1-PB3 are the speaker volume */
+    lisa_cops_kbd_reset(s->cops, (ddr & 1) && !(val & 1));
+}
+
+static void lisa_kbd_via_ca2(void *opaque, int level)
+{
+    LisaState *s = opaque;
+
+    lisa_cops_ca2(s->cops, level);
+}
+
+static const VIA6522Ports lisa_kbd_via_ports = {
+    .read_pa = lisa_kbd_via_pa,
+    .read_pb = lisa_kbd_via_pb,
+    .write_pa = lisa_kbd_via_write_pa,
+    .write_pb = lisa_kbd_via_write_pb,
+    .ca2 = lisa_kbd_via_ca2,
+};
+
+static uint8_t lisa_par_via_pb(void *opaque)
+{
+    LisaState *s = opaque;
+    uint8_t v = 0xff;
+
+    /* PB6: DSKDIAG, the floppy controller passed its self test */
+    if (!s->fdc_diag) {
+        v &= ~0x40;
+    }
+    return v;
+}
+
+static const VIA6522Ports lisa_par_via_ports = {
+    .read_pb = lisa_par_via_pb,
+};
+
+static void lisa_fdc_diag(void *opaque, int n, int level)
+{
+    LisaState *s = opaque;
+
+    s->fdc_diag = level;
+}
+
+static void lisa_fdc_fdir(void *opaque, int n, int level)
+{
+    LisaState *s = opaque;
+
+    lisa_set_irq(s, IRQ_FDIR, level);
+}
+
+/* -------- machine -------- */
+
+static bool lisa_load_rom(LisaState *s, MachineState *machine, Error **errp)
+{
+    uint8_t *rom = memory_region_get_ram_ptr(&s->rom);
+    g_autofree char *path = NULL;
+
+    if (machine->firmware) {
+        /* one 16 KB image, high and low bytes interleaved */
+        path = qemu_find_file(QEMU_FILE_TYPE_BIOS, machine->firmware);
+        if (!path || load_image_size(path, rom, LISA_ROM_SIZE) !=
+            LISA_ROM_SIZE) {
+            error_setg(errp, "lisa: cannot load the 16 KB boot ROM '%s'",
+                       machine->firmware);
+            return false;
+        }
+        return true;
+    }
+
+    /* MAME's two halves: 341-0175 has the high bytes, 341-0176 the low */
+    {
+        g_autofree char *hi = qemu_find_file(QEMU_FILE_TYPE_BIOS,
+                                             "341-0175-h");
+        g_autofree char *lo = qemu_find_file(QEMU_FILE_TYPE_BIOS,
+                                             "341-0176-h");
+        g_autofree uint8_t *bh = g_malloc(LISA_ROM_SIZE / 2);
+        g_autofree uint8_t *bl = g_malloc(LISA_ROM_SIZE / 2);
+
+        if (!hi || !lo ||
+            load_image_size(hi, bh, LISA_ROM_SIZE / 2) != LISA_ROM_SIZE / 2 ||
+            load_image_size(lo, bl, LISA_ROM_SIZE / 2) != LISA_ROM_SIZE / 2) {
+            error_setg(errp, "lisa: no boot ROM: give -bios, or put "
+                       "341-0175-h and 341-0176-h where -L points");
+            return false;
+        }
+        for (int i = 0; i < LISA_ROM_SIZE / 2; i++) {
+            rom[2 * i] = bh[i];
+            rom[2 * i + 1] = bl[i];
+        }
+    }
+    return true;
+}
+
+static void lisa_reset(MachineState *machine, ResetType type)
+{
+    LisaState *s = LISA_MACHINE(machine);
+    CPUState *cs = CPU(s->cpu);
+    uint8_t *rom = memory_region_get_ram_ptr(&s->rom);
+
+    qemu_devices_reset(type);
+    cpu_reset(cs);
+
+    for (int c = 0; c < 4; c++) {
+        for (int i = 0; i < 128; i++) {
+            s->sor[c][i] = 0;
+            s->slr[c][i] = 0;
+            lisa_mmu_decode(s, c, i);
+        }
+    }
+    s->seg_bits = 0;
+    s->setup = true;
+    s->diag2 = false;
+    s->hard_error = false;
+    s->hard_error_mask = true;
+    s->bad_parity = ~0u;
+    s->parity_tracking = false;
+    s->open_bus = 0;
+    memset(s->irq, 0, sizeof(s->irq));
+    lisa_update_irq(s);
+    tlb_flush(cs);
+
+    /* the reset vector comes from the ROM, at 0 in setup mode */
+    s->cpu->env.aregs[7] = ldl_be_p(rom);
+    s->cpu->env.pc = ldl_be_p(rom + 4);
+}
+
+static void lisa_init(MachineState *machine)
+{
+    LisaState *s = LISA_MACHINE(machine);
+    LisaMachineClass *lmc = LISA_MACHINE_GET_CLASS(machine);
+    MemoryRegion *sysmem = get_system_memory();
+    SysBusDevice *sbd;
+    DeviceState *dev;
+    DriveInfo *dinfo;
+    g_autofree uint8_t *vprom = NULL;
+    g_autofree char *vpath = NULL;
+    Error *err = NULL;
+    int vsize;
+
+    if (machine->ram_size > LISA_PHYS_SIZE ||
+        machine->ram_size % (128 * KiB)) {
+        error_report("lisa: memory is in 128 KB steps up to 2 MB");
+        exit(1);
+    }
+
+    s->cpu = M68K_CPU(cpu_create(machine->cpu_type));
+    m68k_cpu_set_board_mmu(s->cpu, lisa_mmu_translate, s);
+    s->nmi_key_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, lisa_nmi_key_end, s);
+
+
+    /* physical memory: the RAM at the top of 2 MB, mirrored above */
+    s->ram_base = LISA_PHYS_SIZE - machine->ram_size;
+    memory_region_init(&s->phys, NULL, "lisa-phys", LISA_PHYS_SIZE);
+    memory_region_init_io(&s->empty, NULL, &lisa_empty_ops, s, "lisa-empty",
+                          LISA_PHYS_SIZE);
+    memory_region_add_subregion(&s->phys, 0, &s->empty);
+    memory_region_add_subregion_overlap(&s->phys, s->ram_base, machine->ram,
+                                        1);
+    memory_region_init(&s->mem_space, NULL, "lisa-mem", MEM_SPACE_SIZE);
+    for (int i = 0; i < 2; i++) {
+        memory_region_init_alias(&s->mem_copy[i], NULL, "lisa-phys-copy",
+                                 &s->phys, 0, LISA_PHYS_SIZE);
+        memory_region_add_subregion(&s->mem_space, i * LISA_PHYS_SIZE,
+                                    &s->mem_copy[i]);
+    }
+
+    /* the special I/O space: ROM and MMU registers in every segment */
+    memory_region_init_rom(&s->rom, NULL, "lisa.rom", LISA_ROM_SIZE,
+                           &error_fatal);
+    if (!lisa_load_rom(s, machine, &err)) {
+        error_report_err(err);
+        exit(1);
+    }
+    memory_region_init_io(&s->mmu_regs, NULL, &lisa_mmu_regs_ops, s,
+                          "lisa-mmu", SIO_SPACE_SIZE);
+    memory_region_init(&s->sio_space, NULL, "lisa-special", SIO_SPACE_SIZE);
+    for (int i = 0; i < 128; i++) {
+        g_autofree char *name = g_strdup_printf("lisa.rom-%d", i);
+        g_autofree char *mname = g_strdup_printf("lisa-mmu-%d", i);
+
+        memory_region_init_alias(&s->rom_alias[i], NULL, name, &s->rom, 0,
+                                 LISA_ROM_SIZE);
+        memory_region_add_subregion(&s->sio_space, i << 17,
+                                    &s->rom_alias[i]);
+        memory_region_init_alias(&s->mmu_alias[i], NULL, mname, &s->mmu_regs,
+                                 (i << 17) + 0x8000, 0x4000);
+        memory_region_add_subregion(&s->sio_space, (i << 17) + 0x8000,
+                                    &s->mmu_alias[i]);
+    }
+
+    /* the I/O space: 64 KB, mirrored */
+    memory_region_init(&s->io_block, NULL, "lisa-io", 64 * KiB);
+    memory_region_init_io(&s->slots, NULL, &lisa_slots_ops, s, "lisa-slots",
+                          0xc000);
+    memory_region_add_subregion(&s->io_block, 0, &s->slots);
+    memory_region_init_io(&s->misc_io, NULL, &lisa_misc_ops, s, "lisa-misc",
+                          0x2000);
+    memory_region_add_subregion(&s->io_block, 0xe000, &s->misc_io);
+    memory_region_init(&s->io_space, NULL, "lisa-io-space", IO_SPACE_SIZE);
+    for (int i = 0; i < ARRAY_SIZE(s->io_mirror); i++) {
+        memory_region_init_alias(&s->io_mirror[i], NULL, "lisa-io-mirror",
+                                 &s->io_block, 0, 64 * KiB);
+        memory_region_add_subregion(&s->io_space, i * 64 * KiB,
+                                    &s->io_mirror[i]);
+    }
+
+    memory_region_init_io(&s->parity_space, NULL, &lisa_parity_ops, s,
+                          "lisa-parity", MEM_SPACE_SIZE);
+
+    /* each space 8 times, shifted by 512 bytes more each time */
+    for (int k = 0; k < 8; k++) {
+        memory_region_init_alias(&s->mem_win[k], NULL, "lisa-mem-win",
+                                 &s->mem_space, k * 512,
+                                 MEM_SPACE_SIZE - k * 512);
+        memory_region_add_subregion(sysmem, MEM_WIN(k), &s->mem_win[k]);
+        memory_region_init_alias(&s->io_win[k], NULL, "lisa-io-win",
+                                 &s->io_space, k * 512,
+                                 IO_SPACE_SIZE - k * 512);
+        memory_region_add_subregion(sysmem, IO_WIN(k), &s->io_win[k]);
+        memory_region_init_alias(&s->sio_win[k], NULL, "lisa-special-win",
+                                 &s->sio_space, k * 512,
+                                 SIO_SPACE_SIZE - k * 512);
+        memory_region_add_subregion(sysmem, SIO_WIN(k), &s->sio_win[k]);
+        memory_region_init_alias(&s->parity_win[k], NULL, "lisa-parity-win",
+                                 &s->parity_space, k * 512,
+                                 MEM_SPACE_SIZE - k * 512);
+        memory_region_add_subregion(sysmem, PAR_WIN(k), &s->parity_win[k]);
+    }
+
+    /* the video, with its state ROM */
+    vprom = g_malloc0(256);
+    vpath = qemu_find_file(QEMU_FILE_TYPE_BIOS, "vidstate.rom");
+    vsize = vpath ? load_image_size(vpath, vprom, 256) : -1;
+    if (vsize != 256) {
+        error_report("lisa: no video state ROM: put vidstate.rom where -L "
+                     "points");
+        exit(1);
+    }
+    dev = qdev_new(TYPE_LISA_VIDEO);
+    s->video = LISA_VIDEO(dev);
+    lisa_video_set_rom(s->video, vprom);
+    object_property_set_link(OBJECT(dev), "ram", OBJECT(machine->ram),
+                             &error_abort);
+    qdev_prop_set_uint32(dev, "ram-base", s->ram_base);
+    qdev_prop_set_uint64(dev, "phys-window", MEM_WIN(0));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qemu_allocate_irq(lisa_set_irq, s, IRQ_VINT));
+
+    /* the keyboard VIA, at $FCDD81, and the parallel VIA, at $FCD901 */
+    dev = qdev_new(TYPE_VIA6522);
+    s->kbd_via = VIA6522(dev);
+    qdev_prop_set_uint32(dev, "frequency", LISA_VIA_HZ);
+    qdev_prop_set_uint8(dev, "reg-shift", 1);
+    qdev_prop_set_bit(dev, "odd-only", true);
+    object_property_add_child(OBJECT(machine), "kbd-via", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    via6522_set_ports(s->kbd_via, &lisa_kbd_via_ports, s);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qemu_allocate_irq(lisa_set_irq, s, IRQ_KBDVIA));
+    memory_region_add_subregion(&s->io_block, 0xdd80,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(dev),
+                                                       0));
+
+    dev = qdev_new(TYPE_VIA6522);
+    s->par_via = VIA6522(dev);
+    qdev_prop_set_uint32(dev, "frequency", LISA_VIA_HZ);
+    qdev_prop_set_uint8(dev, "reg-shift", 3);
+    qdev_prop_set_bit(dev, "odd-only", true);
+    object_property_add_child(OBJECT(machine), "par-via", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    via6522_set_ports(s->par_via, &lisa_par_via_ports, s);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qemu_allocate_irq(lisa_set_irq, s, IRQ_PARVIA));
+    memory_region_add_subregion(&s->io_block, 0xd900,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(dev),
+                                                       0));
+
+    /* the COPS */
+    dev = qdev_new(TYPE_LISA_COPS);
+    s->cops = LISA_COPS(dev);
+    object_property_set_link(OBJECT(dev), "via", OBJECT(s->kbd_via),
+                             &error_abort);
+    object_property_add_child(OBJECT(machine), "cops", OBJECT(dev));
+    qdev_realize_and_unref(dev, NULL, &error_fatal);
+    qdev_connect_gpio_out_named(dev, "nmi", 0,
+                                qemu_allocate_irq(lisa_nmi_key, s, 0));
+
+    /* the floppy controller, its shared RAM at $FCC001 */
+    dev = qdev_new(TYPE_LISA_FDC);
+    s->fdc = LISA_FDC(dev);
+    qdev_prop_set_string(dev, "rom", lmc->fdc_rom);
+    qdev_prop_set_uint32(dev, "drive0-type", lmc->drive_type);
+    qdev_prop_set_uint32(dev, "drive1-type",
+                         lmc->drives > 1 ? lmc->drive_type : LISA_DRIVE_NONE);
+    for (int i = 0; i < lmc->drives; i++) {
+        dinfo = drive_get(IF_FLOPPY, 0, i);
+        if (dinfo) {
+            qdev_prop_set_drive_err(dev, i ? "drive1" : "drive0",
+                                    blk_by_legacy_dinfo(dinfo),
+                                    &error_fatal);
+        }
+    }
+    object_property_add_child(OBJECT(machine), "fdc", OBJECT(dev));
+    sbd = SYS_BUS_DEVICE(dev);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    qdev_connect_gpio_out_named(dev, "fdir", 0,
+                                qemu_allocate_irq(lisa_fdc_fdir, s, 0));
+    qdev_connect_gpio_out_named(dev, "diag", 0,
+                                qemu_allocate_irq(lisa_fdc_diag, s, 0));
+    memory_region_add_subregion(&s->io_block, 0xc000,
+                                sysbus_mmio_get_region(sbd, 0));
+
+    /* the SCC: B control, A control, B data, A data at $FCD241 */
+    dev = qdev_new(TYPE_ESCC);
+    s->scc = dev;
+    qdev_prop_set_uint32(dev, "disabled", 0);
+    qdev_prop_set_uint32(dev, "frequency", LISA_SCC_HZ);
+    qdev_prop_set_uint32(dev, "it_shift", 1);
+    qdev_prop_set_bit(dev, "bit_swap", true);
+    qdev_prop_set_chr(dev, "chrA", serial_hd(0));
+    qdev_prop_set_chr(dev, "chrB", serial_hd(1));
+    qdev_prop_set_uint32(dev, "chnBtype", 0);
+    qdev_prop_set_uint32(dev, "chnAtype", 0);
+    object_property_add_child(OBJECT(machine), "scc", OBJECT(dev));
+    sbd = SYS_BUS_DEVICE(dev);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_connect_irq(sbd, 0, qemu_allocate_irq(lisa_set_irq, s, IRQ_SCC_B));
+    sysbus_connect_irq(sbd, 1, qemu_allocate_irq(lisa_set_irq, s, IRQ_SCC_A));
+    memory_region_add_subregion(&s->io_block, 0xd240,
+                                sysbus_mmio_get_region(sbd, 0));
+}
+
+static void lisa_machine_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+    static const char * const valid_cpu_types[] = {
+        M68K_CPU_TYPE_NAME("m68000"),
+        NULL
+    };
+
+    mc->init = lisa_init;
+    mc->reset = lisa_reset;
+    mc->default_cpu_type = M68K_CPU_TYPE_NAME("m68000");
+    mc->valid_cpu_types = valid_cpu_types;
+    mc->default_ram_size = 1 * MiB;
+    mc->default_ram_id = "lisa.ram";
+    mc->max_cpus = 1;
+    mc->block_default_type = IF_FLOPPY;
+}
+
+static void lisa1_machine_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+    LisaMachineClass *lmc = LISA_MACHINE_CLASS(oc);
+
+    mc->desc = "Apple Lisa (two Twiggy drives)";
+    lmc->fdc_rom = "341-0138f.bin";
+    lmc->drive_type = LISA_DRIVE_TWIGGY;
+    lmc->drives = 2;
+}
+
+static void lisa2_machine_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+    LisaMachineClass *lmc = LISA_MACHINE_CLASS(oc);
+
+    mc->desc = "Apple Lisa 2/5 (one 400K drive)";
+    lmc->fdc_rom = "341-0290-b";
+    lmc->drive_type = LISA_DRIVE_SONY;
+    lmc->drives = 1;
+}
+
+static const TypeInfo lisa_machine_types[] = {
+    {
+        .name = TYPE_LISA_MACHINE,
+        .parent = TYPE_MACHINE,
+        .abstract = true,
+        .instance_size = sizeof(LisaState),
+        .class_size = sizeof(LisaMachineClass),
+        .class_init = lisa_machine_class_init,
+    }, {
+        .name = MACHINE_TYPE_NAME("lisa"),
+        .parent = TYPE_LISA_MACHINE,
+        .class_init = lisa1_machine_class_init,
+    }, {
+        .name = MACHINE_TYPE_NAME("lisa2"),
+        .parent = TYPE_LISA_MACHINE,
+        .class_init = lisa2_machine_class_init,
+    },
+};
+
+DEFINE_TYPES(lisa_machine_types)

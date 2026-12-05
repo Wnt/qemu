@@ -1,0 +1,993 @@
+/*
+ * Apple Lisa floppy disk controller: a 6504 running the I/O ROM
+ *
+ * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * The Lisa's floppy controller is a 6504 at 2 MHz with 1 KB of RAM that
+ * the 68000 shares (at $FCC001, odd bytes), a 4 KB ROM at $1000 (the "I/O
+ * ROM": 341-0138-F for the Lisa 1's Twiggy drives, 341-0290-B for the
+ * Lisa 2's Sony drive) and, at $0400-$041F, sixteen addressable latches:
+ * address bits 4-1 pick the latch, bit 0 is its new value, on a read or a
+ * write (MAME's lisafdc.cpp, BSD-3-Clause, gives the map):
+ *
+ *   0-3 PH0-PH3     4 HDS (head)     5 LSS clock    6 Q6    7 Q7
+ *   8 DR1   9 DR2   10 MT0   11 MT1   12 DIS   14 DSKDIAG   15 FDIR
+ *
+ * The disk data goes through a state machine like the Disk II's: with Q6
+ * and Q7 low, reads of $0400-$040E (even) return the data latch, whose bit
+ * 7 is set once a whole nibble has come in; with Q6 high they return the
+ * drive's sense line in bit 7; with Q7 high, a write with Q6 high loads a
+ * nibble to be written.  Here the latch is functional: the track under the
+ * head is a ring of nibbles, one every 32 cycles of the 6504 (2 us bit
+ * cells), and a read returns the nibble under the head once.
+ *
+ * The Lisa 2's Sony drive is driven as on a Macintosh: PH0-PH2 (CA0-CA2)
+ * and HDS (SEL) pick one of sixteen status lines to sense, and a rising
+ * PH3 (LSTRB) runs a command.  Its tracks are built from the image in the
+ * Macintosh GCR format (address marks D5 AA 96, data marks D5 AA AD, 12
+ * tag and 512 data bytes encoded 6-and-2 with three running checksums),
+ * after MAME's flopimg.cpp (BSD-3-Clause), and what the ROM writes is
+ * decoded back into the image.
+ *
+ * Images are DiskCopy 4.2 files (tags kept) or raw 400 KB images.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/log.h"
+#include "qemu/timer.h"
+#include "qemu/datadir.h"
+#include "qapi/error.h"
+#include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
+#include "hw/core/loader.h"
+#include "hw/block/lisa_fdc.h"
+#include "system/block-backend.h"
+#include "migration/vmstate.h"
+#include "trace.h"
+
+#define FDC_HZ          2000000
+#define NIBBLE_CYCLES   32
+#define SLICE_NS        (100 * SCALE_US)
+
+#define DC42_HEADER     0x54
+#define TAG_SIZE        12
+#define SECTOR_SIZE     512
+
+/* latches */
+enum {
+    L_PH0 = 0, L_PH1, L_PH2, L_PH3, L_HDS, L_LSS, L_Q6, L_Q7,
+    L_DR1, L_DR2, L_MT0, L_MT1, L_DIS, L_NC, L_DIAG, L_FDIR,
+};
+
+static const uint8_t gcr6fw[0x40] = {
+    0x96, 0x97, 0x9a, 0x9b, 0x9d, 0x9e, 0x9f, 0xa6,
+    0xa7, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xb2, 0xb3,
+    0xb4, 0xb5, 0xb6, 0xb7, 0xb9, 0xba, 0xbb, 0xbc,
+    0xbd, 0xbe, 0xbf, 0xcb, 0xcd, 0xce, 0xcf, 0xd3,
+    0xd6, 0xd7, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde,
+    0xdf, 0xe5, 0xe6, 0xe7, 0xe9, 0xea, 0xeb, 0xec,
+    0xed, 0xee, 0xef, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6,
+    0xf7, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe, 0xff,
+};
+
+static uint8_t gcr6bw[0x100];
+
+/* -------- the Sony 400K geometry -------- */
+
+static int sony_sectors(int cyl)
+{
+    return 12 - MIN(cyl / 16, 4);
+}
+
+static int sony_first_sector(int cyl)
+{
+    int n = 0;
+
+    for (int c = 0; c < cyl; c++) {
+        n += sony_sectors(c);
+    }
+    return n;
+}
+
+/* nibbles in one turn: 60 / rpm / 16 us, for 394..590 rpm */
+static uint32_t sony_track_nibbles(int cyl)
+{
+    static const int rpm[5] = { 394, 429, 472, 525, 590 };
+
+    return 60 * 1000000 / rpm[MIN(cyl / 16, 4)] / 16;
+}
+
+/* -------- images -------- */
+
+static uint32_t dc42_checksum(const uint8_t *p, size_t len)
+{
+    uint32_t sum = 0;
+
+    for (size_t i = 0; i + 1 < len; i += 2) {
+        sum += lduw_be_p(p + i);
+        sum = (sum >> 1) | (sum << 31);
+    }
+    return sum;
+}
+
+static void floppy_unload(LisaFloppy *d)
+{
+    g_free(d->data);
+    g_free(d->tags);
+    g_free(d->track);
+    d->data = d->tags = d->track = NULL;
+    d->inserted = false;
+    d->track_cyl = -1;
+}
+
+static bool floppy_load(LisaFloppy *d, Error **errp)
+{
+    int64_t size;
+    uint8_t h[DC42_HEADER];
+    uint32_t dsize, tsize;
+
+    floppy_unload(d);
+    if (!d->blk || !blk_is_inserted(d->blk)) {
+        return true;
+    }
+    size = blk_getlength(d->blk);
+    if (size < 0) {
+        error_setg(errp, "lisa-fdc: cannot get the size of the image");
+        return false;
+    }
+    d->wprot = !blk_is_writable(d->blk);
+    d->track_cyl = -1;
+
+    if (size == 409600) {
+        /* a raw image: data only */
+        d->dc42 = false;
+        d->sectors = 800;
+        d->format = 0x02;
+        d->data = g_malloc(size);
+        d->tags = g_malloc0(d->sectors * TAG_SIZE);
+        d->tags_present = false;
+        if (blk_pread(d->blk, 0, size, d->data, 0) < 0) {
+            error_setg(errp, "lisa-fdc: cannot read the image");
+            floppy_unload(d);
+            return false;
+        }
+        d->inserted = true;
+        return true;
+    }
+
+    if (size < DC42_HEADER || blk_pread(d->blk, 0, DC42_HEADER, h, 0) < 0) {
+        error_setg(errp, "lisa-fdc: cannot read the image");
+        return false;
+    }
+    dsize = ldl_be_p(h + 0x40);
+    tsize = ldl_be_p(h + 0x44);
+    if (h[0] >= 64 || lduw_be_p(h + 0x52) != 0x0100 ||
+        DC42_HEADER + (int64_t)dsize + tsize > size ||
+        dsize % SECTOR_SIZE) {
+        error_setg(errp, "lisa-fdc: the image is neither a DiskCopy 4.2 "
+                   "image nor a raw 400 KB one");
+        return false;
+    }
+    d->dc42 = true;
+    d->format = h[0x51];
+    d->sectors = dsize / SECTOR_SIZE;
+    if (d->type == LISA_DRIVE_SONY && d->sectors != 800) {
+        error_setg(errp, "lisa-fdc: a Sony drive takes 400 KB disks, not "
+                   "%u sectors", d->sectors);
+        return false;
+    }
+    d->data = g_malloc(dsize);
+    d->tags = g_malloc0(d->sectors * TAG_SIZE);
+    d->tags_present = tsize == d->sectors * TAG_SIZE;
+    if (blk_pread(d->blk, DC42_HEADER, dsize, d->data, 0) < 0 ||
+        (d->tags_present &&
+         blk_pread(d->blk, DC42_HEADER + dsize, tsize, d->tags, 0) < 0)) {
+        error_setg(errp, "lisa-fdc: cannot read the image");
+        floppy_unload(d);
+        return false;
+    }
+    d->inserted = true;
+    return true;
+}
+
+/* Write sectors back, and the DC42 checksums */
+static void floppy_save_sector(LisaFloppy *d, uint32_t lba)
+{
+    if (!d->blk || d->wprot) {
+        return;
+    }
+    if (!d->dc42) {
+        blk_pwrite(d->blk, lba * SECTOR_SIZE, SECTOR_SIZE,
+                   d->data + lba * SECTOR_SIZE, 0);
+        return;
+    }
+    blk_pwrite(d->blk, DC42_HEADER + lba * SECTOR_SIZE, SECTOR_SIZE,
+               d->data + lba * SECTOR_SIZE, 0);
+    if (d->tags_present) {
+        blk_pwrite(d->blk, DC42_HEADER + d->sectors * SECTOR_SIZE +
+                   lba * TAG_SIZE, TAG_SIZE, d->tags + lba * TAG_SIZE, 0);
+    }
+}
+
+static void floppy_save_checksums(LisaFloppy *d)
+{
+    uint8_t sums[8];
+    uint32_t tsum = 0;
+
+    if (!d->blk || d->wprot || !d->dc42) {
+        return;
+    }
+    stl_be_p(sums, dc42_checksum(d->data, d->sectors * SECTOR_SIZE));
+    if (d->tags_present && d->sectors > 1) {
+        /* the first sector's tags are left out */
+        tsum = dc42_checksum(d->tags + TAG_SIZE,
+                             (d->sectors - 1) * TAG_SIZE);
+    }
+    stl_be_p(sums + 4, tsum);
+    blk_pwrite(d->blk, 0x48, 8, sums, 0);
+}
+
+/* -------- tracks -------- */
+
+static void track_put(uint8_t *t, uint32_t *pos, uint8_t v)
+{
+    t[(*pos)++] = v;
+}
+
+/* Build the track under the head of a Sony drive from the image */
+static void sony_build_track(LisaFloppy *d)
+{
+    int cyl = d->cyl, side = d->side;
+    int ns = sony_sectors(cyl);
+    uint32_t len = sony_track_nibbles(cyl);
+    uint32_t per = (len - 64) / ns;
+    uint32_t pos = 0;
+    int order[12], si = 0;
+
+    g_free(d->track);
+    d->track = g_malloc(len);
+    memset(d->track, 0xff, len);
+    d->track_len = len;
+    d->track_cyl = cyl;
+    d->track_side = side;
+    d->track_dirty = false;
+    if (!d->inserted || side) {
+        /* a single-sided disk has nothing on its other side */
+        if (!d->inserted) {
+            memset(d->track, 0, len);
+        }
+        return;
+    }
+
+    /* the physical order of the sectors: 2:1 interleave */
+    for (int i = 0; i < ns; i++) {
+        order[si] = i;
+        si = (si + 2) % ns;
+        if (si == 0) {
+            si = 1;
+        }
+    }
+
+    pos = 64;
+    for (int s = 0; s < ns; s++) {
+        uint32_t start = pos;
+        uint32_t lba = sony_first_sector(cyl) + order[s];
+        uint8_t sec = order[s];
+        uint8_t hside = (cyl & 0x40) ? 1 : 0;
+        uint8_t fmt = d->format & 0x3f;
+        const uint8_t *tag = d->tags + lba * TAG_SIZE;
+        const uint8_t *data = d->data + lba * SECTOR_SIZE;
+        uint8_t ca = 0, cb = 0, cc = 0;
+
+        for (int i = 0; i < 6; i++) {
+            track_put(d->track, &pos, 0xff);
+        }
+        track_put(d->track, &pos, 0xd5);
+        track_put(d->track, &pos, 0xaa);
+        track_put(d->track, &pos, 0x96);
+        track_put(d->track, &pos, gcr6fw[cyl & 0x3f]);
+        track_put(d->track, &pos, gcr6fw[sec & 0x3f]);
+        track_put(d->track, &pos, gcr6fw[hside]);
+        track_put(d->track, &pos, gcr6fw[fmt]);
+        track_put(d->track, &pos,
+                  gcr6fw[((cyl & 0x3f) ^ sec ^ hside ^ fmt) & 0x3f]);
+        track_put(d->track, &pos, 0xde);
+        track_put(d->track, &pos, 0xaa);
+        track_put(d->track, &pos, 0xff);
+        for (int i = 0; i < 5; i++) {
+            track_put(d->track, &pos, 0xff);
+        }
+        track_put(d->track, &pos, 0xd5);
+        track_put(d->track, &pos, 0xaa);
+        track_put(d->track, &pos, 0xad);
+        track_put(d->track, &pos, gcr6fw[sec & 0x3f]);
+
+        for (int i = 0; i < 175; i++) {
+            uint8_t v[3];
+            uint8_t va, vb, vc;
+            uint16_t suma, sumb;
+
+            for (int k = 0; k < 3; k++) {
+                int b = 3 * i + k;
+
+                v[k] = b < TAG_SIZE ? tag[b] :
+                       b < TAG_SIZE + SECTOR_SIZE ? data[b - TAG_SIZE] : 0;
+            }
+            va = v[0];
+            vb = v[1];
+            vc = v[2];
+            cc = (cc << 1) | (cc >> 7);
+            suma = ca + va + (cc & 1);
+            ca = suma;
+            va ^= cc;
+            sumb = cb + vb + (suma >> 8);
+            cb = sumb;
+            vb ^= ca;
+            if (i != 174) {
+                cc = cc + vc + (sumb >> 8);
+            }
+            vc ^= cb;
+            track_put(d->track, &pos, gcr6fw[((va >> 2) & 0x30) |
+                                             ((vb >> 4) & 0x0c) |
+                                             ((vc >> 6) & 0x03)]);
+            track_put(d->track, &pos, gcr6fw[va & 0x3f]);
+            track_put(d->track, &pos, gcr6fw[vb & 0x3f]);
+            if (i != 174) {
+                track_put(d->track, &pos, gcr6fw[vc & 0x3f]);
+            }
+        }
+        track_put(d->track, &pos, gcr6fw[((ca >> 2) & 0x30) |
+                                         ((cb >> 4) & 0x0c) |
+                                         ((cc >> 6) & 0x03)]);
+        track_put(d->track, &pos, gcr6fw[ca & 0x3f]);
+        track_put(d->track, &pos, gcr6fw[cb & 0x3f]);
+        track_put(d->track, &pos, gcr6fw[cc & 0x3f]);
+        track_put(d->track, &pos, 0xde);
+        track_put(d->track, &pos, 0xaa);
+        track_put(d->track, &pos, 0xff);
+        /* the gap to the next sector */
+        pos = start + per;
+    }
+}
+
+static uint8_t track_nib(LisaFloppy *d, uint32_t pos)
+{
+    return d->track[pos % d->track_len];
+}
+
+/* Decode the sectors of a written track back into the image */
+static void sony_decode_track(LisaFloppy *d)
+{
+    int cyl = d->track_cyl;
+    int ns = sony_sectors(cyl);
+    uint32_t len = d->track_len;
+    bool changed = false;
+
+    d->track_dirty = false;
+    if (!d->inserted || d->track_side || !d->track) {
+        return;
+    }
+    for (uint32_t p = 0; p < len; p++) {
+        uint8_t h[7], buf[TAG_SIZE + SECTOR_SIZE + 3];
+        uint8_t ca = 0, cb = 0, cc = 0;
+        uint32_t q, lba;
+        uint8_t tr, se, v2, v3;
+        bool found = false;
+
+        if (track_nib(d, p) != 0xd5 || track_nib(d, p + 1) != 0xaa ||
+            track_nib(d, p + 2) != 0x96) {
+            continue;
+        }
+        for (int i = 0; i < 7; i++) {
+            h[i] = track_nib(d, p + 3 + i);
+        }
+        v2 = gcr6bw[h[2]];
+        v3 = gcr6bw[h[3]];
+        tr = gcr6bw[h[0]] | ((v2 & 1) ? 0x40 : 0);
+        se = gcr6bw[h[1]];
+        if (((tr ^ se ^ v2 ^ v3) & 0x3f) != gcr6bw[h[4]] || se >= ns ||
+            h[5] != 0xde || h[6] != 0xaa || tr != cyl) {
+            continue;
+        }
+        /* the data mark, before the next address mark */
+        for (q = p + 10; q < p + 10 + 64; q++) {
+            if (track_nib(d, q) == 0xd5 && track_nib(d, q + 1) == 0xaa) {
+                if (track_nib(d, q + 2) == 0xad) {
+                    found = true;
+                }
+                break;
+            }
+        }
+        if (!found) {
+            continue;
+        }
+        q += 4;     /* the marks and the sector number */
+        for (int i = 0; i < 175; i++) {
+            uint8_t e0 = gcr6bw[track_nib(d, q++)];
+            uint8_t e1 = gcr6bw[track_nib(d, q++)];
+            uint8_t e2 = gcr6bw[track_nib(d, q++)];
+            uint8_t e3 = i < 174 ? gcr6bw[track_nib(d, q++)] : 0;
+            uint8_t va = ((e0 << 2) & 0xc0) | e1;
+            uint8_t vb = ((e0 << 4) & 0xc0) | e2;
+            uint8_t vc = ((e0 << 6) & 0xc0) | e3;
+            uint16_t suma, sumb;
+
+            cc = (cc << 1) | (cc >> 7);
+            va ^= cc;
+            suma = ca + va + (cc & 1);
+            ca = suma;
+            vb ^= ca;
+            sumb = cb + vb + (suma >> 8);
+            cb = sumb;
+            vc ^= cb;
+            buf[3 * i] = va;
+            buf[3 * i + 1] = vb;
+            if (i != 174) {
+                cc = cc + vc + (sumb >> 8);
+                buf[3 * i + 2] = vc;
+            }
+        }
+        {
+            uint8_t e0 = gcr6bw[track_nib(d, q)];
+            uint8_t e1 = gcr6bw[track_nib(d, q + 1)];
+            uint8_t e2 = gcr6bw[track_nib(d, q + 2)];
+            uint8_t e3 = gcr6bw[track_nib(d, q + 3)];
+
+            if ((((e0 << 2) & 0xc0) | e1) != ca ||
+                (((e0 << 4) & 0xc0) | e2) != cb ||
+                (((e0 << 6) & 0xc0) | e3) != cc) {
+                qemu_log_mask(LOG_GUEST_ERROR, "lisa-fdc: bad data checksum "
+                              "writing track %d sector %d\n", cyl, se);
+                continue;
+            }
+        }
+        lba = sony_first_sector(cyl) + se;
+        if (memcmp(d->tags + lba * TAG_SIZE, buf, TAG_SIZE) ||
+            memcmp(d->data + lba * SECTOR_SIZE, buf + TAG_SIZE,
+                   SECTOR_SIZE)) {
+            memcpy(d->tags + lba * TAG_SIZE, buf, TAG_SIZE);
+            memcpy(d->data + lba * SECTOR_SIZE, buf + TAG_SIZE, SECTOR_SIZE);
+            floppy_save_sector(d, lba);
+            changed = true;
+        }
+        d->format = (d->format & ~0x3f) | (v3 & 0x3f);
+    }
+    if (changed) {
+        floppy_save_checksums(d);
+    }
+}
+
+static void floppy_flush_track(LisaFloppy *d)
+{
+    if (d->track_dirty && d->type == LISA_DRIVE_SONY) {
+        sony_decode_track(d);
+    }
+}
+
+/* The track under the head, built if the head moved */
+static LisaFloppy *fdc_track(LisaFDCState *s)
+{
+    LisaFloppy *d;
+
+    if (s->sel != 1 && s->sel != 2) {
+        return NULL;
+    }
+    d = &s->drive[s->sel - 1];
+    if (d->type == LISA_DRIVE_NONE) {
+        return NULL;
+    }
+    if (d->track_cyl != d->cyl || d->track_side != d->side || !d->track) {
+        floppy_flush_track(d);
+        if (d->type == LISA_DRIVE_SONY) {
+            sony_build_track(d);
+        } else {
+            /* Twiggy: not yet */
+            g_free(d->track);
+            d->track_len = 4096;
+            d->track = g_malloc0(d->track_len);
+            d->track_cyl = d->cyl;
+            d->track_side = d->side;
+        }
+    }
+    return d;
+}
+
+/* -------- the drive's sense line and commands -------- */
+
+static LisaFloppy *fdc_selected(LisaFDCState *s)
+{
+    if (s->sel == 1 || s->sel == 2) {
+        LisaFloppy *d = &s->drive[s->sel - 1];
+
+        if (d->type != LISA_DRIVE_NONE) {
+            return d;
+        }
+    }
+    return NULL;
+}
+
+static int64_t fdc_cycles(LisaFDCState *s)
+{
+    return s->cpu.cycles;
+}
+
+static bool sony_sense(LisaFDCState *s, LisaFloppy *d)
+{
+    int reg = (s->phases & 7) | (s->hds ? 8 : 0);
+
+    switch (reg) {
+    case 0x0:   /* step direction */
+        return d->dir_down;
+    case 0x1:   /* step in progress: never */
+        return true;
+    case 0x2:   /* motor off */
+        return !d->motor;
+    case 0x3:   /* disk switched: low after an insert */
+        return !d->dskchg;
+    case 0x4:   /* read data, lower head */
+    case 0xc:   /* read data, upper head */
+        return false;
+    case 0x5:   /* a SuperDrive */
+        return false;
+    case 0x6:   /* double sided */
+        return false;
+    case 0x7:   /* no drive */
+        return false;
+    case 0x8:   /* no disk in place */
+        return !d->inserted;
+    case 0x9:   /* not write protected */
+        return !d->wprot;
+    case 0xa:   /* not on track 0 */
+        return d->cyl != 0;
+    case 0xb: { /* tachometer: 60 pulses a turn */
+        uint32_t len = sony_track_nibbles(d->cyl) * NIBBLE_CYCLES;
+        uint32_t pos = fdc_cycles(s) % len;
+
+        if (!d->inserted || !d->motor) {
+            return false;
+        }
+        return (pos * 120 / len) & 1;
+    }
+    case 0xd:   /* MFM mode: never */
+        return false;
+    case 0xe:   /* not ready */
+        return !(d->inserted && d->motor);
+    case 0xf:   /* new interface */
+        return false;
+    }
+    return true;
+}
+
+static void sony_command(LisaFDCState *s, LisaFloppy *d)
+{
+    int reg = (s->phases & 7) | (s->hds ? 8 : 0);
+
+    trace_lisa_fdc_sony_command(reg);
+    switch (reg) {
+    case 0x0:
+        d->dir_down = false;
+        break;
+    case 0x1:   /* step */
+        if (d->dir_down) {
+            if (d->cyl > 0) {
+                d->cyl--;
+            }
+        } else if (d->cyl < 79) {
+            d->cyl++;
+        }
+        break;
+    case 0x2:
+        d->motor = true;
+        break;
+    case 0x4:
+        d->dir_down = true;
+        break;
+    case 0x6:
+        d->motor = false;
+        floppy_flush_track(d);
+        break;
+    case 0x7:   /* eject */
+        floppy_flush_track(d);
+        floppy_unload(d);
+        d->motor = false;
+        break;
+    case 0xc:   /* clear the disk switched signal */
+        d->dskchg = false;
+        break;
+    }
+}
+
+static bool fdc_sense(LisaFDCState *s)
+{
+    LisaFloppy *d = fdc_selected(s);
+
+    if (!d) {
+        return true;
+    }
+    if (d->type == LISA_DRIVE_SONY) {
+        return sony_sense(s, d);
+    }
+    /* Twiggy: write protect on the sense line; no disk yet */
+    return true;
+}
+
+/* -------- the data path -------- */
+
+static uint8_t fdc_read_data(LisaFDCState *s)
+{
+    LisaFloppy *d = fdc_track(s);
+    int64_t pos = fdc_cycles(s) / NIBBLE_CYCLES;
+    uint8_t v;
+
+    if (!d || !d->inserted || !d->motor || !d->track) {
+        return 0;
+    }
+    v = track_nib(d, pos);
+    if (pos == s->last_read_pos) {
+        /* already read: the next nibble is still coming in */
+        return v & 0x7f;
+    }
+    s->last_read_pos = pos;
+    return v;
+}
+
+static void fdc_write_data(LisaFDCState *s, uint8_t val)
+{
+    LisaFloppy *d = fdc_track(s);
+
+    if (!d || !d->inserted || !d->motor || d->wprot || !d->track) {
+        return;
+    }
+    d->track[s->write_pos % d->track_len] = val;
+    s->write_pos++;
+    d->track_dirty = true;
+}
+
+/* -------- the latches -------- */
+
+static void fdc_set_latch(LisaFDCState *s, int n, bool v)
+{
+    bool old = (s->latch >> n) & 1;
+    LisaFloppy *d;
+
+    if (v) {
+        s->latch |= 1 << n;
+    } else {
+        s->latch &= ~(1 << n);
+    }
+    if (old == v) {
+        return;
+    }
+    switch (n) {
+    case L_PH0:
+    case L_PH1:
+    case L_PH2:
+    case L_PH3:
+        s->phases = s->latch & 15;
+        d = fdc_selected(s);
+        if (n == L_PH3 && v && d && d->type == LISA_DRIVE_SONY) {
+            sony_command(s, d);
+        }
+        break;
+    case L_HDS:
+        s->hds = v;
+        d = fdc_selected(s);
+        if (d && d->type == LISA_DRIVE_SONY) {
+            /* a single sided drive: SEL only picks status lines */
+            break;
+        }
+        if (d) {
+            d->side = v;
+        }
+        break;
+    case L_Q6:
+        s->q6 = v;
+        break;
+    case L_Q7:
+        if (v && !s->q7) {
+            /* writing starts under the head */
+            s->write_pos = fdc_cycles(s) / NIBBLE_CYCLES;
+        }
+        s->q7 = v;
+        if (!v) {
+            d = fdc_selected(s);
+            if (d && d->track_dirty) {
+                floppy_flush_track(d);
+            }
+        }
+        break;
+    case L_DR1:
+    case L_DR2:
+        s->sel = (s->latch >> L_DR1) & 3;
+        break;
+    case L_DIAG:
+        qemu_set_irq(s->diag, v);
+        break;
+    case L_FDIR:
+        qemu_set_irq(s->fdir, v);
+        break;
+    }
+}
+
+static uint8_t fdc_io(LisaFDCState *s, uint16_t addr, bool write, uint8_t val)
+{
+    fdc_set_latch(s, (addr >> 1) & 15, addr & 1);
+    if (write) {
+        if (s->q7 && s->q6) {
+            fdc_write_data(s, val);
+        }
+        return 0;
+    }
+    if ((addr & 0x31) != 0x00) {
+        return 0;
+    }
+    if (s->q7) {
+        return 0xff;
+    }
+    if (s->q6) {
+        return fdc_sense(s) ? 0x80 : 0x00;
+    }
+    return fdc_read_data(s);
+}
+
+/* -------- the 6504 -------- */
+
+static uint8_t fdc_cpu_read(void *opaque, uint16_t addr)
+{
+    LisaFDCState *s = opaque;
+
+    addr &= 0x1fff;
+    if (addr < 0x400) {
+        return s->ram[addr];
+    }
+    if (addr >= 0x1000) {
+        return s->rom[addr & 0xfff];
+    }
+    if (addr < 0x420) {
+        return fdc_io(s, addr, false, 0);
+    }
+    return 0xff;
+}
+
+static void fdc_cpu_write(void *opaque, uint16_t addr, uint8_t val)
+{
+    LisaFDCState *s = opaque;
+
+    addr &= 0x1fff;
+    if (addr < 0x400) {
+        s->ram[addr] = val;
+    } else if (addr < 0x420) {
+        fdc_io(s, addr, true, val);
+    }
+}
+
+/* Run the 6504 up to the present */
+static void fdc_sync(LisaFDCState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t target = muldiv64(now - s->epoch_ns, FDC_HZ,
+                              NANOSECONDS_PER_SECOND);
+
+    while ((int64_t)s->cpu.cycles < target) {
+        m6502_step(&s->cpu);
+    }
+}
+
+static void fdc_timer(void *opaque)
+{
+    LisaFDCState *s = opaque;
+
+    fdc_sync(s);
+    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SLICE_NS);
+}
+
+/* -------- the 68000's side -------- */
+
+static uint64_t fdc_ram_read(void *opaque, hwaddr addr, unsigned size)
+{
+    LisaFDCState *s = opaque;
+
+    if (!(addr & 1)) {
+        return 0xff;
+    }
+    fdc_sync(s);
+    return s->ram[(addr >> 1) & (LISA_FDC_RAM - 1)];
+}
+
+static void fdc_ram_write(void *opaque, hwaddr addr, uint64_t val,
+                          unsigned size)
+{
+    LisaFDCState *s = opaque;
+
+    if (!(addr & 1)) {
+        return;
+    }
+    fdc_sync(s);
+    s->ram[(addr >> 1) & (LISA_FDC_RAM - 1)] = val;
+}
+
+static const MemoryRegionOps fdc_ram_ops = {
+    .read = fdc_ram_read,
+    .write = fdc_ram_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 1,
+    },
+};
+
+/* -------- media changes -------- */
+
+static void fdc_change_media(void *opaque, bool load, Error **errp)
+{
+    LisaFloppy *d = opaque;
+
+    floppy_flush_track(d);
+    if (load) {
+        if (floppy_load(d, errp)) {
+            d->dskchg = d->inserted;
+        }
+    } else {
+        floppy_unload(d);
+    }
+}
+
+static const BlockDevOps fdc_block_ops = {
+    .change_media_cb = fdc_change_media,
+};
+
+static void lisa_fdc_reset_hold(Object *obj, ResetType type)
+{
+    LisaFDCState *s = LISA_FDC(obj);
+
+    s->latch = 0;
+    s->phases = 0;
+    s->hds = false;
+    s->q6 = s->q7 = false;
+    s->sel = 0;
+    s->last_read_pos = -1;
+    qemu_set_irq(s->fdir, 0);
+    qemu_set_irq(s->diag, 0);
+    s->epoch_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    m6502_reset(&s->cpu);
+    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SLICE_NS);
+    for (int i = 0; i < LISA_FDC_DRIVES; i++) {
+        s->drive[i].motor = false;
+        s->drive[i].cyl = 0;
+    }
+}
+
+static void lisa_fdc_realize(DeviceState *dev, Error **errp)
+{
+    LisaFDCState *s = LISA_FDC(dev);
+    g_autofree char *path = NULL;
+    int size;
+
+    if (!s->romfile) {
+        error_setg(errp, "lisa-fdc: no I/O ROM");
+        return;
+    }
+    path = qemu_find_file(QEMU_FILE_TYPE_BIOS, s->romfile);
+    if (!path) {
+        error_setg(errp, "lisa-fdc: I/O ROM '%s' not found", s->romfile);
+        return;
+    }
+    size = load_image_size(path, s->rom, LISA_FDC_ROM);
+    if (size != LISA_FDC_ROM) {
+        error_setg(errp, "lisa-fdc: I/O ROM '%s' is not 4 KB", path);
+        return;
+    }
+
+    for (int i = 0; i < 0x40; i++) {
+        gcr6bw[gcr6fw[i]] = i;
+    }
+
+    memory_region_init_io(&s->ram_io, OBJECT(s), &fdc_ram_ops, s,
+                          "lisa-fdc-ram", 2 * LISA_FDC_RAM);
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->ram_io);
+
+    s->cpu.read = fdc_cpu_read;
+    s->cpu.write = fdc_cpu_write;
+    s->cpu.opaque = s;
+    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, fdc_timer, s);
+
+    for (int i = 0; i < LISA_FDC_DRIVES; i++) {
+        LisaFloppy *d = &s->drive[i];
+
+        d->fdc = s;
+        d->track_cyl = -1;
+        if (d->type == LISA_DRIVE_NONE) {
+            continue;
+        }
+        if (d->blk) {
+            blk_set_dev_ops(d->blk, &fdc_block_ops, d);
+            if (!floppy_load(d, errp)) {
+                return;
+            }
+        }
+    }
+}
+
+static void lisa_fdc_init(Object *obj)
+{
+    LisaFDCState *s = LISA_FDC(obj);
+
+    qdev_init_gpio_out_named(DEVICE(obj), &s->fdir, "fdir", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->diag, "diag", 1);
+}
+
+static void lisa_fdc_unrealize(DeviceState *dev)
+{
+    LisaFDCState *s = LISA_FDC(dev);
+
+    for (int i = 0; i < LISA_FDC_DRIVES; i++) {
+        floppy_flush_track(&s->drive[i]);
+        floppy_unload(&s->drive[i]);
+    }
+}
+
+static const VMStateDescription vmstate_lisa_fdc = {
+    .name = "lisa-fdc",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT(cpu, LisaFDCState, 1, vmstate_m6502, M6502),
+        VMSTATE_UINT8_ARRAY(ram, LisaFDCState, LISA_FDC_RAM),
+        VMSTATE_INT64(epoch_ns, LisaFDCState),
+        VMSTATE_UINT16(latch, LisaFDCState),
+        VMSTATE_UINT8(phases, LisaFDCState),
+        VMSTATE_BOOL(hds, LisaFDCState),
+        VMSTATE_BOOL(q6, LisaFDCState),
+        VMSTATE_BOOL(q7, LisaFDCState),
+        VMSTATE_UINT8(sel, LisaFDCState),
+        VMSTATE_INT64(last_read_pos, LisaFDCState),
+        VMSTATE_INT64(write_pos, LisaFDCState),
+        VMSTATE_TIMER_PTR(timer, LisaFDCState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const Property lisa_fdc_properties[] = {
+    DEFINE_PROP_STRING("rom", LisaFDCState, romfile),
+    DEFINE_PROP_UINT32("drive0-type", LisaFDCState, drive[0].type,
+                       LISA_DRIVE_SONY),
+    DEFINE_PROP_UINT32("drive1-type", LisaFDCState, drive[1].type,
+                       LISA_DRIVE_NONE),
+    DEFINE_PROP_DRIVE("drive0", LisaFDCState, drive[0].blk),
+    DEFINE_PROP_DRIVE("drive1", LisaFDCState, drive[1].blk),
+};
+
+static void lisa_fdc_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+    ResettableClass *rc = RESETTABLE_CLASS(oc);
+
+    dc->realize = lisa_fdc_realize;
+    dc->unrealize = lisa_fdc_unrealize;
+    dc->vmsd = &vmstate_lisa_fdc;
+    rc->phases.hold = lisa_fdc_reset_hold;
+    device_class_set_props(dc, lisa_fdc_properties);
+    set_bit(DEVICE_CATEGORY_STORAGE, dc->categories);
+}
+
+static const TypeInfo lisa_fdc_info = {
+    .name = TYPE_LISA_FDC,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(LisaFDCState),
+    .instance_init = lisa_fdc_init,
+    .class_init = lisa_fdc_class_init,
+};
+
+static void lisa_fdc_register_types(void)
+{
+    type_register_static(&lisa_fdc_info);
+}
+
+type_init(lisa_fdc_register_types)

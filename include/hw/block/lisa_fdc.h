@@ -1,0 +1,93 @@
+/*
+ * Apple Lisa floppy disk controller: a 6504 running the I/O ROM
+ *
+ * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#ifndef HW_BLOCK_LISA_FDC_H
+#define HW_BLOCK_LISA_FDC_H
+
+#include "hw/core/sysbus.h"
+#include "hw/misc/m6502.h"
+#include "system/block-backend.h"
+#include "qom/object.h"
+
+#define TYPE_LISA_FDC "lisa-fdc"
+OBJECT_DECLARE_SIMPLE_TYPE(LisaFDCState, LISA_FDC)
+
+enum {
+    LISA_DRIVE_NONE = 0,
+    LISA_DRIVE_TWIGGY = 1,
+    LISA_DRIVE_SONY = 2,    /* 400K, single sided */
+};
+
+#define LISA_FDC_DRIVES 2
+#define LISA_FDC_RAM    1024
+#define LISA_FDC_ROM    4096
+
+typedef struct LisaFDCState LisaFDCState;
+
+typedef struct LisaFloppy {
+    LisaFDCState *fdc;
+    BlockBackend *blk;
+    uint32_t type;
+
+    /* the medium: data and 12-byte tags of every sector, in memory */
+    bool inserted;
+    bool wprot;
+    bool dc42;              /* the image is a DiskCopy 4.2 file */
+    uint8_t format;         /* the DC42 format byte, also in the headers */
+    uint32_t sectors;
+    uint8_t *data;
+    uint8_t *tags;
+    bool tags_present;      /* the image file holds the tags */
+
+    /* the drive */
+    int cyl;
+    bool side;
+    bool dir_down;          /* step towards track 0 */
+    bool motor;
+    bool dskchg;            /* set when a disk was inserted */
+
+    /* the track under the head, as nibbles */
+    uint8_t *track;
+    uint32_t track_len;
+    int track_cyl, track_side;
+    bool track_dirty;
+} LisaFloppy;
+
+struct LisaFDCState {
+    SysBusDevice parent_obj;
+
+    MemoryRegion ram_io;    /* the shared RAM as the 68000 sees it */
+    qemu_irq fdir;          /* the interrupt to the 68000 */
+    qemu_irq diag;          /* DSKDIAG: the self test passed */
+
+    /* properties */
+    char *romfile;
+    uint32_t drive_type;
+
+    M6502 cpu;
+    uint8_t ram[LISA_FDC_RAM];
+    uint8_t rom[LISA_FDC_ROM];
+    int64_t epoch_ns;       /* virtual time of the 6504's cycle 0 */
+    QEMUTimer *timer;
+
+    /* the latches */
+    uint16_t latch;
+    uint8_t phases;         /* PH0..PH3 */
+    bool hds;
+    bool q6, q7;
+    uint8_t sel;            /* DR1 | DR2 << 1 */
+
+    /* the data path */
+    int64_t last_read_pos;
+    int64_t write_pos;
+    uint8_t data_latch;
+
+    LisaFloppy drive[LISA_FDC_DRIVES];
+};
+
+#endif
