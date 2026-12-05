@@ -1,0 +1,12 @@
+@echo off
+cd /d "%~dp0"
+rem MacWorks XL 3.0 on a Macintosh XL (macxl): 68000, 1 MB RAM, 608x431 screen, 10 MB Widget. See run.sh.
+bin\windows-x86_64\qemu-system-m68k.exe ^
+ -name "MacWorks XL 3.0 68000 MACINTOSH XL" ^
+ -M macxl -m 1 ^
+ -icount shift=11,align=off,sleep=on ^
+ -global lisa-fdc.pram=pram.bin ^
+ -drive file=widget.aif,if=ide,format=aaruformat ^
+ -drive if=floppy ^
+ -monitor stdio ^
+ %*
