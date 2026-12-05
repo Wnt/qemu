@@ -56,6 +56,7 @@
 #include "hw/block/lisa_profile.h"
 #include "system/blockdev.h"
 #include "exec/cputlb.h"
+#include "exec/tb-flush.h"
 #include "exec/page-protection.h"
 #include "ui/console.h"
 #include "migration/vmstate.h"
@@ -710,20 +711,27 @@ static const MemoryRegionOps lisa_unused_ops = {
     },
 };
 
-/* The expansion slots: empty */
-static uint64_t lisa_slots_read(void *opaque, hwaddr addr, unsigned size)
+/*
+ * The expansion slots, empty: a read is a bus error, which is how the boot
+ * ROM and the Lisa OS (EXISTS_CARD) tell that no card is there.  Writes
+ * are ignored.
+ */
+static MemTxResult lisa_slots_read(void *opaque, hwaddr addr, uint64_t *val,
+                                   unsigned size, MemTxAttrs attrs)
 {
-    return size == 1 ? 0xff : 0xffff;
+    *val = size == 1 ? 0xff : 0xffff;
+    return attrs.debug ? MEMTX_OK : MEMTX_ERROR;
 }
 
-static void lisa_slots_write(void *opaque, hwaddr addr, uint64_t val,
-                             unsigned size)
+static MemTxResult lisa_slots_write(void *opaque, hwaddr addr, uint64_t val,
+                                    unsigned size, MemTxAttrs attrs)
 {
+    return MEMTX_OK;
 }
 
 static const MemoryRegionOps lisa_slots_ops = {
-    .read = lisa_slots_read,
-    .write = lisa_slots_write,
+    .read_with_attrs = lisa_slots_read,
+    .write_with_attrs = lisa_slots_write,
     .endianness = DEVICE_BIG_ENDIAN,
     .valid = {
         .min_access_size = 1,
@@ -993,6 +1001,12 @@ static void lisa_reset(MachineState *machine, ResetType type)
     memset(s->irq, 0, sizeof(s->irq));
     lisa_update_irq(s);
     tlb_flush(cs);
+    /*
+     * RAM is seen through several views (see lisa_init), and a write
+     * through one does not drop code translated through another: after a
+     * reboot loads new code at the same addresses, drop it all.
+     */
+    queue_tb_flush(cs);
 
     /* the reset vector comes from the ROM, at 0 in setup mode */
     s->cpu->env.aregs[7] = ldl_be_p(rom);
@@ -1307,6 +1321,7 @@ static void lisa_machine_class_init(ObjectClass *oc, const void *data)
     mc->max_cpus = 1;
     /* -hda is the ProFile, -fda the floppy */
     mc->block_default_type = IF_IDE;
+    mc->no_cdrom = 1;
 }
 
 static void lisa1_machine_class_init(ObjectClass *oc, const void *data)

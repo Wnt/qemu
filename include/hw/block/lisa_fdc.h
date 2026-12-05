@@ -67,6 +67,8 @@ struct LisaFDCState {
 
     /* properties */
     char *romfile;
+    char *pramfile;         /* the parameter memory, kept across runs */
+    QEMUTimer *pram_timer;
     uint32_t drive_type;
 
     M6502 cpu;

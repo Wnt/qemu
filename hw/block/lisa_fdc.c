@@ -40,6 +40,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/error-report.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "qemu/datadir.h"
@@ -776,6 +777,35 @@ static uint8_t fdc_cpu_read(void *opaque, uint16_t addr)
     return 0xff;
 }
 
+/* -------- the parameter memory, kept in a file -------- */
+
+#define PRAM_START  0xc0
+#define PRAM_SIZE   0x40
+
+static void pram_save(void *opaque)
+{
+    LisaFDCState *s = opaque;
+    g_autoptr(GError) err = NULL;
+
+    if (!g_file_set_contents(s->pramfile, (char *)s->ram + PRAM_START,
+                             PRAM_SIZE, &err)) {
+        warn_report("lisa-fdc: cannot write parameter memory to %s: %s",
+                    s->pramfile, err->message);
+    }
+}
+
+/* The 6504 or the 68000 wrote to the shared RAM */
+static void ram_store(LisaFDCState *s, uint16_t addr, uint8_t val)
+{
+    if (addr >= PRAM_START && addr < PRAM_START + PRAM_SIZE &&
+        s->ram[addr] != val && s->pram_timer) {
+        /* save when the guest has finished writing it */
+        timer_mod(s->pram_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 500);
+    }
+    s->ram[addr] = val;
+}
+
 static void fdc_cpu_write(void *opaque, uint16_t addr, uint8_t val)
 {
     LisaFDCState *s = opaque;
@@ -785,7 +815,7 @@ static void fdc_cpu_write(void *opaque, uint16_t addr, uint8_t val)
         if (addr == 8 && val && val != s->ram[8]) {
             trace_lisa_fdc_error(val, s->ram[5], s->ram[4]);
         }
-        s->ram[addr] = val;
+        ram_store(s, addr, val);
     } else if (addr < 0x420) {
         fdc_io(s, addr, true, val);
     }
@@ -833,7 +863,7 @@ static void fdc_ram_write(void *opaque, hwaddr addr, uint64_t val,
         return;
     }
     fdc_sync(s);
-    s->ram[(addr >> 1) & (LISA_FDC_RAM - 1)] = val;
+    ram_store(s, (addr >> 1) & (LISA_FDC_RAM - 1), val);
     if ((addr >> 1) == 0 && val) {
         trace_lisa_fdc_command(val, s->ram[1], s->ram[2], s->ram[3],
                                s->ram[4], s->ram[5]);
@@ -925,7 +955,21 @@ static void lisa_fdc_realize(DeviceState *dev, Error **errp)
      * $C0-$FF is the parameter memory, kept by the battery: never set,
      * it holds no valid checksum.
      */
-    memset(s->ram + 0xc0, 0xff, 0x40);
+    memset(s->ram + PRAM_START, 0xff, PRAM_SIZE);
+    if (s->pramfile) {
+        g_autofree char *buf = NULL;
+        gsize len = 0;
+
+        if (g_file_get_contents(s->pramfile, &buf, &len, NULL)) {
+            if (len != PRAM_SIZE) {
+                error_setg(errp, "lisa-fdc: parameter memory file %s is not "
+                           "%d bytes", s->pramfile, PRAM_SIZE);
+                return;
+            }
+            memcpy(s->ram + PRAM_START, buf, PRAM_SIZE);
+        }
+        s->pram_timer = timer_new_ms(QEMU_CLOCK_REALTIME, pram_save, s);
+    }
 
     memory_region_init_io(&s->ram_io, OBJECT(s), &fdc_ram_ops, s,
                           "lisa-fdc-ram", 2 * LISA_FDC_RAM);
@@ -965,6 +1009,13 @@ static void lisa_fdc_unrealize(DeviceState *dev)
 {
     LisaFDCState *s = LISA_FDC(dev);
 
+    if (s->pram_timer) {
+        if (timer_pending(s->pram_timer)) {
+            pram_save(s);
+        }
+        timer_free(s->pram_timer);
+        s->pram_timer = NULL;
+    }
     for (int i = 0; i < LISA_FDC_DRIVES; i++) {
         floppy_flush_track(&s->drive[i]);
         floppy_unload(&s->drive[i]);
@@ -995,6 +1046,8 @@ static const VMStateDescription vmstate_lisa_fdc = {
 
 static const Property lisa_fdc_properties[] = {
     DEFINE_PROP_STRING("rom", LisaFDCState, romfile),
+    /* a 64-byte file for the parameter memory, made when first written */
+    DEFINE_PROP_STRING("pram", LisaFDCState, pramfile),
     DEFINE_PROP_UINT32("drive0-type", LisaFDCState, drive[0].type,
                        LISA_DRIVE_SONY),
     DEFINE_PROP_UINT32("drive1-type", LisaFDCState, drive[1].type,
