@@ -25,6 +25,7 @@ compiles the same code 15 times, with slightly different features.
 | qemu-system-sparc | sunos414 | `../sun4m/release/mkrelease.sh` |
 | qemu-system-m68k | aux311q800 | `../q800/release/mkrelease.sh` |
 | qemu-system-m68k | ns08computer, ns09computer, ns10computer, ns10acomputer, ns20cube, ns21color, ns22computer, ns30station, ns31turbo, ns32cube, ns33station, ns33turbocolor, os40cubeturbo, os42color | `../next/release/mkrelease.sh` |
+| qemu-system-m68k | lisaos-1.0-lisa, lisaos-1.2-lisa, lisaos-2.0-lisa2, lisaos-3.1-lisa2, lisaos-3.0-lisa210, lisabasic-2.0-lisa2, lisaworkshop-2.0-lisa210, lisaworkshop-3.0-lisa210, uniplus-1.4-lisa210, xenix-3.0-lisa210, macworksxl-3.0-macxl | `../lisa/release/mkrelease.sh` |
 | qemu-system-ia64 | hpux11v3rx2660, vms84rx2660, w2k3ia64, w2k8ia64, aix51i2000 | `../ia64/release/mkrelease.sh` |
 
 Run them on an Apple Silicon Mac with Homebrew and Docker. The Linux and
@@ -92,6 +93,8 @@ what each binary has in `OUT/macos-*.features` and
   (and `linux` with the Linux lists) checks what the NeXT kits need.
 - BeBox: `sh ../bebox/release/check.sh macos OUT/macos-qemu-system-ppc.features`
   (and `linux` with the Linux lists) checks what the BeBox kits need.
+- Lisa and Mac XL: `sh ../lisa/release/check.sh macos OUT/macos-qemu-system-m68k.features`
+  (and `linux` with the Linux lists) checks what the Lisa kits need.
 - The other PowerPC kits have no saved lists yet. Run `features.sh` on
   the binaries of the last kits and compare: `comm -23 OLD NEW` must
   print nothing.
@@ -137,6 +140,7 @@ these folders in place of their own build, for example:
     sh ../sun4m/release/mkrelease.sh sunos414 VMDIR STAGE/sparc sunos414-lemu.tar.lz
     sh ../q800/release/mkrelease.sh aux311 VMDIR STAGE/m68k aux311q800-lemu.tar.lz
     sh ../next/release/mkrelease.sh ns33station VMDIR STAGE/m68k ns33station-lemu.tar.lz
+    sh ../lisa/release/mkrelease.sh los31 VMDIR STAGE/m68k lisaos-3.1-lisa2-lemu.tar.lz
     sh ../ia64/release/mkrelease.sh hpux1131 VMDIR STAGE/ia64 hpux11v3rx2660-lemu.tar.lz
 
 - `VMDIR`, `SRCDIR` and `KITDIR` hold the guest files: disk, NVRAM and
