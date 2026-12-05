@@ -81,6 +81,7 @@ struct LisaFDCState {
     bool hds;
     bool q6, q7;
     uint8_t sel;            /* DR1 | DR2 << 1 */
+    uint8_t speed;          /* the Sony motor speed, shifted in on MT1 */
 
     /* the data path */
     int64_t last_read_pos;

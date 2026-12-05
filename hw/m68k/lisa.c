@@ -114,6 +114,16 @@ enum {
     IRQ_COUNT,
 };
 
+/*
+ * A copy of a space shifted by 512 bytes or more: QEMU's TLB cannot point
+ * into I/O regions at offsets that are not whole pages, so the accesses
+ * go on to the unshifted copy.
+ */
+typedef struct LisaForward {
+    MemoryRegion mr;
+    hwaddr target;
+} LisaForward;
+
 struct LisaMachineClass {
     MachineClass parent_class;
 
@@ -140,6 +150,11 @@ struct LisaState {
     MemoryRegion mmu_regs;
     MemoryRegion mmu_alias[128];
     MemoryRegion mem_win[8], io_win[8], sio_win[8];
+    MemoryRegion ram;           /* the RAM, with a page to spare */
+    MemoryRegion ram_phys;      /* the RAM in the physical space */
+    MemoryRegion ram_view[8];   /* the RAM from 512 * k bytes on */
+    MemoryRegion ram_win[8][2];
+    LisaForward fwd[4][8];
     MemoryRegion slots, misc_io, fdc_io_alias;
 
     uint32_t ram_base;
@@ -293,8 +308,12 @@ static bool lisa_mmu_translate(void *opaque, vaddr addr, MMUAccessType type,
     int k;
 
     if (s->setup && !(a & 0x4000)) {
-        /* the special I/O space, segment by segment */
-        *phys = SIO_WIN(0) + a;
+        /*
+         * The special I/O space, segment by segment.  The ROM is the same
+         * in every segment: use segment 0's, as the ROM's own segment 127
+         * does, so that its code has one physical address.
+         */
+        *phys = SIO_WIN(0) + (off < LISA_ROM_SIZE ? off : a);
         *prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
         *lg_page_size = TARGET_PAGE_BITS;
         return true;
@@ -448,6 +467,51 @@ static MemTxResult lisa_parity_write(void *opaque, hwaddr addr, uint64_t val,
 static const MemoryRegionOps lisa_parity_ops = {
     .read_with_attrs = lisa_parity_read,
     .write_with_attrs = lisa_parity_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+};
+
+static MemTxResult lisa_fwd_read(void *opaque, hwaddr addr, uint64_t *val,
+                                 unsigned size, MemTxAttrs attrs)
+{
+    LisaForward *f = opaque;
+    uint8_t buf[4];
+    MemTxResult r;
+
+    r = address_space_read(&address_space_memory, f->target + addr, attrs,
+                           buf, size);
+    *val = size == 1 ? ldub_p(buf) : size == 2 ? lduw_be_p(buf) :
+           ldl_be_p(buf);
+    return r;
+}
+
+static MemTxResult lisa_fwd_write(void *opaque, hwaddr addr, uint64_t val,
+                                  unsigned size, MemTxAttrs attrs)
+{
+    LisaForward *f = opaque;
+    uint8_t buf[4];
+
+    if (size == 1) {
+        stb_p(buf, val);
+    } else if (size == 2) {
+        stw_be_p(buf, val);
+    } else {
+        stl_be_p(buf, val);
+    }
+    return address_space_write(&address_space_memory, f->target + addr,
+                               attrs, buf, size);
+}
+
+static const MemoryRegionOps lisa_fwd_ops = {
+    .read_with_attrs = lisa_fwd_read,
+    .write_with_attrs = lisa_fwd_write,
     .endianness = DEVICE_BIG_ENDIAN,
     .valid = {
         .min_access_size = 1,
@@ -817,7 +881,11 @@ static void lisa_init(MachineState *machine)
     memory_region_init_io(&s->empty, NULL, &lisa_empty_ops, s, "lisa-empty",
                           LISA_PHYS_SIZE);
     memory_region_add_subregion(&s->phys, 0, &s->empty);
-    memory_region_add_subregion_overlap(&s->phys, s->ram_base, machine->ram,
+    memory_region_init_ram(&s->ram, NULL, "lisa.ram",
+                           machine->ram_size + TARGET_PAGE_SIZE, &error_fatal);
+    memory_region_init_alias(&s->ram_phys, NULL, "lisa.ram-phys", &s->ram, 0,
+                             machine->ram_size);
+    memory_region_add_subregion_overlap(&s->phys, s->ram_base, &s->ram_phys,
                                         1);
     memory_region_init(&s->mem_space, NULL, "lisa-mem", MEM_SPACE_SIZE);
     for (int i = 0; i < 2; i++) {
@@ -870,24 +938,65 @@ static void lisa_init(MachineState *machine)
     memory_region_init_io(&s->parity_space, NULL, &lisa_parity_ops, s,
                           "lisa-parity", MEM_SPACE_SIZE);
 
-    /* each space 8 times, shifted by 512 bytes more each time */
-    for (int k = 0; k < 8; k++) {
-        memory_region_init_alias(&s->mem_win[k], NULL, "lisa-mem-win",
-                                 &s->mem_space, k * 512,
-                                 MEM_SPACE_SIZE - k * 512);
-        memory_region_add_subregion(sysmem, MEM_WIN(k), &s->mem_win[k]);
-        memory_region_init_alias(&s->io_win[k], NULL, "lisa-io-win",
-                                 &s->io_space, k * 512,
-                                 IO_SPACE_SIZE - k * 512);
-        memory_region_add_subregion(sysmem, IO_WIN(k), &s->io_win[k]);
-        memory_region_init_alias(&s->sio_win[k], NULL, "lisa-special-win",
-                                 &s->sio_space, k * 512,
-                                 SIO_SPACE_SIZE - k * 512);
-        memory_region_add_subregion(sysmem, SIO_WIN(k), &s->sio_win[k]);
-        memory_region_init_alias(&s->parity_win[k], NULL, "lisa-parity-win",
-                                 &s->parity_space, k * 512,
-                                 MEM_SPACE_SIZE - k * 512);
-        memory_region_add_subregion(sysmem, PAR_WIN(k), &s->parity_win[k]);
+    /*
+     * Each space 8 times, shifted by 512 bytes more each time.  The first
+     * copies are the spaces themselves; the others forward their accesses
+     * to them, but for the RAM, which is mapped straight.
+     */
+    memory_region_add_subregion(sysmem, MEM_WIN(0), &s->mem_space);
+    memory_region_add_subregion(sysmem, IO_WIN(0), &s->io_space);
+    memory_region_add_subregion(sysmem, SIO_WIN(0), &s->sio_space);
+    memory_region_add_subregion(sysmem, PAR_WIN(0), &s->parity_space);
+    for (int k = 1; k < 8; k++) {
+        static const struct {
+            hwaddr base;
+            uint64_t size;
+            const char *name;
+        } spaces[4] = {
+            { MEM_WIN(0), MEM_SPACE_SIZE, "lisa-mem-win" },
+            { IO_WIN(0), IO_SPACE_SIZE, "lisa-io-win" },
+            { SIO_WIN(0), SIO_SPACE_SIZE, "lisa-special-win" },
+            { PAR_WIN(0), MEM_SPACE_SIZE, "lisa-parity-win" },
+        };
+        uint32_t shift = k * 512;
+
+        for (int i = 0; i < 4; i++) {
+            LisaForward *f = &s->fwd[i][k];
+
+            f->target = spaces[i].base + shift;
+            memory_region_init_io(&f->mr, NULL, &lisa_fwd_ops, f,
+                                  spaces[i].name, spaces[i].size - shift);
+            if (i == 0) {
+                /*
+                 * The memory copy: the RAM straight, twice, over it.  The
+                 * TLB needs RAM pages that start on a page of their
+                 * RAMBlock, so the RAM is seen through a RAMBlock of its
+                 * own that starts 512 * k bytes into it; the few bytes
+                 * before it on the first page go through the forwarder.
+                 */
+                memory_region_init_ram_ptr(&s->ram_view[k], NULL,
+                                           "lisa.ram-view",
+                                           machine->ram_size,
+                                           (uint8_t *)memory_region_get_ram_ptr(
+                                               &s->ram) + shift);
+                memory_region_init(&s->mem_win[k], NULL, "lisa-mem-win",
+                                   spaces[i].size - shift);
+                memory_region_add_subregion(&s->mem_win[k], 0, &f->mr);
+                for (int c = 0; c < 2; c++) {
+                    memory_region_init_alias(&s->ram_win[k][c], NULL,
+                                             "lisa-ram-win", &s->ram_view[k],
+                                             0, machine->ram_size);
+                    memory_region_add_subregion_overlap(
+                        &s->mem_win[k], c * LISA_PHYS_SIZE + s->ram_base,
+                        &s->ram_win[k][c], 1);
+                }
+                memory_region_add_subregion(sysmem, MEM_WIN(k),
+                                            &s->mem_win[k]);
+            } else {
+                memory_region_add_subregion(sysmem, spaces[i].base +
+                                            k * WIN_STRIDE, &f->mr);
+            }
+        }
     }
 
     /* the video, with its state ROM */
@@ -902,7 +1011,7 @@ static void lisa_init(MachineState *machine)
     dev = qdev_new(TYPE_LISA_VIDEO);
     s->video = LISA_VIDEO(dev);
     lisa_video_set_rom(s->video, vprom);
-    object_property_set_link(OBJECT(dev), "ram", OBJECT(machine->ram),
+    object_property_set_link(OBJECT(dev), "ram", OBJECT(&s->ram_phys),
                              &error_abort);
     qdev_prop_set_uint32(dev, "ram-base", s->ram_base);
     qdev_prop_set_uint64(dev, "phys-window", MEM_WIN(0));
@@ -953,13 +1062,19 @@ static void lisa_init(MachineState *machine)
     dev = qdev_new(TYPE_LISA_FDC);
     s->fdc = LISA_FDC(dev);
     qdev_prop_set_string(dev, "rom", lmc->fdc_rom);
-    qdev_prop_set_uint32(dev, "drive0-type", lmc->drive_type);
-    qdev_prop_set_uint32(dev, "drive1-type",
+    /*
+     * The Lisa 1's two Twiggy drives are on DR1 (upper) and DR2 (lower);
+     * the Lisa 2's one Sony drive is on DR2.
+     */
+    qdev_prop_set_uint32(dev, "drive0-type",
                          lmc->drives > 1 ? lmc->drive_type : LISA_DRIVE_NONE);
+    qdev_prop_set_uint32(dev, "drive1-type", lmc->drive_type);
     for (int i = 0; i < lmc->drives; i++) {
+        int slot = lmc->drives > 1 ? i : 1;
+
         dinfo = drive_get(IF_FLOPPY, 0, i);
         if (dinfo) {
-            qdev_prop_set_drive_err(dev, i ? "drive1" : "drive0",
+            qdev_prop_set_drive_err(dev, slot ? "drive1" : "drive0",
                                     blk_by_legacy_dinfo(dinfo),
                                     &error_fatal);
         }
@@ -1007,7 +1122,6 @@ static void lisa_machine_class_init(ObjectClass *oc, const void *data)
     mc->default_cpu_type = M68K_CPU_TYPE_NAME("m68000");
     mc->valid_cpu_types = valid_cpu_types;
     mc->default_ram_size = 1 * MiB;
-    mc->default_ram_id = "lisa.ram";
     mc->max_cpus = 1;
     mc->block_default_type = IF_FLOPPY;
 }

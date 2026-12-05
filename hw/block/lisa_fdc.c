@@ -12,7 +12,7 @@
  * address bits 4-1 pick the latch, bit 0 is its new value, on a read or a
  * write (MAME's lisafdc.cpp, BSD-3-Clause, gives the map):
  *
- *   0-3 PH0-PH3     4 HDS (head)     5 LSS clock    6 Q6    7 Q7
+ *   0-3 PH0-PH3     4 !HDS (head)    5 LSS clock    6 Q6    7 Q7
  *   8 DR1   9 DR2   10 MT0   11 MT1   12 DIS   14 DSKDIAG   15 FDIR
  *
  * The disk data goes through a state machine like the Disk II's: with Q6
@@ -25,7 +25,12 @@
  *
  * The Lisa 2's Sony drive is driven as on a Macintosh: PH0-PH2 (CA0-CA2)
  * and HDS (SEL) pick one of sixteen status lines to sense, and a rising
- * PH3 (LSTRB) runs a command.  Its tracks are built from the image in the
+ * PH3 (LSTRB) runs a command.  Its speed is set as on a Macintosh 128K's
+ * drive, by the controller: the I/O ROM shifts a byte into the converter
+ * board, PH0 being the data and MT1 the clock, from a table of one byte
+ * per speed zone ($D5, $C0, $A7, $89, $64 for 394, 429, 472, 525 and 590
+ * rpm, on a straight line), and trims the table by timing the drive's
+ * tachometer.  Its tracks are built from the image in the
  * Macintosh GCR format (address marks D5 AA 96, data marks D5 AA AD, 12
  * tag and 512 data bytes encoded 6-and-2 with three running checksums),
  * after MAME's flopimg.cpp (BSD-3-Clause), and what the ROM writes is
@@ -543,13 +548,15 @@ static bool sony_sense(LisaFDCState *s, LisaFloppy *d)
     case 0xa:   /* not on track 0 */
         return d->cyl != 0;
     case 0xb: { /* tachometer: 60 pulses a turn */
-        uint32_t len = sony_track_nibbles(d->cyl) * NIBBLE_CYCLES;
-        uint32_t pos = fdc_cycles(s) % len;
+        /* the speed from the converter's byte, 394 rpm for $D5 */
+        double rpm = 394.0 + (0xd5 - s->speed) * (590.0 - 394.0) /
+                     (0xd5 - 0x64);
+        uint64_t turn = (uint64_t)(FDC_HZ * 60.0 / MAX(rpm, 60.0));
 
         if (!d->inserted || !d->motor) {
             return false;
         }
-        return (pos * 120 / len) & 1;
+        return ((fdc_cycles(s) % turn) * 120 / turn) & 1;
     }
     case 0xd:   /* MFM mode: never */
         return false;
@@ -565,7 +572,8 @@ static void sony_command(LisaFDCState *s, LisaFloppy *d)
 {
     int reg = (s->phases & 7) | (s->hds ? 8 : 0);
 
-    trace_lisa_fdc_sony_command(reg);
+    trace_lisa_fdc_sony_command(reg, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) /
+                                SCALE_MS);
     switch (reg) {
     case 0x0:
         d->dir_down = false;
@@ -608,7 +616,10 @@ static bool fdc_sense(LisaFDCState *s)
         return true;
     }
     if (d->type == LISA_DRIVE_SONY) {
-        return sony_sense(s, d);
+        bool v = sony_sense(s, d);
+
+        trace_lisa_fdc_sense((s->phases & 7) | (s->hds ? 8 : 0), v, d->cyl);
+        return v;
     }
     /* Twiggy: write protect on the sense line; no disk yet */
     return true;
@@ -631,6 +642,7 @@ static uint8_t fdc_read_data(LisaFDCState *s)
         return v & 0x7f;
     }
     s->last_read_pos = pos;
+    trace_lisa_fdc_nibble(d->cyl, pos % d->track_len, v);
     return v;
 }
 
@@ -673,7 +685,8 @@ static void fdc_set_latch(LisaFDCState *s, int n, bool v)
         }
         break;
     case L_HDS:
-        s->hds = v;
+        /* the latch is !HDS */
+        s->hds = !v;
         d = fdc_selected(s);
         if (d && d->type == LISA_DRIVE_SONY) {
             /* a single sided drive: SEL only picks status lines */
@@ -699,11 +712,18 @@ static void fdc_set_latch(LisaFDCState *s, int n, bool v)
             }
         }
         break;
+    case L_MT1:
+        if (v) {
+            /* the speed byte comes in, most significant bit first */
+            s->speed = (s->speed << 1) | (s->phases & 1);
+        }
+        break;
     case L_DR1:
     case L_DR2:
         s->sel = (s->latch >> L_DR1) & 3;
         break;
     case L_DIAG:
+        trace_lisa_fdc_diag(v, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / SCALE_MS);
         qemu_set_irq(s->diag, v);
         break;
     case L_FDIR:
@@ -849,9 +869,10 @@ static void lisa_fdc_reset_hold(Object *obj, ResetType type)
 
     s->latch = 0;
     s->phases = 0;
-    s->hds = false;
+    s->hds = true;
     s->q6 = s->q7 = false;
     s->sel = 0;
+    s->speed = 0xd5;
     s->last_read_pos = -1;
     qemu_set_irq(s->fdir, 0);
     qemu_set_irq(s->diag, 0);
@@ -888,6 +909,12 @@ static void lisa_fdc_realize(DeviceState *dev, Error **errp)
     for (int i = 0; i < 0x40; i++) {
         gcr6bw[gcr6fw[i]] = i;
     }
+
+    /*
+     * $C0-$FF is the parameter memory, kept by the battery: never set,
+     * it holds no valid checksum.
+     */
+    memset(s->ram + 0xc0, 0xff, 0x40);
 
     memory_region_init_io(&s->ram_io, OBJECT(s), &fdc_ram_ops, s,
                           "lisa-fdc-ram", 2 * LISA_FDC_RAM);
@@ -947,6 +974,7 @@ static const VMStateDescription vmstate_lisa_fdc = {
         VMSTATE_BOOL(q6, LisaFDCState),
         VMSTATE_BOOL(q7, LisaFDCState),
         VMSTATE_UINT8(sel, LisaFDCState),
+        VMSTATE_UINT8(speed, LisaFDCState),
         VMSTATE_INT64(last_read_pos, LisaFDCState),
         VMSTATE_INT64(write_pos, LisaFDCState),
         VMSTATE_TIMER_PTR(timer, LisaFDCState),

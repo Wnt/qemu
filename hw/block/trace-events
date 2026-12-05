@@ -120,4 +120,7 @@ next_mo_signals(int drive, int complete, int attn) "drive %d complete %d attn %d
 next_mo_fmt(int mode, uint32_t sector_id, uint32_t want) "formatter mode %d at 0x%06x, looking for 0x%06x"
 
 # lisa_fdc.c
-lisa_fdc_sony_command(int reg) "Sony command %d"
+lisa_fdc_sony_command(int reg, int64_t ms) "Sony command %d at %" PRId64 " ms"
+lisa_fdc_sense(int reg, int val, int cyl) "sense %d -> %d (cylinder %d)"
+lisa_fdc_nibble(int cyl, unsigned pos, uint8_t val) "cylinder %d at %u: 0x%02x"
+lisa_fdc_diag(int v, int64_t ms) "DSKDIAG %d at %" PRId64 " ms"
