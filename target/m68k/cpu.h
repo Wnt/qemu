@@ -176,6 +176,7 @@ typedef struct CPUArchState {
         uint16_t ir;        /* the opcode of the instruction */
         uint32_t pc;        /* the PC pushed in the frame */
         bool busy;          /* pushing a group 0 frame */
+        bool halted;        /* halted by a double fault, until a reset */
     } g0;
     /* The opcode of the current instruction, from cpu_restore_state() */
     uint16_t insn_ir;
@@ -228,6 +229,10 @@ struct ArchCPU {
     /* A memory management unit on the board, see M68kBoardMMUFn */
     M68kBoardMMUFn board_mmu;
     void *board_mmu_opaque;
+
+    /* Called when a double fault halts the CPU, see m68k_cpu_set_board_halt */
+    void (*board_halt)(void *opaque);
+    void *board_halt_opaque;
 
     /* M68K_FEATURE_FPU_PACKED: on, off, or as the model has it */
     OnOffAuto packed_decimal;
@@ -672,6 +677,13 @@ bool m68k_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                        MMUAccessType access_type, int mmu_idx,
                        bool probe, uintptr_t retaddr);
 void m68k_cpu_set_board_mmu(M68kCPU *cpu, M68kBoardMMUFn fn, void *opaque);
+/*
+ * Tell the board when a double fault halts the CPU, as on the Apple Lisa,
+ * where HALT resets the machine.  Only a reset takes the CPU out of it.
+ */
+void m68k_cpu_set_board_halt(M68kCPU *cpu, void (*fn)(void *opaque),
+                             void *opaque);
+void m68000_halt(CPUState *cs, vaddr addr);
 
 /*
  * True for the CPUs whose bus and address errors push the 68000's

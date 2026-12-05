@@ -338,6 +338,15 @@ static void m68k_interrupt_all(CPUM68KState *env, int is_hw)
         env->pc = cpu_ldl_be_mmuidx_ra(env, env->vbr + vector,
                                        MMU_KERNEL_IDX, 0);
         env->g0.busy = false;
+        if (env->pc & 1) {
+            /*
+             * The fetch of the handler is still part of the exception: at
+             * an odd address it is a double fault.  The Lisa OS reboots
+             * this way, with -1 in the address error vector.
+             */
+            m68000_halt(cs, env->pc);
+            return;
+        }
         if (qemu_loglevel_mask(CPU_LOG_INT)) {
             qemu_log("            "
                      "ssw:  %04x addr: %08x ir:   %04x pc: %08x\n",
@@ -504,6 +513,21 @@ static inline void do_interrupt_m68k_hardirq(CPUM68KState *env)
  * which have not pushed it yet on a 68000, and the jump plus 2 for the
  * others.
  */
+/* A double fault: the 68000 stops until it is reset */
+void m68000_halt(CPUState *cs, vaddr addr)
+{
+    M68kCPU *cpu = M68K_CPU(cs);
+
+    qemu_log_mask(LOG_GUEST_ERROR,
+                  "m68k: double bus fault at %08" VADDR_PRIx
+                  ", CPU halted\n", addr);
+    cpu->env.g0.halted = true;
+    cs->halted = 1;
+    if (cpu->board_halt) {
+        cpu->board_halt(cpu->board_halt_opaque);
+    }
+}
+
 G_NORETURN void m68000_raise_group0(CPUM68KState *env, int excp, vaddr addr,
                                     MMUAccessType access_type, int mmu_idx,
                                     uintptr_t retaddr)
@@ -514,10 +538,7 @@ G_NORETURN void m68000_raise_group0(CPUM68KState *env, int excp, vaddr addr,
 
     if (env->g0.busy) {
         /* A bus or address error while pushing one: the 68000 halts. */
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "m68k: double bus fault at %08" VADDR_PRIx
-                      ", CPU halted\n", addr);
-        cs->halted = 1;
+        m68000_halt(cs, addr);
         cs->exception_index = EXCP_HLT;
         cpu_loop_exit(cs);
     }

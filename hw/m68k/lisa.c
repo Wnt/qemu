@@ -41,6 +41,7 @@
 #include "exec/target_page.h"
 #include "system/system.h"
 #include "system/reset.h"
+#include "system/runstate.h"
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
 #include "target/m68k/cpu.h"
@@ -974,6 +975,12 @@ static const VMStateDescription vmstate_lisa = {
     }
 };
 
+/* The 68000's HALT line resets the Lisa: the OS reboots by halting it */
+static void lisa_cpu_halted(void *opaque)
+{
+    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+}
+
 static void lisa_reset(MachineState *machine, ResetType type)
 {
     LisaState *s = LISA_MACHINE(machine);
@@ -1034,6 +1041,7 @@ static void lisa_init(MachineState *machine)
 
     s->cpu = M68K_CPU(cpu_create(machine->cpu_type));
     m68k_cpu_set_board_mmu(s->cpu, lisa_mmu_translate, s);
+    m68k_cpu_set_board_halt(s->cpu, lisa_cpu_halted, s);
     s->nmi_key_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, lisa_nmi_key_end, s);
     vmstate_register(NULL, 0, &vmstate_lisa, s);
 

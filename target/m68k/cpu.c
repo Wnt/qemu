@@ -81,6 +81,10 @@ static void m68k_restore_state_to_opc(CPUState *cs,
 #ifndef CONFIG_USER_ONLY
 static bool m68k_cpu_has_work(CPUState *cs)
 {
+    /* after a double fault, only a reset starts the CPU again */
+    if (cpu_env(cs)->g0.halted) {
+        return false;
+    }
     return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
 }
 #endif /* !CONFIG_USER_ONLY */

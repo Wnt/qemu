@@ -987,6 +987,13 @@ success:
 /*
  * Install a memory management unit on the board, see M68kBoardMMUFn.
  */
+void m68k_cpu_set_board_halt(M68kCPU *cpu, void (*fn)(void *opaque),
+                             void *opaque)
+{
+    cpu->board_halt = fn;
+    cpu->board_halt_opaque = opaque;
+}
+
 void m68k_cpu_set_board_mmu(M68kCPU *cpu, M68kBoardMMUFn fn, void *opaque)
 {
     cpu->board_mmu = fn;
