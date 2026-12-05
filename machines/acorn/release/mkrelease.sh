@@ -102,10 +102,10 @@ cp "$media/$rom" "$media/cmos.bin" "$r/"
 for f in $extra; do
     cp "$media/$f" "$r/"
 done
-# each raw disc goes in the kit as qcow2: hd.img as hd.qcow2, st0.img as
-# st0.qcow2...
+# each raw disc goes in the kit as compressed qcow2: hd.img as hd.qcow2,
+# st0.img as st0.qcow2...
 for d in $disc; do
-    qemu-img convert -O qcow2 "$media/$d" "$r/${d%.img}.qcow2"
+    qemu-img convert -c -O qcow2 "$media/$d" "$r/${d%.img}.qcow2"
     chmod 644 "$r/${d%.img}.qcow2"
 done
 for f in $floppies; do
