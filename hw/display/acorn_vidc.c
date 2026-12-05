@@ -292,9 +292,9 @@ static void vidc_vsync_cb(void *opaque)
 
 /* ---- sound ---- */
 
-static void vidc_audio_cb(void *opaque, int avail)
+/* Make up to 256 host frames of sound; returns how many were taken */
+static int vidc_audio_fill(AcornVIDCState *s, int avail)
 {
-    AcornVIDCState *s = opaque;
     AcornMEMCState *m = s->memc;
     static const int pan_l[8] = { 128, 256, 212, 172, 128, 84, 44, 0 };
     int16_t buf[512];
@@ -339,7 +339,25 @@ static void vidc_audio_cb(void *opaque, int avail)
         buf[f * 2] = s->snd_l;
         buf[f * 2 + 1] = s->snd_r;
     }
-    audio_be_write(s->audio_be, s->voice, buf, frames * 4);
+    return audio_be_write(s->audio_be, s->voice, buf, frames * 4) / 4;
+}
+
+/*
+ * Fill all the space the backend offers: the sound DMA moves on with
+ * the frames made, so making fewer would slow the guest's sound down.
+ */
+static void vidc_audio_cb(void *opaque, int avail)
+{
+    AcornVIDCState *s = opaque;
+
+    while (avail >= 4) {
+        int n = MIN(avail / 4, 256);
+
+        if (vidc_audio_fill(s, avail) < n) {
+            break;
+        }
+        avail -= n * 4;
+    }
 }
 
 static void acorn_vidc_reset(DeviceState *dev)

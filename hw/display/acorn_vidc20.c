@@ -151,9 +151,9 @@ void acorn_vidc20_play(AcornVIDC20State *s, hwaddr addr, uint32_t len)
     }
 }
 
-static void vidc20_audio_cb(void *opaque, int avail)
+/* Hand the backend up to 512 frames; returns how many it took */
+static int vidc20_audio_fill(AcornVIDC20State *s, int avail)
 {
-    AcornVIDC20State *s = opaque;
     VIDC20Ring *r = vidc20_ring(s);
     int16_t buf[1024];
     int frames = MIN(avail / 4, (int)ARRAY_SIZE(buf) / 2);
@@ -168,7 +168,22 @@ static void vidc20_audio_cb(void *opaque, int avail)
         buf[f * 2 + 1] = r->buf[r->tail * 2 + 1];
         r->tail = (r->tail + 1) % VIDC20_RING;
     }
-    audio_be_write(s->audio_be, s->voice, buf, frames * 4);
+    return audio_be_write(s->audio_be, s->voice, buf, frames * 4) / 4;
+}
+
+/* Fill all the space the backend offers, not just one buffer's worth */
+static void vidc20_audio_cb(void *opaque, int avail)
+{
+    AcornVIDC20State *s = opaque;
+
+    while (avail >= 4) {
+        int n = MIN(avail / 4, 512);
+
+        if (vidc20_audio_fill(s, avail) < n) {
+            break;
+        }
+        avail -= n * 4;
+    }
 }
 
 void acorn_vidc20_write(AcornVIDC20State *s, uint32_t val)
