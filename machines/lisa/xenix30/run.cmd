@@ -1,0 +1,14 @@
+@echo off
+cd /d "%~dp0"
+rem SCO XENIX 3.0 on a Lisa 2/10 (lisa210): 68000, 1 MB RAM, 720x364 screen, 10 MB Widget. See run.sh.
+bin\windows-x86_64\qemu-system-m68k.exe ^
+ -name "XENIX 3.0 68000 LISA 2/10" ^
+ -M lisa210 -m 1 ^
+ -icount shift=11,align=off,sleep=on ^
+ -global lisa-fdc.pram=pram.bin ^
+ -drive file=widget.aif,if=ide,format=aaruformat ^
+ -global lisa-profile.tags-first=on ^
+ -drive if=floppy ^
+ -serial null -serial vc ^
+ -monitor stdio ^
+ %*
