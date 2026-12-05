@@ -124,6 +124,7 @@ lisa_fdc_sony_command(int reg, int64_t ms) "Sony command %d at %" PRId64 " ms"
 lisa_fdc_sense(int reg, int val, int cyl) "sense %d -> %d (cylinder %d)"
 lisa_fdc_nibble(int cyl, unsigned pos, uint8_t val) "cylinder %d at %u: 0x%02x"
 lisa_fdc_diag(int v, int64_t ms) "DSKDIAG %d at %" PRId64 " ms"
+lisa_fdc_twiggy_eject(int drive, int step, int phases, int sel) "drive %d ejects at step %d (phases 0x%x, selected %d)"
 
 lisa_fdc_command(uint8_t go, uint8_t cmd, uint8_t drive, uint8_t side, uint8_t sector, uint8_t track) "gobyte 0x%02x command %d drive 0x%02x side %d sector %d track %d"
 lisa_fdc_error(uint8_t err, uint8_t track, uint8_t sector) "error 0x%02x at track %d sector %d"

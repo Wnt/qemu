@@ -958,6 +958,7 @@ static void sony_command(LisaFDCState *s, LisaFloppy *d)
         if (d->blk && blk_is_inserted(d->blk)) {
             blk_remove_bs(d->blk);
         }
+        d->tray_open = true;
         break;
     case 0xc:   /* clear the disk switched signal */
         d->dskchg = false;
@@ -1024,11 +1025,15 @@ static void twiggy_step(LisaFDCState *s, LisaFloppy *d)
     if (old <= 2 * TW_STEP_EJECT && d->hstep > 2 * TW_STEP_EJECT &&
         d->inserted) {
         /* out of the clamp, the eject mechanism throws the disk out */
+        trace_lisa_fdc_twiggy_eject(d - s->drive, d->hstep / 2, s->phases,
+                                    s->sel);
         floppy_flush_track(d);
         floppy_unload(d);
         if (d->blk && blk_is_inserted(d->blk)) {
             blk_remove_bs(d->blk);
         }
+        d->tray_open = true;
+        d->eject_button = false;
     }
 }
 
@@ -1042,7 +1047,7 @@ static bool twiggy_sense(LisaFDCState *s, LisaFloppy *d)
     bool ph0 = s->phases & 1;
 
     if (s->hds) {
-        return ph0 && d->inserted;
+        return ph0 ? d->inserted : d->eject_button;
     }
     return ph0 ? d->hstep <= 2 * TW_STEP_CAL : d->inserted && d->wprot;
 }
@@ -1432,6 +1437,8 @@ static void fdc_change_media(void *opaque, bool load, Error **errp)
     LisaFloppy *d = opaque;
 
     floppy_flush_track(d);
+    d->tray_open = !load;
+    d->eject_button = false;
     if (load) {
         if (floppy_load(d, errp)) {
             d->dskchg = d->inserted;
@@ -1441,8 +1448,37 @@ static void fdc_change_media(void *opaque, bool load, Error **errp)
     }
 }
 
+static bool fdc_is_tray_open(void *opaque)
+{
+    LisaFloppy *d = opaque;
+
+    return d->tray_open;
+}
+
+/*
+ * A Twiggy holds its disk until the Lisa lets it go: eject (without -f)
+ * presses the drive's eject button, and the Lisa puts the disk's documents
+ * away and throws it out.  eject -f takes the disk out at once.
+ */
+static bool fdc_is_medium_locked(void *opaque)
+{
+    LisaFloppy *d = opaque;
+
+    return d->type == LISA_DRIVE_TWIGGY && d->inserted;
+}
+
+static void fdc_eject_request(void *opaque, bool force)
+{
+    LisaFloppy *d = opaque;
+
+    d->eject_button = !force;
+}
+
 static const BlockDevOps fdc_block_ops = {
     .change_media_cb = fdc_change_media,
+    .is_tray_open = fdc_is_tray_open,
+    .is_medium_locked = fdc_is_medium_locked,
+    .eject_request_cb = fdc_eject_request,
 };
 
 static void lisa_fdc_reset_hold(Object *obj, ResetType type)
@@ -1545,6 +1581,7 @@ static void lisa_fdc_realize(DeviceState *dev, Error **errp)
                 return;
             }
         }
+        d->tray_open = !d->inserted;
     }
 }
 

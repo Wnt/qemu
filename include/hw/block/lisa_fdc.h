@@ -51,6 +51,8 @@ typedef struct LisaFloppy {
     bool dir_down;          /* step towards track 0 */
     bool motor;
     bool dskchg;            /* set when a disk was inserted */
+    bool tray_open;         /* no disk in the slot: one can go in */
+    bool eject_button;      /* a Twiggy's eject button is held */
 
     /* a Twiggy: its head carriage, spindle speed and turning */
     int hstep;              /* the carriage, in half steps of the stepper */
