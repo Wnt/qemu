@@ -55,6 +55,7 @@
 #include "hw/input/lisa_cops.h"
 #include "hw/block/lisa_fdc.h"
 #include "hw/block/lisa_profile.h"
+#include "hw/audio/lisa_speaker.h"
 #include "system/blockdev.h"
 #include "exec/cputlb.h"
 #include "exec/tb-flush.h"
@@ -69,7 +70,14 @@ OBJECT_DECLARE_TYPE(LisaState, LisaMachineClass, LISA_MACHINE)
 #define LISA_PHYS_SIZE      (2 * MiB)
 #define LISA_ROM_SIZE       (16 * KiB)
 #define LISA_CPU_HZ         5093760         /* 20.37504 MHz / 4 */
+/*
+ * The VIAs run on the 68000's E clock, 20.37504 MHz / 40; the 2/10's
+ * motherboard and I/O board (I/O ROM 88) clock them at 20.37504 MHz / 16,
+ * which LIBHW's timers count on for any I/O ROM of $80 or more but the
+ * 2/5's A8.
+ */
 #define LISA_VIA_HZ         509376          /* 20.37504 MHz / 40 */
+#define LISA_VIA_FAST_HZ    1273440         /* 20.37504 MHz / 16 */
 #define LISA_SCC_HZ         7833600
 
 /* The copies of the physical spaces in the CPU's address space */
@@ -136,6 +144,7 @@ struct LisaMachineClass {
     const char *vidstate;           /* the video state ROM */
     bool iwm;               /* the I/O board drives the Sony with an IWM */
     bool widget;            /* the parallel port has the internal Widget */
+    uint32_t via_hz;        /* the VIAs' clock */
     uint32_t drive_type;
     uint32_t drives;
 };
@@ -193,6 +202,7 @@ struct LisaState {
     QEMUTimer *nmi_key_timer;
 
     VIA6522State *kbd_via, *par_via;
+    LisaSpeakerState *speaker;
     LisaVideoState *video;
     LisaCopsState *cops;
     LisaFDCState *fdc;
@@ -791,6 +801,16 @@ static void lisa_kbd_via_write_pb(void *opaque, uint8_t val, uint8_t ddr)
     if (s->profile && (ddr & 0x80) && !(val & 0x80)) {
         lisa_profile_reset(s->profile);
     }
+    lisa_speaker_volume(s->speaker, (val >> 1) & 7);
+}
+
+/* the shift register runs free: the speaker sounds it */
+static void lisa_kbd_via_sr(void *opaque, uint8_t byte, uint32_t bit_cycles,
+                            bool free_running)
+{
+    LisaState *s = opaque;
+
+    lisa_speaker_tone(s->speaker, byte, free_running ? bit_cycles : 0);
 }
 
 static void lisa_kbd_via_ca2(void *opaque, int level)
@@ -806,6 +826,7 @@ static const VIA6522Ports lisa_kbd_via_ports = {
     .write_pa = lisa_kbd_via_write_pa,
     .write_pb = lisa_kbd_via_write_pb,
     .ca2 = lisa_kbd_via_ca2,
+    .sr_out = lisa_kbd_via_sr,
 };
 
 /*
@@ -1199,9 +1220,19 @@ static void lisa_init(MachineState *machine)
                        qemu_allocate_irq(lisa_set_irq, s, IRQ_VINT));
 
     /* the keyboard VIA, at $FCDC01, and the parallel VIA, at $FCD801 */
+    /* the speaker, on the keyboard VIA's shift register */
+    dev = qdev_new(TYPE_LISA_SPEAKER);
+    s->speaker = LISA_SPEAKER(dev);
+    qdev_prop_set_uint32(dev, "clock", lmc->via_hz);
+    if (machine->audiodev) {
+        qdev_prop_set_string(dev, "audiodev", machine->audiodev);
+    }
+    object_property_add_child(OBJECT(machine), "speaker", OBJECT(dev));
+    qdev_realize_and_unref(dev, NULL, &error_fatal);
+
     dev = qdev_new(TYPE_VIA6522);
     s->kbd_via = VIA6522(dev);
-    qdev_prop_set_uint32(dev, "frequency", LISA_VIA_HZ);
+    qdev_prop_set_uint32(dev, "frequency", lmc->via_hz);
     qdev_prop_set_uint8(dev, "reg-shift", 1);
     qdev_prop_set_bit(dev, "odd-only", true);
     object_property_add_child(OBJECT(machine), "kbd-via", OBJECT(dev));
@@ -1220,7 +1251,7 @@ static void lisa_init(MachineState *machine)
 
     dev = qdev_new(TYPE_VIA6522);
     s->par_via = VIA6522(dev);
-    qdev_prop_set_uint32(dev, "frequency", LISA_VIA_HZ);
+    qdev_prop_set_uint32(dev, "frequency", lmc->via_hz);
     qdev_prop_set_uint8(dev, "reg-shift", 3);
     qdev_prop_set_bit(dev, "odd-only", true);
     object_property_add_child(OBJECT(machine), "par-via", OBJECT(dev));
@@ -1339,9 +1370,11 @@ static void lisa_machine_class_init(ObjectClass *oc, const void *data)
     /* -hda is the ProFile, -fda the floppy */
     mc->block_default_type = IF_IDE;
     mc->no_cdrom = 1;
+    machine_add_audiodev_property(mc);
     lmc->rom_hi = "341-0175-h";
     lmc->rom_lo = "341-0176-h";
     lmc->vidstate = "vidstate.rom";
+    lmc->via_hz = LISA_VIA_HZ;
 }
 
 static void lisa1_machine_class_init(ObjectClass *oc, const void *data)
@@ -1375,6 +1408,7 @@ static void lisa210_machine_class_init(ObjectClass *oc, const void *data)
     lmc->fdc_rom = "341-0281-d";
     lmc->iwm = true;
     lmc->widget = true;
+    lmc->via_hz = LISA_VIA_FAST_HZ;
     lmc->drive_type = LISA_DRIVE_SONY;
     lmc->drives = 1;
 }

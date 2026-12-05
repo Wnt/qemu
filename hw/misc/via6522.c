@@ -312,6 +312,20 @@ static uint32_t via_sr_bit_cycles(VIA6522State *s)
     }
 }
 
+/*
+ * Tell the board what a free-running shift register sends out: its byte
+ * and the cycles of each bit, or 0 cycles once it stops
+ */
+static void via_sr_report(VIA6522State *s)
+{
+    if (s->ports && s->ports->sr_out) {
+        bool running = sr_mode(s) == 4;
+
+        s->ports->sr_out(s->opaque, s->sr,
+                         running ? via_sr_bit_cycles(s) : 0, running);
+    }
+}
+
 static void via_sr_start(VIA6522State *s)
 {
     int mode = sr_mode(s);
@@ -576,6 +590,10 @@ static void via_reg_write(VIA6522State *s, int reg, uint8_t val)
         break;
     case VIA6522_T2CL:
         s->t2_latch_low = val;
+        if (sr_mode(s) == 4) {
+            /* the shift register's rate changes as it runs */
+            via_sr_report(s);
+        }
         break;
     case VIA6522_T2CH:
         s->t2_start = (val << 8) | s->t2_latch_low;
@@ -605,6 +623,9 @@ static void via_reg_write(VIA6522State *s, int reg, uint8_t val)
         if ((old ^ val) & ACR_SR_MASK) {
             timer_del(s->sr_timer);
             s->sr_count = 0;
+            if (((old & ACR_SR_MASK) >> ACR_SR_SHIFT) == 4) {
+                via_sr_report(s);   /* it no longer runs free */
+            }
         }
         break;
     case VIA6522_PCR:

@@ -59,7 +59,8 @@ enum {
  * (pulled up), and the direction register says which pins are outputs.
  * ca2/cb2 are the levels of CA2 and CB2 when they are outputs.  sr_out
  * is called for every byte shifted out of the shift register, with the
- * number of input clock cycles each bit lasts.
+ * number of input clock cycles each bit lasts; when it runs free, also
+ * when its rate changes, and with 0 cycles when it stops running free.
  */
 typedef struct VIA6522Ports {
     uint8_t (*read_pa)(void *opaque);
