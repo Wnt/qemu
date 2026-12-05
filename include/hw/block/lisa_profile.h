@@ -26,6 +26,7 @@ struct LisaProfileState {
     qemu_irq bsy;           /* the BSY line, high when not busy */
 
     bool dc42;              /* a DiskCopy 4.2 image: data, then tags */
+    bool tagged;            /* an image keeping each sector's tag (.aif) */
     uint32_t blocks;
 
     int state;

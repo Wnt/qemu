@@ -24,9 +24,10 @@
  * BSY changes on timers, never at once: operating systems (UniPlus and
  * XENIX among them) take its rising edge as an interrupt through CA1.
  *
- * The image is raw 532-byte blocks, tags first, or a DiskCopy 4.2 file
- * with 20-byte tags (as LisaEm makes them).  A 5 MB ProFile has 9728
- * blocks, a 10 MB one 19456.
+ * The image is an AaruFormat one of an Apple ProFile or Widget (whose
+ * sectors keep their 20-byte tags beside them), raw 532-byte blocks, tags
+ * first, or a DiskCopy 4.2 file with 20-byte tags (as LisaEm makes them).
+ * A 5 MB ProFile has 9728 blocks, a 10 MB one 19456.
  *
  * With "widget" set it is the Lisa 2/10's internal Widget, as the Lisa OS
  * driver (PROFILEASM) and boot loader (LDPROF) drive it.  Its blocks go
@@ -119,7 +120,8 @@ static uint8_t *wire_data(LisaProfileState *s, uint8_t *b)
 static void profile_spare_table(LisaProfileState *s, uint8_t *b)
 {
     memset(b, 0, PROFILE_BLOCK);
-    memcpy(b, s->widget ? "Widget-10    " : "PROFILE      ", 13);
+    memcpy(b, s->widget ? "WIDGET-10    " :
+              s->blocks > 9728 ? "PROFILE 10   " : "PROFILE      ", 13);
     if (s->widget) {
         b[14] = 0x01;                           /* the device: a Widget */
     } else {
@@ -155,6 +157,27 @@ static int profile_cmd_len(LisaProfileState *s)
     return widget_cmd(s) ? (s->command[0] & 15) + 1 : 6;
 }
 
+/* An image whose sectors keep their tags: data and tag of a block */
+static int profile_tagged_read(LisaProfileState *s, uint32_t block,
+                               uint8_t *b)
+{
+    if (blk_pread(s->blk, (int64_t)block * 512, 512, wire_data(s, b), 0) < 0 ||
+        blk_pread_sector_tag(s->blk, block, wire_tag(s, b)) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int profile_tagged_write(LisaProfileState *s, uint32_t block,
+                                uint8_t *b)
+{
+    if (blk_pwrite(s->blk, (int64_t)block * 512, 512, wire_data(s, b), 0) < 0 ||
+        blk_pwrite_sector_tag(s->blk, block, wire_tag(s, b)) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
 static void profile_read(LisaProfileState *s, uint32_t block)
 {
     uint8_t *b = s->buf + 4;
@@ -163,6 +186,11 @@ static void profile_read(LisaProfileState *s, uint32_t block)
     trace_lisa_profile_read(block);
     if (block == 0xffffff) {
         profile_spare_table(s, b);
+    } else if (s->tagged && block < s->blocks) {
+        if (profile_tagged_read(s, block, b) < 0) {
+            memset(b, 0, PROFILE_BLOCK);
+            s->buf[0] = 0x04;
+        }
     } else if (block >= s->blocks ||
                blk_pread(s->blk, profile_tag_offset(s, block), PROFILE_TAG,
                          wire_tag(s, b), 0) < 0 ||
@@ -181,10 +209,12 @@ static void profile_write(LisaProfileState *s, uint32_t block)
 
     trace_lisa_profile_write(block);
     if (block >= s->blocks || !blk_is_writable(s->blk) ||
-        blk_pwrite(s->blk, profile_tag_offset(s, block), PROFILE_TAG,
-                   wire_tag(s, b), 0) < 0 ||
-        blk_pwrite(s->blk, profile_data_offset(s, block), 512,
-                   wire_data(s, b), 0) < 0) {
+        (s->tagged && profile_tagged_write(s, block, b) < 0) ||
+        (!s->tagged &&
+         (blk_pwrite(s->blk, profile_tag_offset(s, block), PROFILE_TAG,
+                     wire_tag(s, b), 0) < 0 ||
+          blk_pwrite(s->blk, profile_data_offset(s, block), 512,
+                     wire_data(s, b), 0) < 0))) {
         memset(s->buf, 0, 4);
         s->buf[0] = 0x04;
     } else {
@@ -434,6 +464,7 @@ static void lisa_profile_realize(DeviceState *dev, Error **errp)
 {
     LisaProfileState *s = LISA_PROFILE(dev);
     int64_t size;
+    int tag_size;
     uint8_t h[DC42_HEADER];
 
     if (!s->blk || !blk_is_inserted(s->blk)) {
@@ -450,7 +481,19 @@ static void lisa_profile_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "lisa-profile: cannot get the size of the image");
         return;
     }
-    if (size >= DC42_HEADER && blk_pread(s->blk, 0, DC42_HEADER, h, 0) >= 0 &&
+    s->tagged = false;
+    s->dc42 = false;
+    tag_size = blk_sector_tag_size(s->blk);
+    if (tag_size > 0) {
+        if (tag_size != PROFILE_TAG || size % 512) {
+            error_setg(errp, "lisa-profile: the image keeps %d-byte sector "
+                       "tags, not a ProFile's or Widget's 20", tag_size);
+            return;
+        }
+        s->tagged = true;
+        s->blocks = size / 512;
+    } else if (size >= DC42_HEADER &&
+        blk_pread(s->blk, 0, DC42_HEADER, h, 0) >= 0 &&
         h[0] < 64 && lduw_be_p(h + 0x52) == 0x0100 &&
         DC42_HEADER + (int64_t)ldl_be_p(h + 0x40) + ldl_be_p(h + 0x44) <=
         size && ldl_be_p(h + 0x40) % 512 == 0 &&
