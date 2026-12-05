@@ -6354,6 +6354,8 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         tcg_gen_movi_i32(QREG_PC, dc->base.pc_next);
         gen_helper_addr_error_fetch(tcg_env);
         dc->base.is_jmp = DISAS_NORETURN;
+        /* a block may not be empty */
+        dc->base.pc_next += 2;
         return;
     }
 
