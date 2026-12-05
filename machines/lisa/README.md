@@ -92,6 +92,9 @@ real I/O ROM, with the Twiggy and Sony drives), `hw/block/lisa_profile.c`
   with the diskette in the drive. The LisaGuide 1.0 diskette is not a
   startup disk: started from it, the Lisa ejects it and stops with error 10735
   (the loader finds no SYSTEM.LLD).
+- MacWorks keeps 20 events in its queue, and MacWrite takes about 30 ms to
+  draw each character. Keys sent faster than that, by a tool or a paste,
+  fill the queue and later ones are lost; the COPS delivers them all.
 - UniPlus's root diskette was damaged: its `/bin`, `/etc` and `/dev` were
   relinked from the files still on it. Its boot program is serialized to
   one Lisa, whose serial number the kit's `vidstate.rom` holds.
@@ -109,7 +112,3 @@ disk, ROMs and diskettes:
 
 [release/check.sh](release/check.sh) checks a feature list of the build
 against [release/required.txt](release/required.txt).
-
-## Not yet
-
-- MacWorks can lose a key typed in a burst; type at a person's pace.
