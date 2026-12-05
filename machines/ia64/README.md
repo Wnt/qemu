@@ -7,7 +7,8 @@ EFI firmware come from github.com/syunnPC/qemu-system-ia64.
 |---|---|---|
 | HP-UX 11.31 | `hp-rx2660` | `hpux1131` |
 | OpenVMS 8.4 | `hp-rx2660` | `vms84` |
-| Windows Server 2003 SP1 | `itanium2-vpc` | `w2k3` |
+| Windows Server 2003 SP2 | `itanium2-vpc` | `w2k3` |
+| Windows Server 2008 SP2 (R1, not R2) | `itanium2-vpc` | `w2k8` |
 | AIX 5.1 | `hp-i2000,firmware-base=auto,usb=off -vga ati` | `aix51` |
 
 Each folder has a `run.sh` for a ready-to-run disk next to it.
@@ -31,9 +32,21 @@ Each folder has a `run.sh` for a ready-to-run disk next to it.
   interrupt. An idle guest uses about 6% of a host core instead of 100%.
 - AIX 5.1 with CDE: `-vga ati` (Rage 128 Pro) and `usb=off`. AIX has no
   driver for the i2000's USB, so keys and mouse must go to PS/2.
+  Screen size: `chdev -l rage0 -a monitor_type=Other -a Other=1280x1024@60Hz -P`,
+  then reboot (`lsattr -Rl rage0 -a Other` lists the sizes).
+- AIX 5.1 idle CPU: AIX's idle loop (`waitproc`) never halts, and it has no
+  tunable for it. QEMU knows the loop by its address and bytes, and halts the
+  vCPU there until the next interrupt. An idle AIX then uses about 3% of a
+  host core instead of 100%. `-global ia64-cpu.guest-idle=off` turns it off.
 - Windows Server 2003 runs only on `itanium2-vpc`: it has no driver for the
   rx2660's SAS controller.
-- AIX 5.1 has no driver for the i2000's network card.
+- Windows Server 2008 install: the DVD shows "Press any key to boot from CD"
+  only on the VGA screen. Without a key, the firmware says "No bootable image
+  found". A key on the serial port also works.
+- AIX 5.1 network: AIX has no driver for the i2000's Intel 82559.
+  `-nic user,model=pcnet` puts IBM's 10/100 Mbps Ethernet PCI Adapter
+  (23100020, an AMD Am79C971) in its slot. Install the driver from CD 1:
+  `installp -acgXd /dev/cd0 devices.pci.23100020`, then `cfgmgr`.
 
 ## Firmware
 

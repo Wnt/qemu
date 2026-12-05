@@ -6,6 +6,11 @@ config FDC_ISA
     depends on ISA_BUS
     select FDC
 
+config XT_HDC
+    bool
+    default y
+    depends on ISA_BUS
+
 config FDC_SYSBUS
     bool
     select FDC

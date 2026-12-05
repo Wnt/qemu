@@ -227,7 +227,7 @@ static void sdl_update_caption(struct sdl2_console *scon)
             status = " - Press Right-Ctrl-G to exit grab";
         } else {
 #ifdef CONFIG_DARWIN
-            status = " - Press ⌃⌥G to exit grab";
+            status = " - Press ⌃⌘ to exit grab";
 #else
             status = " - Press Ctrl-Alt-G to exit grab";
 #endif
@@ -235,11 +235,11 @@ static void sdl_update_caption(struct sdl2_console *scon)
     }
 
     if (qemu_name) {
-        snprintf(win_title, sizeof(win_title), "LEMU (%s-%d)%s", qemu_name,
+        snprintf(win_title, sizeof(win_title), "LEMU/SDL (%s-%d)%s", qemu_name,
                  scon->idx, status);
         snprintf(icon_title, sizeof(icon_title), "LEMU (%s)", qemu_name);
     } else {
-        snprintf(win_title, sizeof(win_title), "LEMU%s", status);
+        snprintf(win_title, sizeof(win_title), "LEMU/SDL%s", status);
         snprintf(icon_title, sizeof(icon_title), "LEMU");
     }
 
@@ -421,6 +421,39 @@ static int get_mod_state(void)
     }
 }
 
+#ifdef CONFIG_DARWIN
+/*
+ * On a Mac, Ctrl and Command pressed together release the mouse grab, with
+ * no letter key, as in the Cocoa display. Returns true if this key did it.
+ */
+static bool sdl2_ctrl_cmd_ungrab(struct sdl2_console *scon,
+                                 SDL_KeyboardEvent *ev)
+{
+    SDL_Scancode sc = ev->keysym.scancode;
+    bool ctrl = sc == SDL_SCANCODE_LCTRL || sc == SDL_SCANCODE_RCTRL;
+    bool cmd = sc == SDL_SCANCODE_LGUI || sc == SDL_SCANCODE_RGUI;
+    SDL_Keymod mod = ev->keysym.mod | (ctrl ? KMOD_LCTRL : 0) |
+                     (cmd ? KMOD_LGUI : 0);
+
+    if (alt_grab || ctrl_grab || !gui_grab || gui_fullscreen ||
+        ev->repeat || !(ctrl || cmd) ||
+        !(mod & KMOD_CTRL) || !(mod & KMOD_GUI)) {
+        return false;
+    }
+    /*
+     * If Command came first, the guest has seen it. Give it Ctrl too, so
+     * it sees one chord and a Windows guest does not open its Start menu
+     * when the keys are lifted. Command after Ctrl stays with the host.
+     */
+    if (ctrl) {
+        sdl2_process_key(scon, ev);
+    }
+    sdl_grab_end(scon);
+    sdl2_release_modifiers(scon);
+    return true;
+}
+#endif
+
 static void handle_keydown(SDL_Event *ev)
 {
     int win;
@@ -432,6 +465,13 @@ static void handle_keydown(SDL_Event *ev)
     }
 
     scon->gui_keysym = false;
+
+#ifdef CONFIG_DARWIN
+    if (sdl2_ctrl_cmd_ungrab(scon, &ev->key)) {
+        scon->gui_keysym = true;
+        return;
+    }
+#endif
 
     if (!scon->ignore_hotkeys && gui_key_modifier_pressed && !ev->key.repeat) {
         switch (ev->key.keysym.scancode) {
@@ -466,6 +506,12 @@ static void handle_keydown(SDL_Event *ev)
             scon->gui_keysym = true;
             break;
         case SDL_SCANCODE_G:
+#ifdef CONFIG_DARWIN
+            /* On a Mac, Ctrl+Command releases the grab: G goes to the guest */
+            if (!alt_grab && !ctrl_grab) {
+                break;
+            }
+#endif
             scon->gui_keysym = true;
             if (!gui_grab) {
                 sdl_grab_start(scon);

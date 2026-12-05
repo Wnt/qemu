@@ -351,6 +351,22 @@ static uint32_t vga_ioport_alias(VGACommonState *s, uint32_t addr)
     }
 }
 
+/*
+ * Input status 0, bit 4 (switch sense), as with a colour monitor on the
+ * cable: set while DAC entry 0 is dark. VGA BIOSes that test the monitor
+ * this way (such as the VGA ROM of SCO VP/ix) otherwise find no colour
+ * monitor and turn on grey-scale summing. Thresholds as in 86Box.
+ */
+uint8_t vga_switch_sense(VGACommonState *s)
+{
+    int r = s->palette[0], g = s->palette[1], b = s->palette[2];
+
+    if (r + g + b < 0x4e && r < 0x26 && g < 0x26 && b < 0x26) {
+        return 0x10;
+    }
+    return 0;
+}
+
 uint32_t vga_ioport_read(void *opaque, uint32_t addr)
 {
     VGACommonState *s = opaque;
@@ -378,7 +394,7 @@ uint32_t vga_ioport_read(void *opaque, uint32_t addr)
             }
             break;
         case VGA_MIS_W:
-            val = s->st00;
+            val = s->st00 | vga_switch_sense(s);
             break;
         case VGA_SEQ_I:
             val = s->sr_index;
@@ -567,6 +583,26 @@ void vga_ioport_write(void *opaque, uint32_t addr, uint32_t val)
                 vbe_update_vgaregs(s);
             }
             return;
+        }
+        if (s->cga_crtc && (s->cr[VGA_CRTC_V_SYNC_END] & VGA_CR11_LOCK_CR0_CR7) &&
+            s->cr_index <= VGA_CRTC_CURSOR_END) {
+            /*
+             * Software for the CGA sets its 6845 for 8-line characters.
+             * While CR0-7 are locked, as the BIOS leaves them, keep the
+             * character height too, and stretch CGA cursor lines (0-7)
+             * to the cell. A BIOS mode set unlocks them first.
+             */
+            int cell = (s->cr[VGA_CRTC_MAX_SCAN] & 0x1f) + 1;
+            int line = val & 0x1f;
+
+            if (s->cr_index <= VGA_CRTC_MAX_SCAN) {
+                return;
+            }
+            if (cell > 8 && line < 8) {
+                line = MIN(line * cell / 8 +
+                           (s->cr_index == VGA_CRTC_CURSOR_START), cell - 1);
+                val = (val & ~0x1f) | line;
+            }
         }
         s->cr[s->cr_index] = val;
         vbe_update_vgaregs(s);
@@ -859,6 +895,10 @@ uint32_t vga_mem_readb(VGACommonState *s, hwaddr addr)
         addr -= 0x18000;
         if (addr >= 0x8000)
             return 0xff;
+        if (s->cga_crtc) {
+            /* the CGA's 16 KB show again at 0xbc000 */
+            addr &= 0x3fff;
+        }
         break;
     }
 
@@ -946,6 +986,9 @@ static bool vga_mem_writeb_internal(VGACommonState *s, hwaddr addr,
         addr -= 0x18000;
         if (addr >= 0x8000)
             return false;
+        if (s->cga_crtc) {
+            addr &= 0x3fff;
+        }
         break;
     }
 
@@ -1255,6 +1298,9 @@ static void vga_get_text_resolution(VGACommonState *s, int *pwidth, int *pheight
  * - double width
  * - underline
  */
+/* the CGA has 16 KB: 8192 characters with their attributes */
+#define CGA_TEXT_CHARS 0x2000
+
 static void vga_draw_text(VGACommonState *s, int full_update)
 {
     DisplaySurface *surface = qemu_console_surface(s->con);
@@ -1334,6 +1380,10 @@ static void vga_draw_text(VGACommonState *s, int full_update)
 
     cursor_offset = ((s->cr[VGA_CRTC_CURSOR_HI] << 8) |
                      s->cr[VGA_CRTC_CURSOR_LO]) - s->params.start_addr;
+    if (s->cga_crtc) {
+        /* the CGA's 6845 counts 8192 characters, then starts again */
+        cursor_offset &= CGA_TEXT_CHARS - 1;
+    }
     if (cursor_offset != s->cursor_offset ||
         s->cr[VGA_CRTC_CURSOR_START] != s->cursor_start ||
         s->cr[VGA_CRTC_CURSOR_END] != s->cursor_end) {
@@ -1348,6 +1398,10 @@ static void vga_draw_text(VGACommonState *s, int full_update)
         s->cursor_end = s->cr[VGA_CRTC_CURSOR_END];
     }
     cursor_ptr = s->vram_ptr + (s->params.start_addr + cursor_offset) * 4;
+    if (s->cga_crtc) {
+        cursor_ptr = s->vram_ptr +
+            ((s->params.start_addr + cursor_offset) & (CGA_TEXT_CHARS - 1)) * 4;
+    }
     if (now >= s->cursor_blink_time) {
         s->cursor_blink_time = now + VGA_TEXT_CURSOR_PERIOD_MS / 2;
         s->cursor_visible_phase = !s->cursor_visible_phase;
@@ -1367,6 +1421,9 @@ static void vga_draw_text(VGACommonState *s, int full_update)
     offset = s->params.start_addr * 4;
     for(cy = 0; cy < height; cy++) {
         d1 = dest;
+        if (s->cga_crtc) {
+            offset &= CGA_TEXT_CHARS * 4 - 1;
+        }
         src = s->vram_ptr + offset;
         cx_min = width;
         cx_max = -1;
@@ -1444,6 +1501,10 @@ static void vga_draw_text(VGACommonState *s, int full_update)
             }
             d1 += x_incr;
             src += 4;
+            if (s->cga_crtc &&
+                src >= s->vram_ptr + CGA_TEXT_CHARS * 4) {
+                src -= CGA_TEXT_CHARS * 4;
+            }
             ch_attr_ptr++;
         }
         if (cx_max != -1) {
@@ -2086,6 +2147,17 @@ static void vga_reset(void *opaque)
 #define TEXTMODE_Y(x)	((x) / width)
 #define VMEM2CHTYPE(v)	((v & 0xff0007ff) | \
         ((v & 0x00000800) << 10) | ((v & 0x00007000) >> 1))
+/* the i-th character cell of the text screen, in VRAM */
+static uint32_t *vga_text_cell(VGACommonState *s, int i)
+{
+    uint32_t a = s->params.start_addr + i;
+
+    if (s->cga_crtc) {
+        a &= CGA_TEXT_CHARS - 1;
+    }
+    return (uint32_t *)s->vram_ptr + a;
+}
+
 /* relay text rendering to the display driver
  * instead of doing a full vga_update_display() */
 static void vga_update_text(void *opaque, uint32_t *chardata)
@@ -2176,6 +2248,9 @@ static void vga_update_text(void *opaque, uint32_t *chardata)
         /* Update "hardware" cursor */
         cursor_offset = ((s->cr[VGA_CRTC_CURSOR_HI] << 8) |
                          s->cr[VGA_CRTC_CURSOR_LO]) - s->params.start_addr;
+        if (s->cga_crtc) {
+            cursor_offset &= CGA_TEXT_CHARS - 1;
+        }
         if (cursor_offset != s->cursor_offset ||
             s->cr[VGA_CRTC_CURSOR_START] != s->cursor_start ||
             s->cr[VGA_CRTC_CURSOR_END] != s->cursor_end || full_update) {
@@ -2191,18 +2266,20 @@ static void vga_update_text(void *opaque, uint32_t *chardata)
             s->cursor_end = s->cr[VGA_CRTC_CURSOR_END];
         }
 
-        src = (uint32_t *) s->vram_ptr + s->params.start_addr;
         dst = chardata;
 
         if (full_update) {
-            for (i = 0; i < size; src ++, dst ++, i ++)
+            for (i = 0; i < size; dst ++, i ++) {
+                src = vga_text_cell(s, i);
                 *dst = VMEM2CHTYPE(le32_to_cpu(*src));
+            }
 
             qemu_console_text_update(s->con, 0, 0, width, height);
         } else {
             c_max = 0;
 
-            for (i = 0; i < size; src ++, dst ++, i ++) {
+            for (i = 0; i < size; dst ++, i ++) {
+                src = vga_text_cell(s, i);
                 val = VMEM2CHTYPE(le32_to_cpu(*src));
                 if (*dst != val) {
                     *dst = val;
@@ -2211,7 +2288,8 @@ static void vga_update_text(void *opaque, uint32_t *chardata)
                 }
             }
             c_min = i;
-            for (; i < size; src ++, dst ++, i ++) {
+            for (; i < size; dst ++, i ++) {
+                src = vga_text_cell(s, i);
                 val = VMEM2CHTYPE(le32_to_cpu(*src));
                 if (*dst != val) {
                     *dst = val;

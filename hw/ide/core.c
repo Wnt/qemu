@@ -641,6 +641,19 @@ static void ide_transfer_halt(IDEState *s)
     s->status &= ~DRQ_STAT;
 }
 
+/*
+ * cmd-during-drq: the host writes a register or a command while a PIO
+ * transfer waits for it (DRQ, not BSY). Old drives end the transfer and
+ * take the write; QEMU otherwise ignores it.
+ */
+static void ide_end_drq_early(IDEState *s)
+{
+    if (s->cmd_during_drq && (s->status & (BUSY_STAT | DRQ_STAT)) == DRQ_STAT
+        && !s->pio_aiocb && !s->bus->dma->aiocb) {
+        ide_transfer_halt(s);
+    }
+}
+
 void ide_transfer_stop(IDEState *s)
 {
     ide_transfer_halt(s);
@@ -1393,6 +1406,9 @@ void ide_ioport_write(void *opaque, uint32_t addr, uint32_t val)
 
     trace_ide_ioport_write(addr, ATA_IOPORT_WR_lookup[reg_num], val, bus, s);
 
+    if (reg_num != 7) {
+        ide_end_drq_early(s);
+    }
     /*
      * ignore writes to command block while busy with previous command.
      * Under strict ATA, DRQ alone does not block them: a real drive takes
@@ -2313,6 +2329,7 @@ void ide_bus_exec_cmd(IDEBus *bus, uint32_t val)
 
     /* Only RESET is allowed while BSY and/or DRQ are set,
      * and only to ATAPI devices. */
+    ide_end_drq_early(s);
     if (s->status & (BUSY_STAT|DRQ_STAT)) {
         if (val != WIN_DEVICE_RESET || s->drive_kind != IDE_CD) {
             return;
@@ -2771,6 +2788,7 @@ int ide_init_drive(IDEState *s, IDEDevice *dev, IDEDriveKind kind, Error **errp)
 
     blk_get_geometry(s->blk, &nb_sectors);
     s->win2k_install_hack = dev->win2k_install_hack;
+    s->cmd_during_drq = dev->cmd_during_drq;
     s->no_udma = (kind == IDE_HD || kind == IDE_CD) && !dev->udma;
     if (kind == IDE_CD && dev->tracks &&
         !cdrom_parse_tracks(dev->tracks, &s->track_starts, &s->ntracks,
