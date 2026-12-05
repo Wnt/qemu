@@ -38,6 +38,7 @@ typedef struct LisaFloppy {
     bool inserted;
     bool wprot;
     bool dc42;              /* the image is a DiskCopy 4.2 file */
+    bool tagged;            /* the image keeps each sector's tag (.aif) */
     uint8_t format;         /* the DC42 format byte, also in the headers */
     uint32_t sectors;
     uint8_t *data;

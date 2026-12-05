@@ -36,7 +36,8 @@
  * after MAME's flopimg.cpp (BSD-3-Clause), and what the ROM writes is
  * decoded back into the image.
  *
- * Images are DiskCopy 4.2 files (tags kept) or raw 400 KB images.
+ * Images are AaruFormat images of Sony diskettes or DiskCopy 4.2 files (both
+ * keep the tags), or raw 400 KB images.
  */
 
 #include "qemu/osdep.h"
@@ -135,8 +136,10 @@ static bool floppy_load(LisaFloppy *d, Error **errp)
     int64_t size;
     uint8_t h[DC42_HEADER];
     uint32_t dsize, tsize;
+    int tag_size;
 
     floppy_unload(d);
+    d->tagged = false;
     if (!d->blk || !blk_is_inserted(d->blk)) {
         return true;
     }
@@ -151,6 +154,37 @@ static bool floppy_load(LisaFloppy *d, Error **errp)
                  BLK_PERM_ALL, NULL);
     d->wprot = !blk_is_writable(d->blk);
     d->track_cyl = -1;
+
+    tag_size = blk_sector_tag_size(d->blk);
+    if (tag_size > 0) {
+        /* an image that keeps each sector's tag beside it (AaruFormat) */
+        if (tag_size != TAG_SIZE || size != 409600) {
+            error_setg(errp, "lisa-fdc: the image is not a 400 KB Sony "
+                       "diskette with 12-byte tags");
+            return false;
+        }
+        d->dc42 = false;
+        d->tagged = true;
+        d->sectors = 800;
+        d->format = 0x02;
+        d->data = g_malloc(size);
+        d->tags = g_malloc0(d->sectors * TAG_SIZE);
+        d->tags_present = true;
+        if (blk_pread(d->blk, 0, size, d->data, 0) < 0) {
+            error_setg(errp, "lisa-fdc: cannot read the image");
+            floppy_unload(d);
+            return false;
+        }
+        for (uint32_t i = 0; i < d->sectors; i++) {
+            if (blk_pread_sector_tag(d->blk, i, d->tags + i * TAG_SIZE) < 0) {
+                error_setg(errp, "lisa-fdc: cannot read the tags");
+                floppy_unload(d);
+                return false;
+            }
+        }
+        d->inserted = true;
+        return true;
+    }
 
     if (size == 409600) {
         /* a raw image: data only */
@@ -213,6 +247,9 @@ static void floppy_save_sector(LisaFloppy *d, uint32_t lba)
     if (!d->dc42) {
         blk_pwrite(d->blk, lba * SECTOR_SIZE, SECTOR_SIZE,
                    d->data + lba * SECTOR_SIZE, 0);
+        if (d->tagged) {
+            blk_pwrite_sector_tag(d->blk, lba, d->tags + lba * TAG_SIZE);
+        }
         return;
     }
     blk_pwrite(d->blk, DC42_HEADER + lba * SECTOR_SIZE, SECTOR_SIZE,
