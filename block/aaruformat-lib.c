@@ -23,6 +23,15 @@
 
 #include "aaruformat-lib.h"
 
+_Static_assert(AARU_LIB_GENERIC_HDD == GENERIC_HDD &&
+               AARU_LIB_APPLE_SONY_SS == AppleSonySS &&
+               AARU_LIB_APPLE_SONY_DS == AppleSonyDS &&
+               AARU_LIB_APPLE_FILEWARE == AppleFileWare &&
+               AARU_LIB_APPLE_PROFILE == AppleProfile &&
+               AARU_LIB_APPLE_WIDGET == AppleWidget &&
+               AARU_LIB_PRIAM_DATATOWER == PriamDataTower,
+               "AaruFormat MediaType numbers");
+
 size_t aaru_lib_probe_size(void)
 {
     return sizeof(AaruHeader);
@@ -185,6 +194,70 @@ int aaru_lib_read_subchannel(AaruLib *img, uint64_t lba, uint8_t *buf)
     }
 
     return AARU_LIB_OK;
+}
+
+uint32_t aaru_lib_sector_tag_size(uint32_t media_type)
+{
+    switch (media_type) {
+    case AppleSonySS:
+    case AppleSonyDS:
+        return 12;
+    case AppleFileWare:
+    case AppleProfile:
+    case AppleWidget:
+        return 20;
+    case PriamDataTower:
+        return 24;
+    default:
+        return 0;
+    }
+}
+
+static int32_t sector_tag_type(uint32_t length)
+{
+    switch (length) {
+    case 12:
+        return kSectorTagAppleSony;
+    case 20:
+        return kSectorTagAppleProfile;
+    case 24:
+        return kSectorTagPriamDataTower;
+    default:
+        return -1;
+    }
+}
+
+int aaru_lib_read_sector_tag(AaruLib *img, uint64_t lba, uint8_t *buf,
+                             uint32_t length)
+{
+    int32_t type = sector_tag_type(length);
+    uint32_t got = length;
+    int32_t ret;
+
+    if (type < 0) {
+        return AARU_LIB_ERROR;
+    }
+
+    ret = aaruf_read_sector_tag(img, lba, false, buf, &got, type);
+    if (ret == AARUF_ERROR_SECTOR_TAG_NOT_PRESENT) {
+        /* No tag written yet anywhere on the image */
+        return AARU_LIB_NOT_DUMPED;
+    }
+    return ret == AARUF_STATUS_OK && got == length ? AARU_LIB_OK :
+                                                     AARU_LIB_ERROR;
+}
+
+int aaru_lib_write_sector_tag(AaruLib *img, uint64_t lba, const uint8_t *buf,
+                              uint32_t length)
+{
+    int32_t type = sector_tag_type(length);
+
+    if (type < 0) {
+        return AARU_LIB_ERROR;
+    }
+
+    return aaruf_write_sector_tag(img, lba, false, buf, length, type) < 0 ?
+           AARU_LIB_ERROR : AARU_LIB_OK;
 }
 
 int aaru_lib_write_sector(AaruLib *img, uint64_t lba, const uint8_t *buf,
