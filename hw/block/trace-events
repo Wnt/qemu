@@ -124,3 +124,13 @@ lisa_fdc_sony_command(int reg, int64_t ms) "Sony command %d at %" PRId64 " ms"
 lisa_fdc_sense(int reg, int val, int cyl) "sense %d -> %d (cylinder %d)"
 lisa_fdc_nibble(int cyl, unsigned pos, uint8_t val) "cylinder %d at %u: 0x%02x"
 lisa_fdc_diag(int v, int64_t ms) "DSKDIAG %d at %" PRId64 " ms"
+
+lisa_fdc_command(uint8_t go, uint8_t cmd, uint8_t drive, uint8_t side, uint8_t sector, uint8_t track) "gobyte 0x%02x command %d drive 0x%02x side %d sector %d track %d"
+lisa_fdc_error(uint8_t err, uint8_t track, uint8_t sector) "error 0x%02x at track %d sector %d"
+
+# lisa_profile.c
+lisa_profile_bsy(int busy) "busy %d"
+lisa_profile_reply(uint8_t r) "reply 0x%02x"
+lisa_profile_answer(uint8_t a) "answer 0x%02x"
+lisa_profile_read(uint32_t block) "read block 0x%06x"
+lisa_profile_write(uint32_t block) "write block 0x%06x"

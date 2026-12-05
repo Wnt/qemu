@@ -143,6 +143,10 @@ static bool floppy_load(LisaFloppy *d, Error **errp)
         error_setg(errp, "lisa-fdc: cannot get the size of the image");
         return false;
     }
+    /* ask for writing, unless the image is read-only */
+    blk_set_perm(d->blk, BLK_PERM_CONSISTENT_READ |
+                 (blk_supports_write_perm(d->blk) ? BLK_PERM_WRITE : 0),
+                 BLK_PERM_ALL, NULL);
     d->wprot = !blk_is_writable(d->blk);
     d->track_cyl = -1;
 
@@ -778,6 +782,9 @@ static void fdc_cpu_write(void *opaque, uint16_t addr, uint8_t val)
 
     addr &= 0x1fff;
     if (addr < 0x400) {
+        if (addr == 8 && val && val != s->ram[8]) {
+            trace_lisa_fdc_error(val, s->ram[5], s->ram[4]);
+        }
         s->ram[addr] = val;
     } else if (addr < 0x420) {
         fdc_io(s, addr, true, val);
@@ -827,6 +834,10 @@ static void fdc_ram_write(void *opaque, hwaddr addr, uint64_t val,
     }
     fdc_sync(s);
     s->ram[(addr >> 1) & (LISA_FDC_RAM - 1)] = val;
+    if ((addr >> 1) == 0 && val) {
+        trace_lisa_fdc_command(val, s->ram[1], s->ram[2], s->ram[3],
+                               s->ram[4], s->ram[5]);
+    }
 }
 
 static const MemoryRegionOps fdc_ram_ops = {

@@ -192,8 +192,13 @@ static bool lisa_video_update(void *opaque)
                                           s->phys_window + addr, s->height,
                                           stride);
     }
+    /*
+     * Always draw it all: the frame is only 32 KB, and the board's MMU
+     * writes it through other RAMBlocks, whose writes the dirty bitmap of
+     * this one does not see.
+     */
     framebuffer_update_display(surface, &s->fbsection, s->width, s->height,
-                               stride, s->width * 4, 0, s->invalidate,
+                               stride, s->width * 4, 0, true,
                                lisa_video_draw_line, s, &first, &last);
     s->invalidate = false;
     if (first >= 0) {

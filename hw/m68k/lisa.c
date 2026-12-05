@@ -53,10 +53,12 @@
 #include "hw/display/lisa_video.h"
 #include "hw/input/lisa_cops.h"
 #include "hw/block/lisa_fdc.h"
+#include "hw/block/lisa_profile.h"
 #include "system/blockdev.h"
 #include "exec/cputlb.h"
 #include "exec/page-protection.h"
 #include "ui/console.h"
+#include "migration/vmstate.h"
 #include "trace.h"
 
 #define TYPE_LISA_MACHINE MACHINE_TYPE_NAME("lisa-base")
@@ -156,6 +158,11 @@ struct LisaState {
     MemoryRegion ram_win[8][2];
     LisaForward fwd[4][8];
     MemoryRegion slots, misc_io, fdc_io_alias;
+    MemoryRegion scc_alias[32];
+    MemoryRegion kbd_via_alias[32];   /* $DC00-$DFFF */
+    MemoryRegion par_via_alias[8];    /* $D800-$DBFF */
+    MemoryRegion io_unused;
+    uint8_t contrast;
 
     uint32_t ram_base;
     uint16_t open_bus;
@@ -184,6 +191,8 @@ struct LisaState {
     LisaCopsState *cops;
     LisaFDCState *fdc;
     DeviceState *scc;
+    LisaProfileState *profile;
+    uint8_t par_pa;         /* what the Lisa puts on the parallel port */
     bool fdc_diag;
 };
 
@@ -205,6 +214,8 @@ static void lisa_update_irq(LisaState *s)
     if ((s->hard_error && !s->hard_error_mask) || s->irq[IRQ_NMI_KEY]) {
         level = 7;
     }
+    trace_lisa_irq(level, s->irq[IRQ_FDIR], s->irq[IRQ_VINT],
+                   s->irq[IRQ_PARVIA], s->irq[IRQ_KBDVIA]);
     m68k_set_irq_level(s->cpu, level, level ? 24 + level : 0);
 }
 
@@ -666,6 +677,39 @@ static const MemoryRegionOps lisa_misc_ops = {
     },
 };
 
+/*
+ * The rest of the I/O space: the contrast latch at $D01C (decoded all over
+ * $D000-$D0FF), and nothing else.  Accesses here are no bus error.
+ */
+static uint64_t lisa_unused_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return size == 1 ? 0xff : 0xffff;
+}
+
+static void lisa_unused_write(void *opaque, hwaddr addr, uint64_t val,
+                              unsigned size)
+{
+    LisaState *s = opaque;
+
+    if ((addr & 0xff00) == 0xd000) {
+        s->contrast = val;
+    }
+}
+
+static const MemoryRegionOps lisa_unused_ops = {
+    .read = lisa_unused_read,
+    .write = lisa_unused_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+    .impl = {
+        .min_access_size = 1,
+        .max_access_size = 2,
+    },
+};
+
 /* The expansion slots: empty */
 static uint64_t lisa_slots_read(void *opaque, hwaddr addr, unsigned size)
 {
@@ -726,8 +770,14 @@ static void lisa_kbd_via_write_pb(void *opaque, uint8_t val, uint8_t ddr)
 {
     LisaState *s = opaque;
 
-    /* PB0 low resets the keyboard; PB1-PB3 are the speaker volume */
+    /*
+     * PB0 low resets the keyboard; PB1-PB3 are the speaker volume; PB7
+     * low (CRES) resets the device on the parallel port.
+     */
     lisa_cops_kbd_reset(s->cops, (ddr & 1) && !(val & 1));
+    if (s->profile && (ddr & 0x80) && !(val & 0x80)) {
+        lisa_profile_reset(s->profile);
+    }
 }
 
 static void lisa_kbd_via_ca2(void *opaque, int level)
@@ -745,10 +795,64 @@ static const VIA6522Ports lisa_kbd_via_ports = {
     .ca2 = lisa_kbd_via_ca2,
 };
 
+/*
+ * The parallel port: the data on port A; on port B, OCD (low: a cable is
+ * connected) and BSY (low: busy) in, the enable (PB2), R/W (PB3, high when
+ * the Lisa reads) and CMD (PB4, active low) out; PSTRB is CA2 and BSY also
+ * goes to CA1.
+ */
+static uint8_t lisa_par_via_pa(void *opaque)
+{
+    LisaState *s = opaque;
+    int v = s->profile ? lisa_profile_data(s->profile) : -1;
+
+    return v < 0 ? 0xff : v;
+}
+
+static void lisa_par_via_write_pa(void *opaque, uint8_t val, uint8_t ddr)
+{
+    LisaState *s = opaque;
+
+    s->par_pa = val;
+}
+
+static void lisa_par_via_write_pb(void *opaque, uint8_t val, uint8_t ddr)
+{
+    LisaState *s = opaque;
+
+    if (s->profile) {
+        lisa_profile_control(s->profile, (ddr & 0x10) && !(val & 0x10),
+                             !(ddr & 0x08) || (val & 0x08), s->par_pa);
+    }
+}
+
+static void lisa_par_via_ca2(void *opaque, int level)
+{
+    LisaState *s = opaque;
+
+    if (!level && s->profile) {
+        lisa_profile_strobe(s->profile, s->par_pa);
+    }
+}
+
+static void lisa_profile_bsy(void *opaque, int n, int level)
+{
+    LisaState *s = opaque;
+
+    via6522_set_ca1(s->par_via, level);
+}
+
 static uint8_t lisa_par_via_pb(void *opaque)
 {
     LisaState *s = opaque;
     uint8_t v = 0xff;
+
+    if (s->profile) {
+        v &= ~0x01;
+        if (lisa_profile_busy(s->profile)) {
+            v &= ~0x02;
+        }
+    }
 
     /* PB6: DSKDIAG, the floppy controller passed its self test */
     if (!s->fdc_diag) {
@@ -758,7 +862,11 @@ static uint8_t lisa_par_via_pb(void *opaque)
 }
 
 static const VIA6522Ports lisa_par_via_ports = {
+    .read_pa = lisa_par_via_pa,
     .read_pb = lisa_par_via_pb,
+    .write_pa = lisa_par_via_write_pa,
+    .write_pb = lisa_par_via_write_pb,
+    .ca2 = lisa_par_via_ca2,
 };
 
 static void lisa_fdc_diag(void *opaque, int n, int level)
@@ -818,6 +926,46 @@ static bool lisa_load_rom(LisaState *s, MachineState *machine, Error **errp)
     return true;
 }
 
+static int lisa_post_load(void *opaque, int version_id)
+{
+    LisaState *s = opaque;
+
+    for (int c = 0; c < 4; c++) {
+        for (int i = 0; i < 128; i++) {
+            lisa_mmu_decode(s, c, i);
+        }
+    }
+    tlb_flush(CPU(s->cpu));
+    lisa_update_irq(s);
+    return 0;
+}
+
+static const VMStateDescription vmstate_lisa = {
+    .name = "lisa",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = lisa_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16_2DARRAY(sor, LisaState, 4, 128),
+        VMSTATE_UINT16_2DARRAY(slr, LisaState, 4, 128),
+        VMSTATE_UINT8(seg_bits, LisaState),
+        VMSTATE_BOOL(setup, LisaState),
+        VMSTATE_BOOL(diag2, LisaState),
+        VMSTATE_BOOL(hard_error, LisaState),
+        VMSTATE_BOOL(hard_error_mask, LisaState),
+        VMSTATE_UINT32(bad_parity, LisaState),
+        VMSTATE_UINT32(parity_address, LisaState),
+        VMSTATE_BOOL(parity_tracking, LisaState),
+        VMSTATE_BOOL_ARRAY(irq, LisaState, IRQ_COUNT),
+        VMSTATE_UINT16(open_bus, LisaState),
+        VMSTATE_UINT8(par_pa, LisaState),
+        VMSTATE_UINT8(contrast, LisaState),
+        VMSTATE_BOOL(fdc_diag, LisaState),
+        VMSTATE_TIMER_PTR(nmi_key_timer, LisaState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void lisa_reset(MachineState *machine, ResetType type)
 {
     LisaState *s = LISA_MACHINE(machine);
@@ -873,6 +1021,7 @@ static void lisa_init(MachineState *machine)
     s->cpu = M68K_CPU(cpu_create(machine->cpu_type));
     m68k_cpu_set_board_mmu(s->cpu, lisa_mmu_translate, s);
     s->nmi_key_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, lisa_nmi_key_end, s);
+    vmstate_register(NULL, 0, &vmstate_lisa, s);
 
 
     /* physical memory: the RAM at the top of 2 MB, mirrored above */
@@ -921,6 +1070,9 @@ static void lisa_init(MachineState *machine)
 
     /* the I/O space: 64 KB, mirrored */
     memory_region_init(&s->io_block, NULL, "lisa-io", 64 * KiB);
+    memory_region_init_io(&s->io_unused, NULL, &lisa_unused_ops, s,
+                          "lisa-io-unused", 64 * KiB);
+    memory_region_add_subregion_overlap(&s->io_block, 0, &s->io_unused, -1);
     memory_region_init_io(&s->slots, NULL, &lisa_slots_ops, s, "lisa-slots",
                           0xc000);
     memory_region_add_subregion(&s->io_block, 0, &s->slots);
@@ -1019,7 +1171,7 @@ static void lisa_init(MachineState *machine)
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                        qemu_allocate_irq(lisa_set_irq, s, IRQ_VINT));
 
-    /* the keyboard VIA, at $FCDD81, and the parallel VIA, at $FCD901 */
+    /* the keyboard VIA, at $FCDC01, and the parallel VIA, at $FCD801 */
     dev = qdev_new(TYPE_VIA6522);
     s->kbd_via = VIA6522(dev);
     qdev_prop_set_uint32(dev, "frequency", LISA_VIA_HZ);
@@ -1030,9 +1182,14 @@ static void lisa_init(MachineState *machine)
     via6522_set_ports(s->kbd_via, &lisa_kbd_via_ports, s);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                        qemu_allocate_irq(lisa_set_irq, s, IRQ_KBDVIA));
-    memory_region_add_subregion(&s->io_block, 0xdd80,
-                                sysbus_mmio_get_region(SYS_BUS_DEVICE(dev),
-                                                       0));
+    /* only A1-A4 decode: it is all over $DC00-$DFFF ($DD81 in the ROM) */
+    for (int i = 0; i < ARRAY_SIZE(s->kbd_via_alias); i++) {
+        memory_region_init_alias(&s->kbd_via_alias[i], NULL, "lisa-kbd-via",
+                                 sysbus_mmio_get_region(SYS_BUS_DEVICE(dev),
+                                                        0), 0, 0x20);
+        memory_region_add_subregion(&s->io_block, 0xdc00 + i * 0x20,
+                                    &s->kbd_via_alias[i]);
+    }
 
     dev = qdev_new(TYPE_VIA6522);
     s->par_via = VIA6522(dev);
@@ -1044,9 +1201,29 @@ static void lisa_init(MachineState *machine)
     via6522_set_ports(s->par_via, &lisa_par_via_ports, s);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                        qemu_allocate_irq(lisa_set_irq, s, IRQ_PARVIA));
-    memory_region_add_subregion(&s->io_block, 0xd900,
-                                sysbus_mmio_get_region(SYS_BUS_DEVICE(dev),
-                                                       0));
+    /* only A3-A6 decode: it is all over $D800-$DBFF ($D901 in the ROM) */
+    for (int i = 0; i < ARRAY_SIZE(s->par_via_alias); i++) {
+        memory_region_init_alias(&s->par_via_alias[i], NULL, "lisa-par-via",
+                                 sysbus_mmio_get_region(SYS_BUS_DEVICE(dev),
+                                                        0), 0, 0x80);
+        memory_region_add_subregion(&s->io_block, 0xd800 + i * 0x80,
+                                    &s->par_via_alias[i]);
+    }
+
+    /* a ProFile on the parallel port: the first hard disk (-hda) */
+    dinfo = drive_get(IF_IDE, 0, 0);
+    if (dinfo) {
+        dev = qdev_new(TYPE_LISA_PROFILE);
+        s->profile = LISA_PROFILE(dev);
+        qdev_prop_set_drive_err(dev, "drive", blk_by_legacy_dinfo(dinfo),
+                                &error_fatal);
+        object_property_add_child(OBJECT(machine), "profile", OBJECT(dev));
+        qdev_realize_and_unref(dev, NULL, &error_fatal);
+        qdev_connect_gpio_out_named(dev, "bsy", 0,
+                                    qemu_allocate_irq(lisa_profile_bsy, s,
+                                                      0));
+        via6522_set_ca1(s->par_via, 1);
+    }
 
     /* the COPS */
     dev = qdev_new(TYPE_LISA_COPS);
@@ -1089,7 +1266,7 @@ static void lisa_init(MachineState *machine)
     memory_region_add_subregion(&s->io_block, 0xc000,
                                 sysbus_mmio_get_region(sbd, 0));
 
-    /* the SCC: B control, A control, B data, A data at $FCD241 */
+    /* the SCC: B control, A control, B data, A data at $FCD241 (or $D201) */
     dev = qdev_new(TYPE_ESCC);
     s->scc = dev;
     qdev_prop_set_uint32(dev, "disabled", 0);
@@ -1105,8 +1282,13 @@ static void lisa_init(MachineState *machine)
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_connect_irq(sbd, 0, qemu_allocate_irq(lisa_set_irq, s, IRQ_SCC_B));
     sysbus_connect_irq(sbd, 1, qemu_allocate_irq(lisa_set_irq, s, IRQ_SCC_A));
-    memory_region_add_subregion(&s->io_block, 0xd240,
-                                sysbus_mmio_get_region(sbd, 0));
+    /* it decodes only A1 and A2: it is all over $D200-$D2FF */
+    for (int i = 0; i < ARRAY_SIZE(s->scc_alias); i++) {
+        memory_region_init_alias(&s->scc_alias[i], NULL, "lisa-scc",
+                                 sysbus_mmio_get_region(sbd, 0), 0, 8);
+        memory_region_add_subregion(&s->io_block, 0xd200 + i * 8,
+                                    &s->scc_alias[i]);
+    }
 }
 
 static void lisa_machine_class_init(ObjectClass *oc, const void *data)
@@ -1123,7 +1305,8 @@ static void lisa_machine_class_init(ObjectClass *oc, const void *data)
     mc->valid_cpu_types = valid_cpu_types;
     mc->default_ram_size = 1 * MiB;
     mc->max_cpus = 1;
-    mc->block_default_type = IF_FLOPPY;
+    /* -hda is the ProFile, -fda the floppy */
+    mc->block_default_type = IF_IDE;
 }
 
 static void lisa1_machine_class_init(ObjectClass *oc, const void *data)
