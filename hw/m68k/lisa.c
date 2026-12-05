@@ -132,6 +132,8 @@ struct LisaMachineClass {
     MachineClass parent_class;
 
     const char *fdc_rom;
+    bool iwm;               /* the I/O board drives the Sony with an IWM */
+    bool widget;            /* the parallel port has the internal Widget */
     uint32_t drive_type;
     uint32_t drives;
 };
@@ -1239,6 +1241,8 @@ static void lisa_init(MachineState *machine)
         s->profile = LISA_PROFILE(dev);
         qdev_prop_set_drive_err(dev, "drive", blk_by_legacy_dinfo(dinfo),
                                 &error_fatal);
+        /* the Lisa 2/10's parallel port holds its internal Widget */
+        qdev_prop_set_bit(dev, "widget", lmc->widget);
         object_property_add_child(OBJECT(machine), "profile", OBJECT(dev));
         qdev_realize_and_unref(dev, NULL, &error_fatal);
         qdev_connect_gpio_out_named(dev, "bsy", 0,
@@ -1261,6 +1265,7 @@ static void lisa_init(MachineState *machine)
     dev = qdev_new(TYPE_LISA_FDC);
     s->fdc = LISA_FDC(dev);
     qdev_prop_set_string(dev, "rom", lmc->fdc_rom);
+    qdev_prop_set_bit(dev, "iwm", lmc->iwm);
     /*
      * The Lisa 1's two Twiggy drives are on DR1 (upper) and DR2 (lower);
      * the Lisa 2's one Sony drive is on DR2.
@@ -1354,6 +1359,19 @@ static void lisa2_machine_class_init(ObjectClass *oc, const void *data)
     lmc->drives = 1;
 }
 
+static void lisa210_machine_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+    LisaMachineClass *lmc = LISA_MACHINE_CLASS(oc);
+
+    mc->desc = "Apple Lisa 2/10 (one 400K drive, internal hard disk)";
+    lmc->fdc_rom = "341-0281-d";
+    lmc->iwm = true;
+    lmc->widget = true;
+    lmc->drive_type = LISA_DRIVE_SONY;
+    lmc->drives = 1;
+}
+
 static const TypeInfo lisa_machine_types[] = {
     {
         .name = TYPE_LISA_MACHINE,
@@ -1370,6 +1388,10 @@ static const TypeInfo lisa_machine_types[] = {
         .name = MACHINE_TYPE_NAME("lisa2"),
         .parent = TYPE_LISA_MACHINE,
         .class_init = lisa2_machine_class_init,
+    }, {
+        .name = MACHINE_TYPE_NAME("lisa210"),
+        .parent = TYPE_LISA_MACHINE,
+        .class_init = lisa210_machine_class_init,
     },
 };
 
