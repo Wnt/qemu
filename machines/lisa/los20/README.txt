@@ -2,6 +2,7 @@ Lisa Office System 2.0 on QEMU's Lisa 2/5 (68000, 1 MB, 720x364 black and white,
 
 Run ./run.sh (macOS 26+ arm64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64).
 The Lisa tests itself, starts from the ProFile and within a minute shows the Office System desktop.
+Preferences (on the desktop) has the ProFile connected to the parallel port and starts up from it; pram.bin keeps that.
 Installed on the ProFile (the Disk icon): the seven Office System tools, version 2.0 - LisaWrite, LisaCalc, LisaDraw, LisaGraph, LisaList, LisaProject and LisaTerminal - each with its stationery pad ("Paper") and, but for LisaTerminal, a folder of examples from its diskette, and the Empty Folders pad.
 To make a document, open a Paper pad: the Lisa tears off a new sheet; open that. File/Print > Save & Put Away closes it.
 To select several icons, drag a rectangle around them, or use Edit > Select All Icons.
@@ -19,3 +20,4 @@ macOS: if the binary is blocked, run xattr -cr . in this folder.
 
 AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-m68k" -mcp-bridge (on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard and mouse of the running VM. See MCP.md in the QEMU source.
 QEMU source: https://github.com/tenox7/lemu branch master (GPLv2, see bin/COPYING). qemu-system-m68k --version names the commit.
+Copyright (c) 2026 Natalia Portillo <claunia@claunia.com> for this kit.

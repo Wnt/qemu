@@ -2,6 +2,7 @@ Lisa Pascal Workshop 3.0 with BASIC 3.0 on QEMU's Lisa 2/10 (68000, 1 MB, 720x36
 
 Run ./run.sh (macOS 26+ arm64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64).
 The Lisa tests itself, starts from its internal hard disk and within a minute shows the Workshop's command line:
+Preferences (S, then P) has no expansion cards and starts up from the internal hard disk; pram.bin keeps that.
 {V3.0} WORKSHOP: FILE-MGR, SYSTEM-MGR, Edit, Run, Debug, Pascal, Basic, Quit, ?
 Type the capital letter of a command: E the editor, P the Pascal compiler, B BASIC, R runs a program (the Linker, the utilities, your own), F the file manager, S the system manager. ? shows the less used commands.
 Installed on the internal hard disk (-upper-, the prefix): all nine Workshop 3.0 diskettes - the system, the Pascal compiler and code generator, the assembler, the linker, the editor, the debugger, the utilities (Compare, Diff, Find, PasMat, SegMap, xref and more), the ToolKit libraries, the QuickDraw and QuickPort examples and the Macintosh cross tools (MAC/MacCom, MAC/RMaker) - and Lisa BASIC 3.0 (SVS), the add-on that runs from the Workshop's Basic command.
@@ -20,3 +21,4 @@ macOS: if the binary is blocked, run xattr -cr . in this folder.
 
 AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-m68k" -mcp-bridge (on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard and mouse of the running VM. See MCP.md in the QEMU source.
 QEMU source: https://github.com/tenox7/lemu branch master (GPLv2, see bin/COPYING). qemu-system-m68k --version names the commit.
+Copyright (c) 2026 Natalia Portillo <claunia@claunia.com> for this kit.

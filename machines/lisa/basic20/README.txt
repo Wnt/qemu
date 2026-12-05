@@ -2,6 +2,7 @@ Lisa Workshop 2.0 with BASIC-Plus on QEMU's Lisa 2/5 (68000, 1 MB, 720x364 black
 
 Run ./run.sh (macOS 26+ arm64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64).
 The Lisa tests itself, starts from the ProFile and within a minute shows the Workshop's command line:
+Preferences (S, then P) has the ProFile connected to the parallel port and starts up from it; pram.bin keeps that.
 {V2.0} WORKSHOP: FILE-MGR, SYSTEM-MGR, Edit, Run, Pascal, Basic, Cobol, Quit, ?
 Type the capital letter of a command: B starts BASIC (Lisa BASIC-Plus 2.0, SVS), F the file manager, E the editor, S the system manager.
 In BASIC, programs end with an END line; RUN runs one, BYE goes back to the Workshop.
@@ -16,3 +17,4 @@ macOS: if the binary is blocked, run xattr -cr . in this folder.
 
 AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-m68k" -mcp-bridge (on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard and mouse of the running VM. See MCP.md in the QEMU source.
 QEMU source: https://github.com/tenox7/lemu branch master (GPLv2, see bin/COPYING). qemu-system-m68k --version names the commit.
+Copyright (c) 2026 Natalia Portillo <claunia@claunia.com> for this kit.
