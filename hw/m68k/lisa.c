@@ -132,6 +132,8 @@ struct LisaMachineClass {
     MachineClass parent_class;
 
     const char *fdc_rom;
+    const char *rom_hi, *rom_lo;    /* the boot ROM's high and low bytes */
+    const char *vidstate;           /* the video state ROM */
     bool iwm;               /* the I/O board drives the Sony with an IWM */
     bool widget;            /* the parallel port has the internal Widget */
     uint32_t drive_type;
@@ -915,10 +917,11 @@ static bool lisa_load_rom(LisaState *s, MachineState *machine, Error **errp)
 
     /* MAME's two halves: 341-0175 has the high bytes, 341-0176 the low */
     {
+        LisaMachineClass *lmc = LISA_MACHINE_GET_CLASS(machine);
         g_autofree char *hi = qemu_find_file(QEMU_FILE_TYPE_BIOS,
-                                             "341-0175-h");
+                                             lmc->rom_hi);
         g_autofree char *lo = qemu_find_file(QEMU_FILE_TYPE_BIOS,
-                                             "341-0176-h");
+                                             lmc->rom_lo);
         g_autofree uint8_t *bh = g_malloc(LISA_ROM_SIZE / 2);
         g_autofree uint8_t *bl = g_malloc(LISA_ROM_SIZE / 2);
 
@@ -926,7 +929,7 @@ static bool lisa_load_rom(LisaState *s, MachineState *machine, Error **errp)
             load_image_size(hi, bh, LISA_ROM_SIZE / 2) != LISA_ROM_SIZE / 2 ||
             load_image_size(lo, bl, LISA_ROM_SIZE / 2) != LISA_ROM_SIZE / 2) {
             error_setg(errp, "lisa: no boot ROM: give -bios, or put "
-                       "341-0175-h and 341-0176-h where -L points");
+                       "%s and %s where -L points", lmc->rom_hi, lmc->rom_lo);
             return false;
         }
         for (int i = 0; i < LISA_ROM_SIZE / 2; i++) {
@@ -1177,11 +1180,11 @@ static void lisa_init(MachineState *machine)
 
     /* the video, with its state ROM */
     vprom = g_malloc0(256);
-    vpath = qemu_find_file(QEMU_FILE_TYPE_BIOS, "vidstate.rom");
+    vpath = qemu_find_file(QEMU_FILE_TYPE_BIOS, lmc->vidstate);
     vsize = vpath ? load_image_size(vpath, vprom, 256) : -1;
     if (vsize != 256) {
-        error_report("lisa: no video state ROM: put vidstate.rom where -L "
-                     "points");
+        error_report("lisa: no video state ROM: put %s where -L points",
+                     lmc->vidstate);
         exit(1);
     }
     dev = qdev_new(TYPE_LISA_VIDEO);
@@ -1321,6 +1324,7 @@ static void lisa_init(MachineState *machine)
 static void lisa_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
+    LisaMachineClass *lmc = LISA_MACHINE_CLASS(oc);
     static const char * const valid_cpu_types[] = {
         M68K_CPU_TYPE_NAME("m68000"),
         NULL
@@ -1335,6 +1339,9 @@ static void lisa_machine_class_init(ObjectClass *oc, const void *data)
     /* -hda is the ProFile, -fda the floppy */
     mc->block_default_type = IF_IDE;
     mc->no_cdrom = 1;
+    lmc->rom_hi = "341-0175-h";
+    lmc->rom_lo = "341-0176-h";
+    lmc->vidstate = "vidstate.rom";
 }
 
 static void lisa1_machine_class_init(ObjectClass *oc, const void *data)
@@ -1372,6 +1379,24 @@ static void lisa210_machine_class_init(ObjectClass *oc, const void *data)
     lmc->drives = 1;
 }
 
+/*
+ * The Macintosh XL: a Lisa 2/10 with boot ROM 3A (341-0347-A, 341-0346-A)
+ * and the screen kit, whose video state ROM (341-0348-A, no serial number
+ * in it) gives square pixels on a 608x431 screen.  It runs MacWorks XL.
+ */
+static void macxl_machine_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+    LisaMachineClass *lmc = LISA_MACHINE_CLASS(oc);
+
+    lisa210_machine_class_init(oc, data);
+    mc->desc = "Apple Macintosh XL (Lisa 2/10 with boot ROM 3A and the "
+               "screen kit)";
+    lmc->rom_hi = "341-0347-a";
+    lmc->rom_lo = "341-0346-a";
+    lmc->vidstate = "341-0348-a";
+}
+
 static const TypeInfo lisa_machine_types[] = {
     {
         .name = TYPE_LISA_MACHINE,
@@ -1392,6 +1417,10 @@ static const TypeInfo lisa_machine_types[] = {
         .name = MACHINE_TYPE_NAME("lisa210"),
         .parent = TYPE_LISA_MACHINE,
         .class_init = lisa210_machine_class_init,
+    }, {
+        .name = MACHINE_TYPE_NAME("macxl"),
+        .parent = TYPE_LISA_MACHINE,
+        .class_init = macxl_machine_class_init,
     },
 };
 
