@@ -1762,6 +1762,12 @@ if get_option('aaruformat').enabled() or (get_option('aaruformat').auto() and ha
       'AARU_SYSTEM_ZSTD': zstd.found(),
       'CMAKE_POSITION_INDEPENDENT_CODE': true,
     })
+    if host_os == 'darwin'
+      # it takes the Mac's CPU from uname -m: name the one we build for
+      aaruformat_cmake_opts.add_cmake_defines({
+        'AARU_MACOS_TARGET_ARCH': host_machine.cpu_family() == 'x86_64' ? 'x86_64' : 'arm64',
+      })
+    endif
     aaruformat_cmake_opts.set_override_option('werror', 'false')
     aaruformat_cmake_opts.set_override_option('warning_level', '0')
     aaruformat_cmake_opts.set_install(false)
