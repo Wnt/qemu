@@ -710,6 +710,8 @@ static void dbri_out_callback(void *opaque, int avail)
         } else {
             n = MIN(remaining - p->pos, sizeof(buf));
             n = MIN(n, (uint32_t)(avail / (mult * obpf)) * gbpf);
+            /* what is sent to the backend (frames * obpf) must fit sel/conv */
+            n = MIN(n, (uint32_t)(sizeof(sel) / obpf) * gbpf);
             n -= n % gbpf;
         }
         frames = n / gbpf;
@@ -778,6 +780,7 @@ static void dbri_rec_timer_cb(void *opaque)
 {
     DBRIState *s = opaque;
     uint32_t budget;
+    int descs = DBRI_MAX_CMDS;  /* descriptors per tick, so a loop ends */
     uint8_t buf[512];
 
     timer_del(s->rec_timer);
@@ -787,7 +790,7 @@ static void dbri_rec_timer_cb(void *opaque)
     budget = dbri_codec_rate(s) / 100 * dbri_bytes_per_frame(s);
     memset(buf, dbri_silence(s), sizeof(buf));
 
-    while (budget) {
+    while (budget && descs--) {
         DBRIPipe *p = dbri_find_pipe(s, false);
         uint32_t w4, ba, size, n;
 
@@ -958,9 +961,11 @@ static void dbri_run(DBRIState *s)
         case D_NT:
         case D_TE:
         case D_CDEC:
-        case D_TEST:
         default:
             s->cmd_ptr += 4;
+            break;
+        case D_TEST: /* followed by a data word */
+            s->cmd_ptr += 8;
             break;
         }
     }
@@ -1114,7 +1119,7 @@ static const MemoryRegionOps dbri_mem_ops = {
 
 static const VMStateDescription vmstate_dbri_pipe = {
     .name = "sun-DBRI/pipe",
-    .version_id = 2,
+    .version_id = 1,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(sdp, DBRIPipe),
@@ -1125,7 +1130,7 @@ static const VMStateDescription vmstate_dbri_pipe = {
         VMSTATE_UINT32(fixed_tx, DBRIPipe),
         VMSTATE_UINT32(desc, DBRIPipe),
         VMSTATE_UINT32(pos, DBRIPipe),
-        VMSTATE_UINT32_V(last, DBRIPipe, 2),
+        VMSTATE_UINT32(last, DBRIPipe),
         VMSTATE_UINT32(reported, DBRIPipe),
         VMSTATE_BOOL(have_reported, DBRIPipe),
         VMSTATE_END_OF_LIST()
@@ -1159,7 +1164,7 @@ static const VMStateDescription vmstate_dbri = {
         VMSTATE_UINT32(intq_idx, DBRIState),
         VMSTATE_UINT32(chi, DBRIState),
         VMSTATE_UINT32(cdm, DBRIState),
-        VMSTATE_STRUCT_ARRAY(pipes, DBRIState, DBRI_NO_PIPES, 2,
+        VMSTATE_STRUCT_ARRAY(pipes, DBRIState, DBRI_NO_PIPES, 1,
                              vmstate_dbri_pipe, DBRIPipe),
         VMSTATE_UINT8_ARRAY(ctrl, DBRIState, 4),
         VMSTATE_UINT8_ARRAY(data, DBRIState, 4),
