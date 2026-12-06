@@ -16,6 +16,7 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/units.h"
+#include "qemu/host-utils.h"
 #include "ui/console.h"
 #include "ui/pixel_ops.h"
 #include "hw/core/qdev-properties.h"
@@ -495,7 +496,16 @@ static bool cg14_update_display(void *opaque)
                                     DIRTY_MEMORY_VGA);
     for (y = 0; y < s->height; y++) {
         hwaddr off = (hwaddr)y * s->width * bpp;
-        bool dirty = s->redraw ||
+        bool dirty;
+
+        if (off + (hwaddr)s->width * bpp > s->vram_size) {
+            /* timing registers describing more than the video memory has */
+            if (s->redraw) {
+                memset(d + y * stride, 0, s->width * 4);
+            }
+            continue;
+        }
+        dirty = s->redraw ||
             memory_region_snapshot_get_dirty(&s->vram_mem, snap, off,
                                              s->width * bpp);
 
@@ -591,9 +601,21 @@ static void cg14_realize(DeviceState *dev, Error **errp)
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
     int i;
 
+    if (!is_power_of_2(s->vram_size) || s->vram_size < 1 * MiB ||
+        s->vram_size > 16 * MiB) {
+        error_setg(errp, "sun-cg14: vram-size must be a power of two "
+                   "from 1 MiB to 16 MiB");
+        return;
+    }
     if (!s->width || !s->height) {
         s->width = s->vram_size >= 8 * MiB ? 1280 : 1152;
         s->height = s->vram_size >= 8 * MiB ? 1024 : 900;
+    }
+    if (s->width < 320 || s->width > 2048 || s->height < 200 ||
+        s->height > 1536) {
+        error_setg(errp, "sun-cg14: unsupported resolution %ux%u",
+                   s->width, s->height);
+        return;
     }
     if (s->msr == 0xff) {
         for (i = 0; i < ARRAY_SIZE(cg14_modes); i++) {
