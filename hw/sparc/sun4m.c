@@ -1562,6 +1562,27 @@ static void sun4m_machine_plug(const HotplugHandler *hotplug_dev,
     sysbus_connect_irq(sbd, 0, sun4m_slavio_irq[6 + level]);
 }
 
+/*
+ * Behaviours of shared devices that the sun4m guests need and that are off
+ * in the devices themselves: see machines/sun4m/README.md. -global overrides
+ * them.
+ */
+static GlobalProperty sun4m_compat_props[] = {
+    /* OPENSTEP's sd driver asks for MODE SENSE page 0 */
+    { "scsi-hd", "quirk_mode_page_vendor_specific_empty", "on" },
+    /* NetBSD waits for the keyboard's reply to its reset: 10 ms, as a real one */
+    { TYPE_ESCC, "chnA-sunkbd-reply-delay-ns", "10000000" },
+    /* a faulting DVMA read is the bus master's business, not the CPU's */
+    { TYPE_SUN4M_IOMMU, "read-fault-irq", "off" },
+};
+
+static void sun4m_add_compat_props(MachineClass *mc)
+{
+    /* the machines are concrete subclasses of an abstract one */
+    compat_props_add(mc->compat_props, sun4m_compat_props,
+                     G_N_ELEMENTS(sun4m_compat_props));
+}
+
 static void sun4m_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -1630,6 +1651,7 @@ static void ss5_class_init(ObjectClass *oc, const void *data)
         .max_mem = 0x10000000,
     };
 
+    sun4m_add_compat_props(mc);
     mc->desc = "Sun4m platform, SPARCstation 5";
     mc->is_default = true;
     mc->default_cpu_type = SPARC_CPU_TYPE_NAME("Fujitsu-MB86904");
@@ -1679,6 +1701,7 @@ static void ss10_class_init(ObjectClass *oc, const void *data)
         .max_mem = 0xf00000000ULL,
     };
 
+    sun4m_add_compat_props(mc);
     mc->desc = "Sun4m platform, SPARCstation 10";
     mc->max_cpus = 4;
     mc->default_cpu_type = SPARC_CPU_TYPE_NAME("TI-SuperSparc-II");
@@ -1718,6 +1741,7 @@ static void ss600mp_class_init(ObjectClass *oc, const void *data)
         .max_mem = 0xf00000000ULL,
     };
 
+    sun4m_add_compat_props(mc);
     mc->desc = "Sun4m platform, SPARCserver 600MP";
     mc->max_cpus = 4;
     mc->default_cpu_type = SPARC_CPU_TYPE_NAME("TI-SuperSparc-II");
@@ -1770,6 +1794,7 @@ static void ss20_class_init(ObjectClass *oc, const void *data)
         .max_mem = 0xf00000000ULL,
     };
 
+    sun4m_add_compat_props(mc);
     mc->desc = "Sun4m platform, SPARCstation 20";
     mc->max_cpus = 4;
     mc->default_cpu_type = SPARC_CPU_TYPE_NAME("TI-SuperSparc-II");
@@ -1803,6 +1828,7 @@ static void voyager_class_init(ObjectClass *oc, const void *data)
         .max_mem = 0x10000000,
     };
 
+    sun4m_add_compat_props(mc);
     mc->desc = "Sun4m platform, SPARCstation Voyager";
     mc->default_cpu_type = SPARC_CPU_TYPE_NAME("Fujitsu-MB86904");
     smc->hwdef = &voyager_hwdef;
@@ -1840,6 +1866,7 @@ static void ss_lx_class_init(ObjectClass *oc, const void *data)
         .max_ram = 0x08000000, /* microSPARC-I: 128 MB */
     };
 
+    sun4m_add_compat_props(mc);
     mc->desc = "Sun4m platform, SPARCstation LX";
     mc->default_cpu_type = SPARC_CPU_TYPE_NAME("TI-MicroSparc-I");
     smc->hwdef = &ss_lx_hwdef;
@@ -1873,6 +1900,7 @@ static void ss4_class_init(ObjectClass *oc, const void *data)
         .max_mem = 0x10000000,
     };
 
+    sun4m_add_compat_props(mc);
     mc->desc = "Sun4m platform, SPARCstation 4";
     mc->default_cpu_type = SPARC_CPU_TYPE_NAME("Fujitsu-MB86904");
     smc->hwdef = &ss4_hwdef;
@@ -1906,6 +1934,7 @@ static void scls_class_init(ObjectClass *oc, const void *data)
         .max_ram = 0x08000000, /* microSPARC-I: 128 MB */
     };
 
+    sun4m_add_compat_props(mc);
     mc->desc = "Sun4m platform, SPARCClassic";
     mc->default_cpu_type = SPARC_CPU_TYPE_NAME("TI-MicroSparc-I");
     smc->hwdef = &scls_hwdef;
@@ -1939,6 +1968,7 @@ static void sbook_class_init(ObjectClass *oc, const void *data)
         .max_ram = 0x08000000, /* microSPARC-I: 128 MB */
     };
 
+    sun4m_add_compat_props(mc);
     mc->desc = "Sun4m platform, SPARCbook";
     mc->default_cpu_type = SPARC_CPU_TYPE_NAME("TI-MicroSparc-I");
     smc->hwdef = &sbook_hwdef;
