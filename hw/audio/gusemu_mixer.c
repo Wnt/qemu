@@ -32,7 +32,7 @@
 
 #define GUSvoice(position) (*(uint16_t *)(voiceptr+(position)))
 
-/* samples are always 16bit stereo (4 bytes each, first right then left interleaved) */
+/* samples are always 16bit stereo (4 bytes each, first left then right interleaved) */
 void gus_mixvoices(GUSEmuState * state, unsigned int playback_freq, unsigned int numsamples,
                    int16_t *bufferpos)
 {
@@ -171,8 +171,8 @@ void gus_mixvoices(GUSEmuState * state, unsigned int playback_freq, unsigned int
                 }
 
                 /* mix samples into buffer */
-                *(bufferpos + 2 * sample)     += (int16_t) ((sample1 * PanningPos) >> 4);        /* right */
-                *(bufferpos + 2 * sample + 1) += (int16_t) ((sample1 * (15 - PanningPos)) >> 4); /* left */
+                *(bufferpos + 2 * sample)     += (int16_t) ((sample1 * (15 - PanningPos)) >> 4); /* left */
+                *(bufferpos + 2 * sample + 1) += (int16_t) ((sample1 * PanningPos) >> 4);        /* right */
             }
             /* write back voice and volume */
             GUSvoice(wVSRCurrVol)   = Volume32 / 32;
