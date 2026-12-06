@@ -50,6 +50,7 @@ struct PREPPCIState {
     AddressSpace pci_io_as;
     MemoryRegion pci_io;
     MemoryRegion pci_io_non_contiguous;
+    MemoryRegion pci_io_non_contiguous_prep;
     MemoryRegion pci_io_system;
     MemoryRegion pci_io_mmio_alias;
     MemoryRegion pci_memory;
@@ -179,14 +180,12 @@ static inline hwaddr raven_io_address(PREPPCIState *s,
     return addr;
 }
 
-static uint64_t raven_io_read(void *opaque, hwaddr addr,
-                              unsigned int size)
+static uint64_t raven_io_read_port(PREPPCIState *s, hwaddr port,
+                                   unsigned int size)
 {
-    PREPPCIState *s = opaque;
     uint8_t buf[4];
 
-    addr = raven_io_address(s, addr);
-    address_space_read(&s->pci_io_as, addr,
+    address_space_read(&s->pci_io_as, port,
                        MEMTXATTRS_UNSPECIFIED, buf, size);
 
     if (size == 1) {
@@ -200,13 +199,10 @@ static uint64_t raven_io_read(void *opaque, hwaddr addr,
     }
 }
 
-static void raven_io_write(void *opaque, hwaddr addr,
-                           uint64_t val, unsigned int size)
+static void raven_io_write_port(PREPPCIState *s, hwaddr port,
+                                uint64_t val, unsigned int size)
 {
-    PREPPCIState *s = opaque;
     uint8_t buf[4];
-
-    addr = raven_io_address(s, addr);
 
     if (size == 1) {
         buf[0] = val;
@@ -218,13 +214,62 @@ static void raven_io_write(void *opaque, hwaddr addr,
         g_assert_not_reached();
     }
 
-    address_space_write(&s->pci_io_as, addr,
+    address_space_write(&s->pci_io_as, port,
                         MEMTXATTRS_UNSPECIFIED, buf, size);
+}
+
+static uint64_t raven_io_read(void *opaque, hwaddr addr,
+                              unsigned int size)
+{
+    PREPPCIState *s = opaque;
+
+    return raven_io_read_port(s, raven_io_address(s, addr), size);
+}
+
+static void raven_io_write(void *opaque, hwaddr addr,
+                           uint64_t val, unsigned int size)
+{
+    PREPPCIState *s = opaque;
+
+    raven_io_write_port(s, raven_io_address(s, addr), val, size);
+}
+
+/*
+ * PReP Sandalfoot planars also decode an 8 MB non-contiguous I/O window at
+ * 0xF0800000, always in the 8 MB mode: guests such as OS/2 for PowerPC
+ * reach an ISA port with inb(0xF0800000 + ((port & 0xffe0) << 7) +
+ * (port & 0x1f)).
+ */
+static uint64_t raven_prep_io_read(void *opaque, hwaddr addr,
+                                   unsigned int size)
+{
+    PREPPCIState *s = opaque;
+
+    addr = (addr & 0x1f) | ((addr & 0x007FFF000) >> 7);
+    return raven_io_read_port(s, addr, size);
+}
+
+static void raven_prep_io_write(void *opaque, hwaddr addr,
+                                uint64_t val, unsigned int size)
+{
+    PREPPCIState *s = opaque;
+
+    addr = (addr & 0x1f) | ((addr & 0x007FFF000) >> 7);
+    raven_io_write_port(s, addr, val, size);
 }
 
 static const MemoryRegionOps raven_io_ops = {
     .read = raven_io_read,
     .write = raven_io_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.max_access_size = 4,
+    .impl.unaligned = true,
+    .valid.unaligned = true,
+};
+
+static const MemoryRegionOps raven_prep_io_ops = {
+    .read = raven_prep_io_read,
+    .write = raven_prep_io_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .impl.max_access_size = 4,
     .impl.unaligned = true,
@@ -274,6 +319,9 @@ static void raven_pcihost_realizefn(DeviceState *d, Error **errp)
     memory_region_init(&s->pci_io, obj, "pci-io", UINT32_MAX);
     memory_region_init_io(&s->pci_io_non_contiguous, obj, &raven_io_ops, s,
                           "pci-io-non-contiguous", 0x00800000);
+    memory_region_init_io(&s->pci_io_non_contiguous_prep, obj,
+                          &raven_prep_io_ops, s,
+                          "pci-io-non-contiguous-prep", 0x00800000);
     memory_region_init_io(&s->pci_io_mmio_alias, obj, &raven_io_mmio_alias_ops,
                           s, "pci-io-mmio-alias", PCI_IO_MMIO_ALIAS_SIZE);
     memory_region_init(&s->pci_memory, obj, "pci-memory", 0x3f000000);
@@ -285,6 +333,7 @@ static void raven_pcihost_realizefn(DeviceState *d, Error **errp)
      * pci_io_non_contiguous and pci_io_mmio_alias as re-entrancy safe.
      */
     s->pci_io_non_contiguous.disable_reentrancy_guard = true;
+    s->pci_io_non_contiguous_prep.disable_reentrancy_guard = true;
     s->pci_io_mmio_alias.disable_reentrancy_guard = true;
 
     memory_region_add_subregion_overlap(address_space_mem, 0x0,
@@ -298,6 +347,8 @@ static void raven_pcihost_realizefn(DeviceState *d, Error **errp)
                                 &s->pci_io_system);
     memory_region_add_subregion_overlap(address_space_mem, PCI_IO_BASE_ADDR,
                                         &s->pci_io_non_contiguous, 1);
+    memory_region_add_subregion_overlap(address_space_mem, 0xF0800000,
+                                        &s->pci_io_non_contiguous_prep, 1);
     memory_region_add_subregion(address_space_mem, 0xc0000000, &s->pci_memory);
     memory_region_add_subregion_overlap(address_space_mem,
                                         PCI_IO_MMIO_ALIAS_BASE_ADDR,
