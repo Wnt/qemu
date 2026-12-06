@@ -1,7 +1,10 @@
 \
 \ Fcode payload for QEMU CG6 graphics card
 \
-\ Adapted from OpenBIOS' cgthree.fs (C) Copyright 2013 Mark Cave-Ayland.
+\ Adapted from OpenBIOS' cgthree.fs (C) Copyright 2013 Mark Cave-Ayland,
+\ which is GPL-2.0-only; so is this.
+\ SPDX-License-Identifier: GPL-2.0-only
+\ build.sh makes pc-bios/QEMU,cgsix.bin from it.
 \ Unlike the cg3 one this reads the resolution from the FHC register, as the
 \ firmware of a real cg6 does, so QEMU only has to set the FHC.
 \

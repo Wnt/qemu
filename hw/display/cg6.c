@@ -331,6 +331,11 @@ static void cg6_do_rect(CG6State *s, int x0, int y0, int x1, int y1)
     if (!cg6_set_draw_status(s, x0, y0, x1, y1)) {
         return;
     }
+    /* nothing outside the frame buffer is drawn, so don't walk it */
+    x0 = MAX(x0, 0);
+    y0 = MAX(y0, 0);
+    x1 = MIN(x1, (int)s->width - 1);
+    y1 = MIN(y1, (int)s->height - 1);
     for (y = y0; y <= y1; y++) {
         for (x = x0; x <= x1; x++) {
             cg6_pixel(s, vram, x, y, 0, rop, pm);
@@ -364,10 +369,16 @@ static void cg6_do_line(CG6State *s, int x0, int y0, int x1, int y1)
     uint8_t pm = cg6_planemask(s);
     int offx = (int32_t)s->fbc[FBC_OFFX / 4];
     int offy = (int32_t)s->fbc[FBC_OFFY / 4];
-    int dx = abs(x1 - x0), dy = -abs(y1 - y0);
-    int sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
-    int err = dx + dy;
+    int dx, dy, sx, sy, err;
 
+    if (llabs((long long)x1 - x0) > 4096 || llabs((long long)y1 - y0) > 4096) {
+        return; /* beyond what the drawing engine's coordinates reach */
+    }
+    dx = abs(x1 - x0);
+    dy = -abs(y1 - y0);
+    sx = x0 < x1 ? 1 : -1;
+    sy = y0 < y1 ? 1 : -1;
+    err = dx + dy;
     if (!cg6_set_draw_status(s, MIN(x0, x1) + offx, MIN(y0, y1) + offy,
                              MAX(x0, x1) + offx, MAX(y0, y1) + offy)) {
         return;
@@ -405,7 +416,7 @@ static void cg6_do_blit(CG6State *s)
     int x, y;
 
     trace_sun_cg6_blit(sx0, sy0, dx0, dy0, w, h, rop);
-    if (w <= 0 || h <= 0 || w > 4096 || h > 4096) {
+    if (w <= 0 || h <= 0 || w > s->width || h > s->height) {
         return;
     }
     {
