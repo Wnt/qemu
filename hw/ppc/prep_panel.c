@@ -36,6 +36,7 @@
 #include "ui/input.h"
 #include "ui/vgafont.h"
 #include "trace.h"
+#include "hw/core/status-text.h"
 
 #define TYPE_PREP_PANEL "prep-panel"
 OBJECT_DECLARE_SIMPLE_TYPE(PrepPanelState, PREP_PANEL)
@@ -542,6 +543,26 @@ static void panel_realize(DeviceState *dev, Error **errp)
     qemu_add_machine_init_done_notifier(&s->machine_done);
 }
 
+/* vm-info device-status: code as drawn, disk light, disk ops */
+static char *panel_get_status_text(Object *obj)
+{
+    PrepPanelState *s = PREP_PANEL(obj);
+    static const char fw_digits[] = "0123456789AbCdEF";
+    static const char aix_digits[] = "0123456789AbcdE ";
+    char code[5] = "";
+    int n = 0;
+
+    if (s->code_valid) {
+        for (int i = s->aix ? 1 : 0; i < 4; i++) {
+            unsigned d = extract32(s->code, 12 - 4 * i, 4);
+
+            code[n++] = s->aix ? aix_digits[d] : fw_digits[d];
+        }
+    }
+    return g_strdup_printf("code \"%s\", disk light %s, disk ops %" PRIu64,
+                           code, s->disk ? "on" : "off", panel_disk_ops());
+}
+
 static void panel_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -551,6 +572,7 @@ static void panel_class_init(ObjectClass *klass, const void *data)
     device_class_set_legacy_reset(dc, panel_reset);
     /* the machine wires the disk light and names the window */
     dc->user_creatable = false;
+    STATUS_TEXT_CLASS(klass)->get_status_text = panel_get_status_text;
 }
 
 static const TypeInfo panel_info = {
@@ -558,6 +580,10 @@ static const TypeInfo panel_info = {
     .parent = TYPE_ISA_DEVICE,
     .instance_size = sizeof(PrepPanelState),
     .class_init = panel_class_init,
+    .interfaces = (const InterfaceInfo[]) {
+        { TYPE_STATUS_TEXT },
+        { }
+    },
 };
 
 static void panel_register_types(void)
