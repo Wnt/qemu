@@ -378,8 +378,18 @@ static int vmstate_tcx_post_load(void *opaque, int version_id)
 {
     TCXState *s = opaque;
 
+    /* the size is part of the state; refuse one that cannot be drawn */
+    if (!((s->width == 1024 && s->height == 768) ||
+          (s->width == 1152 && s->height == 900)) ||
+        (s->depth != 8 && s->depth != 24)) {
+        return -EINVAL;
+    }
+    if ((uint32_t)s->width * s->height > s->vram_size) {
+        return -EINVAL;
+    }
     update_palette_entries(s, 0, 256);
     tcx_set_dirty(s, 0, memory_region_size(&s->vram_mem));
+    qemu_console_resize(s->con, s->width, s->height);
     return 0;
 }
 
