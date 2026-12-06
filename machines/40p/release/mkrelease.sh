@@ -8,7 +8,7 @@ case $os in
 nt) name=nt40powerpc-lemu disk=nt40 nvram=nvram.bin ;;
 nt351) name=nt351powerpc-lemu disk=nt351 nvram=nvram.bin ;;
 os2) name=os2powerpc-lemu disk=os2 nvram=nvram-os2.bin ;;
-os2beta1) name=os2ppcbeta1-lemu disk=os2beta1 nvram=nvram.bin ;;
+os2beta1) name=os2powerpc-beta1-lemu disk=os2beta1 nvram=nvram.bin ;;
 solaris) name=sol251powerpc-lemu disk=sol251 nvram=nvram-sol.bin ;;
 aix41) name=aix415rs6k-lemu disk=aix415 nvram=nvram.bin ;;
 aix43) name=aix433rs6k-lemu disk=aix433 nvram=nvram43.bin ;;
