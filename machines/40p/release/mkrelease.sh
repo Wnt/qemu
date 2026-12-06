@@ -23,6 +23,7 @@ aix51) img=$vm/aix51.qcow2 fw=$vm/media ;;
 esac
 # the macOS binaries must be signed with the Developer ID and notarized
 sh "$here/../../release/sign-mac.sh" -c "$bin/macos-arm64"
+sh "$here/../../release/sign-mac.sh" -c "$bin/macos-x86_64"
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 r=$t/$name
@@ -42,12 +43,13 @@ done
 cp "$here/../../../COPYING" "$here/../../../COPYING.LIB" "$r/bin/"
 find "$here/../../../pc-bios/keymaps" -type f ! -name meson.build \
     -exec cp {} "$r/bin/share/qemu/keymaps/" \;
-for p in macos-arm64 linux-x86_64 linux-aarch64 windows-x86_64; do
+for p in macos-arm64 macos-x86_64 linux-x86_64 linux-aarch64 windows-x86_64 windows-arm64; do
     cp -a "$bin/$p" "$r/bin/"
 done
 if [ $os != nt ] && [ $os != nt351 ]; then
     cp "$here/../../../pc-bios/efi-pcnet.rom" "$r/bin/share/qemu/"
     cp "$here/../../../pc-bios/efi-pcnet.rom" "$r/bin/windows-x86_64/share/"
+    cp "$here/../../../pc-bios/efi-pcnet.rom" "$r/bin/windows-arm64/share/"
 fi
 chmod 644 "$r"/*.qcow2 "$r/nvram.bin" "$r"/fw/*
 

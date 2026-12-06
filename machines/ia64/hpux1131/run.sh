@@ -6,6 +6,7 @@
 cd "$(dirname "$0")" || exit 1
 case "$(uname -s)-$(uname -m)" in
 Darwin-arm64) q=bin/macos-arm64/qemu-system-ia64 ;;
+Darwin-x86_64) q=bin/macos-x86_64/qemu-system-ia64 ;;
 Linux-x86_64) q=bin/linux-x86_64/qemu-system-ia64 ;;
 Linux-aarch64) q=bin/linux-aarch64/qemu-system-ia64 ;;
 *) echo "No QEMU binary for $(uname -sm)" >&2; exit 1 ;;

@@ -2,7 +2,9 @@
 cd "$(dirname "$0")"
 case "$(uname -s)-$(uname -m)" in
 Darwin-arm64) Q=qemu/macos-arm64/qemu-system-mips64el ;;
-Linux-x86_64) Q=qemu/linux-x64/qemu-system-mips64el ;;
+Darwin-x86_64) Q=qemu/macos-x86_64/qemu-system-mips64el ;;
+Linux-x86_64) Q=qemu/linux-x86_64/qemu-system-mips64el ;;
+Linux-aarch64) Q=qemu/linux-aarch64/qemu-system-mips64el ;;
 *) echo "unsupported host: $(uname -sm)" >&2; exit 1 ;;
 esac
 # -icount: without it the HAL's timer calibration fails, and programs stop

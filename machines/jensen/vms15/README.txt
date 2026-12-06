@@ -1,6 +1,6 @@
 OpenVMS AXP V1.5-1H1 for DEC Alpha on QEMU's DEC 2000 Model 300 AXP (Jensen)
 
-Run ./run.sh (macOS 26+ arm64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64).
+Run ./run.sh (macOS 26+ arm64 or 13+ x86_64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64 or arm64).
 The window is the VMS console (OPA0). VMS boots by itself in about 20 s. Log in as SYSTEM, password systempassword. SYSTEST (password systestpassword) and FIELD (password fieldpassword) are there too. Extra QEMU options are passed through, e.g. ./run.sh -display vnc=:1.
 Installed: OpenVMS AXP V1.5-1H1 (1993), DEC TCP/IP Services for OpenVMS (UCX) V3.0 and DECwindows Motif V1.1, with hobbyist licenses.
 Shut down: @SYS$SYSTEM:SHUTDOWN 0 TEST NO YES LATER NO NONE, wait for SYSTEM SHUTDOWN COMPLETE, then close the window. Reboot: @SYS$SYSTEM:SHUTDOWN 0 TEST NO YES SOON YES NONE. In a telnet session it first asks "Do you really want to shutdown node VMS15": answer YES.
@@ -18,5 +18,5 @@ DECwindows: the Jensen's graphics card for DECwindows (a Compaq QVision) is not 
 QEMU monitor: Ctrl-Alt-2 (back with Ctrl-Alt-1). The CD-ROM (DKA400, an RRD42) and the floppy are empty: change cd0 file.iso, change fd0 file.img. To use a CD in VMS: MOUNT/OVERRIDE=IDENTIFICATION DKA400:.
 macOS: if the binary is blocked, run xattr -cr . in this folder.
 
-AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-alpha" -mcp-bridge (on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
+AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-alpha" -mcp-bridge (on an Intel Mac bin/macos-x86_64, on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
 QEMU source: https://github.com/tenox7/lemu branch master (GPLv2, see bin/COPYING). qemu-system-alpha --version names the commit.

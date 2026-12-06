@@ -1,8 +1,12 @@
 @echo off
 cd /d "%~dp0"
+rem the QEMU for x64 or ARM64 Windows
+set arch=x86_64
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set arch=arm64
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" set arch=arm64
 rem The clock runs 28 years back (same weekdays): AIX PS/2 shows 1970 for 2026.
 for /f %%d in ('powershell -NoProfile -Command "(Get-Date).AddYears(-28).ToString('yyyy-MM-ddTHH:mm:ss')"') do set base=%%d
-bin\windows-x86_64\qemu-system-i386.exe ^
+bin\windows-%arch%\qemu-system-i386.exe ^
  -name "AIX PS/2 1.3 486 PC" ^
  -M pc-i440fx-11.1,fd-bootchk=off -cpu 486 -m 16 ^
  -global isa-i8259.edge-irq-withdrawal=on ^

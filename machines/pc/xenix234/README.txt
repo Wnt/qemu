@@ -1,6 +1,6 @@
 SCO XENIX System V 386 2.3.4 for x86, with many apps, on QEMU's ISA PC (486, 16 MB, Cirrus VGA, WD8003E Ethernet, Microsoft serial mouse)
 
-Run ./run.sh (macOS 26+ arm64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64).
+Run ./run.sh (macOS 26+ arm64 or 13+ x86_64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64 or arm64).
 XENIX boots by itself to the console login in 1 to 2 minutes. Log in as root, password xenix (sysadm and backup also have the password xenix). telnet localhost 26023 works too. rsh, on port 26514 of this computer, is open to every host and user.
 Installed: XENIX 386GT 2.3.4h with all packages, the Y2K fix (SLS xnx427d), the Development System 2.3.0d, SCO TCP/IP 1.2.0, GCC 2.5.8 and libg++ (C, C++, Objective-C), GNU make, tar and gzip, gdb 3.5b.
 X11: X11R4 with the X386 1.1b server at 1280x1024 in 256 colours, with a new driver for the Cirrus VGA. Type startx on the console (not from telnet): twm, a clock and 3 xterms. Type exit in the "login" xterm to quit. Also SCO XSight: Motif mwm, X.desktop and the Motif 1.0 development kit (xmcc, xmdemo with 16 demos), fvwm 1.24r and xosview. xshot -w fvwm (or mwm, twm) starts a themed desktop; exit its big xterm to quit.
@@ -17,5 +17,5 @@ VP/ix: type slowly in DOS programs (about 5 keys a second). While DOS runs, XENI
 Shut down: as root on the console, cd /; /etc/shutdown 0. Wait for "Safe to Power Off", then type quit at the (qemu) prompt.
 macOS: if the binary is blocked, run xattr -cr . in this folder.
 
-AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-i386" -mcp-bridge (on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
+AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-i386" -mcp-bridge (on an Intel Mac bin/macos-x86_64, on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
 QEMU source: https://github.com/tenox7/lemu branch master (GPLv2, see bin/COPYING). qemu-system-i386 --version names the commit. LEMU added the WD8003E card, and the colour monitor sense bit of the VGA that VP/ix's VGA BIOS reads.

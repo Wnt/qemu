@@ -1,6 +1,6 @@
 AIX 4.1.5 for the IBM RS/6000 on QEMU's 40P (7020-40P, PowerPC 604, GXT110P graphics)
 
-Run ./run.sh (macOS 26+ arm64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64).
+Run ./run.sh (macOS 26+ arm64 or 13+ x86_64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64 or arm64).
 Log in as root (no password) at the CDE login on the graphics console (1280x1024), the serial console in the terminal or telnet localhost 4123.
 Installed: everything from the AIX 4.1.5 CD1 and CD2, with CDE 1.0. /usr/local has gcc 4.2.4, binutils, bash, the GNU utilities, vim, less, mc, screen, top, curl, wget, ncftp, nedit, xv, vncviewer and more.
 Extra QEMU options are passed through, e.g. ./run.sh -display vnc=:1.
@@ -13,5 +13,5 @@ Run shutdown -F and wait for "Halt completed" before quitting QEMU.
 For 1024x768 graphics: chdev -l iga0 -a monitor_type=Default -P, then shutdown -Fr.
 macOS: if the binary is blocked, run xattr -cr . in this folder.
 
-AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-ppc" -mcp-bridge (on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
+AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-ppc" -mcp-bridge (on an Intel Mac bin/macos-x86_64, on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
 QEMU source: https://github.com/tenox7/lemu branch master (GPLv2, see bin/COPYING). qemu-system-ppc --version names the commit.

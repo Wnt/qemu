@@ -8,7 +8,8 @@
 #           A folder still named <name>-qemu (unpacked from a kit made
 #           before 2026-11-12) goes into the tarball as <name>-lemu.
 #   BINARY  qemu-system-mips64el (NT kits) or qemu-system-mips64 (SINIX)
-#   RELBIN  the OUT folder of the build scripts
+#   RELBIN  the OUT folder of machines/release/buildall.sh, or STAGE/mips
+#           of its stage.sh: the six platform folders
 set -e
 [ $# -eq 4 ] || { echo "usage: $0 KITDIR BINARY RELBIN OUT.tar.lz" >&2; exit 1; }
 for d in "$1" "$3" "$(dirname "$4")"; do
@@ -37,13 +38,18 @@ bin=$2
 rel=$(cd "$3" && pwd)
 # the macOS binaries must be signed with the Developer ID and notarized
 sh "$(dirname "$0")/../../release/sign-mac.sh" -c "$rel/macos-arm64"
+sh "$(dirname "$0")/../../release/sign-mac.sh" -c "$rel/macos-x86_64"
 out=$(cd "$(dirname "$4")" && pwd)/$(basename "$4")
 q=$kit/qemu
 rm -rf "$q"
-mkdir -p "$q/macos-arm64" "$q/linux-x64" "$q/windows-x64"
-cp -a "$rel/macos-arm64/$bin" "$rel/macos-arm64/lib" "$q/macos-arm64/"
-cp -a "$rel/linux-x64/$bin" "$rel/linux-x64/lib" "$q/linux-x64/"
-cp -a "$rel/windows-x64/$bin.exe" "$rel/windows-x64/"*.dll "$q/windows-x64/"
+for p in macos-arm64 macos-x86_64 linux-x86_64 linux-aarch64; do
+    mkdir -p "$q/$p"
+    cp -a "$rel/$p/$bin" "$rel/$p/lib" "$q/$p/"
+done
+for p in windows-x86_64 windows-arm64; do
+    mkdir -p "$q/$p"
+    cp -a "$rel/$p/$bin.exe" "$rel/$p/"*.dll "$q/$p/"
+done
 cp "$src/run.sh" "$kit/run.sh"
 sed 's/$/\r/' "$src/run.cmd" > "$kit/run.cmd"
 cd "$(dirname "$kit")"

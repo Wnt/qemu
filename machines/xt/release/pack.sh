@@ -22,13 +22,14 @@ roms="bios.bin vgabios.bin kvmvapic.bin"
 for f in disk/$g.qcow2 fw/$fw; do
     [ -f "$vm/$f" ] || { echo "$0: no $vm/$f" >&2; exit 1; }
 done
-plats="macos-arm64 linux-x86_64 linux-aarch64 windows-x86_64"
+plats="macos-arm64 macos-x86_64 linux-x86_64 linux-aarch64 windows-x86_64 windows-arm64"
 for p in $plats; do
     [ -d "$bin/$p" ] || { echo "$0: no $bin/$p" >&2; exit 1; }
 done
 out=$(cd "$(dirname "$4")" && pwd)/$(basename "$4")
 # the macOS binaries must be signed with the Developer ID and notarized
 sh "$here/../../release/sign-mac.sh" -c "$bin/macos-arm64"
+sh "$here/../../release/sign-mac.sh" -c "$bin/macos-x86_64"
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 r=$t/$k
@@ -49,6 +50,7 @@ done
 for x in $roms; do
     cp "$top/pc-bios/$x" "$r/bin/share/qemu/"
     cp "$top/pc-bios/$x" "$r/bin/windows-x86_64/share/"
+    cp "$top/pc-bios/$x" "$r/bin/windows-arm64/share/"
 done
 
 COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --uid 0 --gid 0 \

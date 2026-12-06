@@ -20,6 +20,15 @@ all eight kits:
 Commit first: the scripts build the working tree. Linux and Windows copy it
 without .git and pass the git id, so `--version` still names the commit.
 
+Kits come from the one build in `../../release` (`buildall.sh`, then
+`stage.sh`; give pack.sh `STAGE/mips` or the build's `OUT`). It makes all
+six platforms: macOS arm64 and x86_64, Linux x86_64 and aarch64, Windows
+x64 and arm64. A kit's `qemu/` folder has the same six folder names.
+
+The scripts here build the two MIPS binaries alone, for three platforms
+under older names (`linux-x64`, `windows-x64`), so pack.sh no longer
+takes their output. They stay for quick tests and the feature check:
+
     OUT=/path/to/relbin
     sh build-mac.sh ../../.. $OUT
     sh build-linux.sh amd64 ../../.. $OUT
@@ -49,18 +58,21 @@ missing git id. The check catches those:
 
 ## Pack and test
 
-    sh pack.sh KITDIR qemu-system-mips64el $OUT nt31mips-lemu.tar.lz
+    sh pack.sh KITDIR qemu-system-mips64el STAGE/mips nt31mips-lemu.tar.lz
     sh verify.sh WORKDIR nt31mips-lemu.tar.lz
-    sh ltest.sh ubuntu:24.04 KITCOPY
+    sh ltest.sh amd64 ubuntu:24.04 KITCOPY
+    sh ltest.sh arm64 ubuntu:24.04 KITCOPY
 
 - `KITDIR` is an unpacked kit (run.sh, run.cmd, README.txt, disk,
   firmware). `pack.sh` replaces its qemu/ folder, and puts in run.sh and
   run.cmd from the folder in the table above (run.cmd with Windows line
   ends). Change the run scripts there, not in the kit.
+- README.txt lives in the kit, not here. Its first lines name the
+  platforms: keep them in step with the six above.
 - `verify.sh` runs the feature check on the Mac binary from the tarball.
 - `ltest.sh` runs the Linux binary in a clean container: the feature check,
   then a 40 s boot. Use a copy of the kit, because the boot writes to the
-  disk.
+  disk. Run it for amd64 and arm64.
 - Then boot each kit on the Mac and look at every screen, not only the
   main one: on the NT 3.1 kit, screen 1 is the front panel LED and shows
   digits during boot.

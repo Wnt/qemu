@@ -1,6 +1,6 @@
 OpenVMS 8.4 for Integrity (Itanium) on QEMU's HP rx2660 (one Itanium 2 CPU, 4 GB, LSI SAS disk, Broadcom BCM5704 network, serial console)
 
-Run ./run.sh (macOS 26+ arm64, Linux x86_64/aarch64 with glibc 2.34+) or run.cmd (Windows 10+ x64).
+Run ./run.sh (macOS 26+ arm64 or 13+ x86_64, Linux x86_64/aarch64 with glibc 2.34+) or run.cmd (Windows 10+ x64 or arm64).
 The terminal is the VMS console (OPA0). VMS boots by itself in about 1 minute. Press Enter, then log in as SYSTEM, password ITANIUMVMS84.
 Installed: HP OpenVMS I64 V8.4 with TCP/IP Services V5.7, DECwindows Motif V1.7, SSL, Kerberos, CDSA, Availability Manager and WBEM.
 No licences (PAKs) are loaded. So VMS allows logins on the console only, and the layered products do not run. Load your own PAKs (@SYS$UPDATE:VMSLICENSE), then reboot.
@@ -12,5 +12,5 @@ The CD-ROM drive is empty. To use a CD: in the QEMU monitor, info block shows th
 The firmware is LEMU's own EFI firmware (bin/share/qemu/ia64-firmware.bin). nvram.bin keeps its boot options.
 macOS: if the binary is blocked, run xattr -cr . in this folder.
 
-AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-ia64" -mcp-bridge (on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
+AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-ia64" -mcp-bridge (on an Intel Mac bin/macos-x86_64, on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
 QEMU source: https://github.com/tenox7/lemu branch master (GPLv2, see bin/COPYING). qemu-system-ia64 --version names the commit. Notes on Itanium in QEMU: machines/ia64/README.md there.

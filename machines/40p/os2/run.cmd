@@ -1,7 +1,11 @@
 @echo off
 cd /d "%~dp0"
+rem the QEMU for x64 or ARM64 Windows
+set arch=x86_64
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set arch=arm64
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" set arch=arm64
 start "" /min powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File os2-com1.ps1
-bin\windows-x86_64\qemu-system-ppc.exe ^
+bin\windows-%arch%\qemu-system-ppc.exe ^
  -name "OS/2 Warp POWERPC 40P" ^
  -M 40p -m 128 ^
  -bios fw/P12H0456.IMG ^

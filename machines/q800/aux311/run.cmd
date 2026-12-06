@@ -1,7 +1,11 @@
 @echo off
 cd /d "%~dp0"
+rem the QEMU for x64 or ARM64 Windows
+set arch=x86_64
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set arch=arm64
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" set arch=arm64
 rem A/UX 3.1.1 on a Quadra 800 (q800): 68040, 128 MB RAM, 1152x870 screen with 256 colours. See run.sh.
-bin\windows-x86_64\qemu-system-m68k.exe ^
+bin\windows-%arch%\qemu-system-m68k.exe ^
  -name "A/UX 3.1.1 68040 Quadra 800" ^
  -M q800 -m 128 -bios Quadra800.rom ^
  -g 1152x870x8 ^
