@@ -244,16 +244,25 @@ static int prep_set_cmos_checksum(DeviceState *dev, void *opaque)
     return 0;
 }
 
-static PCIDevice *prep_vga;
 static PCIBus *prep_pci_bus;
 
-static void prep_vga_bar_reset(void *opaque)
+static void prep_vga_bar_assign(PCIBus *bus, PCIDevice *d, void *opaque)
 {
-    PCIDevice *vga = opaque;
+    if (pci_get_byte(d->config + PCI_CLASS_DEVICE + 1) != PCI_BASE_CLASS_DISPLAY ||
+        !d->io_regions[0].size) {
+        return;
+    }
 
-    pci_default_write_config(vga, PCI_BASE_ADDRESS_0, PREP_VGA_FB_BASE, 4);
-    pci_default_write_config(vga, PCI_COMMAND,
-                             pci_get_word(vga->config + PCI_COMMAND) |
+    /*
+     * The planar firmware puts the video framebuffer at a fixed PCI memory
+     * address. The P12 ROM never programs video memory BARs itself, so
+     * guests that expect a pre-assigned framebuffer (OS/2 for PowerPC)
+     * find none when the VGA comes from the command line instead of the
+     * machine's own pci_vga_init().
+     */
+    pci_default_write_config(d, PCI_BASE_ADDRESS_0, PREP_VGA_FB_BASE, 4);
+    pci_default_write_config(d, PCI_COMMAND,
+                             pci_get_word(d->config + PCI_COMMAND) |
                              PCI_COMMAND_MEMORY, 2);
 }
 
@@ -288,21 +297,19 @@ static void prep_nic_bar_assign(PCIBus *bus, PCIDevice *d, void *opaque)
                              PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER, 2);
 }
 
-static void prep_nic_bar_reset(void *opaque)
+static void prep_pci_bar_reset(void *opaque)
 {
+    PCIBus *bus = opaque;
     PrepNicWindows w = { PREP_NIC_IO_BASE, PREP_NIC_MEM_BASE };
 
-    pci_for_each_device(opaque, 0, prep_nic_bar_assign, &w);
+    pci_for_each_device(bus, 0, prep_vga_bar_assign, NULL);
+    pci_for_each_device(bus, 0, prep_nic_bar_assign, &w);
 }
 
 static void prep_machine_done(Notifier *notifier, void *data)
 {
-    if (prep_vga) {
-        qemu_register_reset(prep_vga_bar_reset, prep_vga);
-        prep_vga_bar_reset(prep_vga);
-    }
-    qemu_register_reset(prep_nic_bar_reset, prep_pci_bus);
-    prep_nic_bar_reset(prep_pci_bus);
+    qemu_register_reset(prep_pci_bar_reset, prep_pci_bus);
+    prep_pci_bar_reset(prep_pci_bus);
 }
 
 static Notifier prep_machine_done_notifier = {
@@ -517,7 +524,7 @@ static void ibm_40p_init(MachineState *machine)
         lsi53c8xx_handle_legacy_cmdline(dev);
         qdev_connect_gpio_out(dev, 0, qdev_get_gpio_in(i82378_dev, 13));
 
-        prep_vga = pci_vga_init(pci_bus);
+        pci_vga_init(pci_bus);
 
         /* First PCNET device at PCI_DEVFN(3, 0) */
         pci_init_nic_in_slot(pci_bus, mc->default_nic, NULL, "3");
