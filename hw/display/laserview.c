@@ -2,6 +2,18 @@
 /*
  * Sigma Designs LaserView Plus: an ISA monochrome display, 1664 x 1200.
  *
+ * Sigma Designs showed the LaserView in 1987: a 15" or 19" monitor with
+ * its own card, for desktop publishing and CAD, on the PC and the Mac.
+ * References:
+ * - Macworld Expo 1987, Sigma's text: 1664 x 1200, not interlaced
+ *   https://32by32.com/macworld-expo-1987-boston/
+ * - the brochure
+ *   https://www.thecomputerarchive.com/archivemain/Displays/CRT/LaserView%20Monitor.pdf
+ * - the card (1988, ISA 16-bit, also Hercules), photos
+ *   http://www.vgamuseum.info/index.php/cpu/item/385-sigma-designs-53c101-53c280a-laserview-plus
+ * - XFree86 3.3.2 XF86_Mono(1), which drove it too
+ *   https://manned.org/XF86_Mono/b5dece6a
+ *
  * Worked out from the INTERACTIVE UNIX 2.2 X server for it (liblvp.a,
  * vtio.o). The card holds a 2048 x 2048 bitmap, 256 bytes a line (512K);
  * the screen shows x 384-2047, y 848-2047 of it. A 64K window, at A0000,
