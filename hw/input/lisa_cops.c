@@ -176,17 +176,23 @@ static void cops_timer(void *opaque)
     cops_send_next(s);
 }
 
+/* The byte on port A is done with: the next one after a gap */
+static void cops_byte_done(LisaCopsState *s)
+{
+    s->presenting = false;
+    if (s->qcount) {
+        timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  COPS_BYTE_NS);
+    } else {
+        timer_del(s->timer);
+    }
+}
+
 void lisa_cops_ca2(LisaCopsState *s, int level)
 {
     if (!level && s->presenting) {
-        /* the CPU read the byte: the next one after a gap */
-        s->presenting = false;
-        if (s->qcount) {
-            timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                      COPS_BYTE_NS);
-        } else {
-            timer_del(s->timer);
-        }
+        /* the CPU read the byte */
+        cops_byte_done(s);
     }
 }
 
@@ -284,6 +290,21 @@ static void cops_set_clock(LisaCopsState *s)
 static void cops_command(LisaCopsState *s, uint8_t cmd)
 {
     trace_lisa_cops_command(cmd);
+    if (s->presenting) {
+        /*
+         * The CPU drives port A to send a command: the COPS lets go of the
+         * byte it held, which the CPU has not read, and sends it again
+         * after a gap.  UniPlus's boot program leaves the last key's
+         * release unread; the kernel's clock request comes next, and its
+         * answer must not wait behind that byte for ever.
+         */
+        if (s->qcount < LISA_COPS_QUEUE) {
+            s->qhead = (s->qhead + LISA_COPS_QUEUE - 1) % LISA_COPS_QUEUE;
+            s->queue[s->qhead] = s->out;
+            s->qcount++;
+        }
+        cops_byte_done(s);
+    }
     if (cmd & 0x80) {
         return;     /* no operation */
     }
@@ -478,10 +499,23 @@ static void lisa_cops_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(obj), &s->nmi, "nmi", 1);
 }
 
+static int lisa_cops_post_load(void *opaque, int version_id)
+{
+    LisaCopsState *s = opaque;
+
+    if (s->qhead < 0 || s->qhead >= LISA_COPS_QUEUE ||
+        s->qcount < 0 || s->qcount > LISA_COPS_QUEUE ||
+        s->clock_count < 0 || s->clock_count > 16) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_lisa_cops = {
     .name = "lisa-cops",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = lisa_cops_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8_ARRAY(queue, LisaCopsState, LISA_COPS_QUEUE),
         VMSTATE_INT32(qhead, LisaCopsState),
