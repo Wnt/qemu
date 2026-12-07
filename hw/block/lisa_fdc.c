@@ -1442,9 +1442,12 @@ static MemTxResult fdc_ram_write(void *opaque, hwaddr addr, uint64_t val,
     if (fdc_ram_disabled(s, attrs)) {
         return MEMTX_ERROR;
     }
-    if (!(addr & 1)) {
-        return MEMTX_OK;
-    }
+    /*
+     * The RAM is on the low byte of the data bus and does not look at the
+     * byte strobes: a 68000 byte write puts the byte on both halves of the
+     * bus, so one to the even address stores it too (LisaTest's Sony test
+     * sends its commands there).  A word write leaves the low byte.
+     */
     ram_store(s, (addr >> 1) & (LISA_FDC_RAM - 1), val);
     if ((addr >> 1) == 0 && val) {
         trace_lisa_fdc_command(val, s->ram[1], s->ram[2], s->ram[3],
