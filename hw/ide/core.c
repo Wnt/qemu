@@ -1411,15 +1411,13 @@ void ide_ioport_write(void *opaque, uint32_t addr, uint32_t val)
     }
     /*
      * ignore writes to command block while busy with previous command.
-     * Under strict ATA, DRQ alone does not block them: a real drive takes
-     * new registers and a new command while a PIO transfer is unfinished.
-     * ADFS 3.29 (RISC OS 3.7) leaves IDENTIFY's data unread on the master,
-     * identifies the slave and then reads the master's sectors.
+     * With regs-during-drq, DRQ alone does not block them (see IDEBus).
      */
     if (reg_num != 7 &&
-        (s->status & (bus->strict_ata ? BUSY_STAT : BUSY_STAT | DRQ_STAT))) {
+        (s->status & (bus->regs_during_drq ? BUSY_STAT
+                                           : BUSY_STAT | DRQ_STAT))) {
         /* Both drives latch the DEV bit, so a real bus switches drives. */
-        if (bus->strict_ata && reg_num == ATA_IOPORT_WR_DEVICE_HEAD) {
+        if (bus->regs_during_drq && reg_num == ATA_IOPORT_WR_DEVICE_HEAD) {
             IDEState *other = &bus->ifs[!bus->unit];
 
             other->select = val | ATA_DEV_ALWAYS_ON;
@@ -2321,8 +2319,9 @@ void ide_bus_exec_cmd(IDEBus *bus, uint32_t val)
         return;
     }
 
-    /* Under strict ATA, a new command ends an unfinished PIO transfer. */
-    if (bus->strict_ata && (s->status & (BUSY_STAT | DRQ_STAT)) == DRQ_STAT &&
+    /* With regs-during-drq, a new command ends an unfinished PIO transfer */
+    if (bus->regs_during_drq &&
+        (s->status & (BUSY_STAT | DRQ_STAT)) == DRQ_STAT &&
         !s->bus->dma->aiocb) {
         ide_transfer_halt(s);
     }
@@ -3026,6 +3025,7 @@ static EndTransferFunc* transfer_end_table[] = {
         ide_atapi_cmd_reply_end,
         ide_atapi_cmd,
         ide_dummy_transfer_stop,
+        ide_atapi_mode_select_end,  /* last: the others keep their index */
 };
 
 static int transfer_end_table_idx(EndTransferFunc *fn)

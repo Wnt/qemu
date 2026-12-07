@@ -1065,6 +1065,9 @@ static void cmd_mode_sense(IDEState *s, uint8_t *buf)
             ide_atapi_cmd_reply(s, 30, max_len);
             break;
         case 0x3f:
+            if (!s->bus->atapi_sff8020) {
+                goto error_cmd;
+            }
             /*
              * All pages, in order, as an SFF-8020 drive gives them: error
              * recovery, CD parameters, audio control and capabilities.
@@ -1652,6 +1655,11 @@ enum {
      * handler level instead.
      */
     CONDDATA = 0x08,
+    /*
+     * SFF8020 - Only on a bus with atapi-sff8020: commands that older
+     * drives answer and QEMU's drive otherwise refuses.
+     */
+    SFF8020 = 0x10,
 };
 
 static const struct AtapiCmd {
@@ -1661,7 +1669,7 @@ static const struct AtapiCmd {
     [ 0x00 ] = { cmd_test_unit_ready,               CHECK_READY | NONDATA },
     [ 0x03 ] = { cmd_request_sense,                 ALLOW_UA },
     [ 0x12 ] = { cmd_inquiry,                       ALLOW_UA },
-    [ 0x15 ] = { cmd_mode_select, /* (6) */         0 },
+    [ 0x15 ] = { cmd_mode_select, /* (6) */         SFF8020 },
     [ 0x1b ] = { cmd_start_stop_unit,               NONDATA }, /* [1] */
     [ 0x1e ] = { cmd_prevent_allow_medium_removal,  NONDATA },
     [ 0x25 ] = { cmd_read_cdvd_capacity,            CHECK_READY },
@@ -1669,11 +1677,11 @@ static const struct AtapiCmd {
     [ 0x2b ] = { cmd_seek,                          CHECK_READY | NONDATA },
     [ 0x42 ] = { cmd_read_subchannel,               CHECK_READY },
     [ 0x43 ] = { cmd_read_toc_pma_atip,             CHECK_READY },
-    [ 0x44 ] = { cmd_read_header,                   CHECK_READY },
+    [ 0x44 ] = { cmd_read_header,                   CHECK_READY | SFF8020 },
     [ 0x46 ] = { cmd_get_configuration,             ALLOW_UA },
     [ 0x4a ] = { cmd_get_event_status_notification, ALLOW_UA },
     [ 0x51 ] = { cmd_read_disc_information,         CHECK_READY },
-    [ 0x55 ] = { cmd_mode_select, /* (10) */        0 },
+    [ 0x55 ] = { cmd_mode_select, /* (10) */        SFF8020 },
     [ 0x5a ] = { cmd_mode_sense, /* (10) */         0 },
     [ 0xa8 ] = { cmd_read, /* (12) */               CHECK_READY },
     [ 0xad ] = { cmd_read_dvd_structure,            CHECK_READY },
@@ -1686,7 +1694,13 @@ static const struct AtapiCmd {
 void ide_atapi_cmd(IDEState *s)
 {
     uint8_t *buf = s->io_buffer;
-    const struct AtapiCmd *cmd = &atapi_cmd_table[s->io_buffer[0]];
+    struct AtapiCmd known = atapi_cmd_table[s->io_buffer[0]];
+    const struct AtapiCmd *cmd = &known;
+
+    /* without atapi-sff8020, these are unknown commands, as before */
+    if ((known.flags & SFF8020) && !s->bus->atapi_sff8020) {
+        known = (struct AtapiCmd) { 0 };
+    }
 
     trace_ide_atapi_cmd(s, s->io_buffer[0]);
 
