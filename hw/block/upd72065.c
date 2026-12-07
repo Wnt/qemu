@@ -136,6 +136,15 @@ static void upd72065_format_track(UPD72065Drive *d, int track, int head,
 {
     int64_t size;
 
+    /*
+     * Only layouts the drive and the controller's buffer can hold: these
+     * also keep the uint8_t counts from wrapping.
+     */
+    if (track < 0 || track >= 84 || head < 0 || head > 1 ||
+        sectors < 1 || sectors > 64 || secsize < 128 ||
+        secsize > UPD72065_SECMAX) {
+        return;
+    }
     if (track == 0 && head == 0) {
         d->sectors = sectors;
         d->secsize = secsize;
@@ -148,7 +157,14 @@ static void upd72065_format_track(UPD72065Drive *d, int track, int head,
     d->heads = MAX(d->heads, head + 1);
     size = (int64_t)d->tracks * d->heads * d->sectors * d->secsize;
     if (blk_getlength(d->blk) != size) {
-        blk_truncate(d->blk, size, true, PREALLOC_MODE_OFF, 0, NULL);
+        Error *err = NULL;
+
+        if (blk_truncate(d->blk, size, true, PREALLOC_MODE_OFF, 0,
+                         &err) < 0) {
+            /* the disc keeps its old size: it reads as unformatted */
+            warn_reportf_err(err, "upd72065: cannot resize the floppy image: ");
+            d->sectors = 0;
+        }
     }
 }
 
@@ -363,7 +379,7 @@ static void upd72065_format_id(UPD72065State *s)
 
     if (s->count == 0) {
         upd72065_format_track(d, d->track, s->head, s->eot,
-                              128 << MIN(s->n, 7), id[2]);
+                              128 << s->n, id[2]);
     }
     off = upd72065_offset(d, s->head, id[2]);
 
@@ -545,8 +561,13 @@ static void upd72065_start_xfer(UPD72065State *s, int op)
         s->c = d->track;
         s->h = s->head;
         s->r = 1;
+        /* no sector larger than the buffer, nor a track of none */
+        if (s->n > 3 || s->eot == 0) {
+            upd72065_end(s, ST0_AT, ST1_ND, 0);
+            return;
+        }
         if (!upd72065_media(d) ||
-            (s->eot * (128 << MIN(s->n, 7)) > 6 * 1024 ?
+            (s->eot * (128 << s->n) > 6 * 1024 ?
              (s->rate & 3) != 0 : (s->rate & 3) == 0)) {
             upd72065_end(s, ST0_AT, ST1_MA, 0);
             return;
@@ -912,10 +933,29 @@ static const VMStateDescription vmstate_upd72065_drive = {
     }
 };
 
+/* A saved state is the guest's to shape: keep its indices in range */
+static int upd72065_post_load(void *opaque, int version_id)
+{
+    UPD72065State *s = opaque;
+
+    if (s->drive >= UPD72065_DRIVES || s->len > sizeof(s->buf) ||
+        s->pos > s->len) {
+        return -EINVAL;
+    }
+    for (int i = 0; i < UPD72065_DRIVES; i++) {
+        if (s->drives[i].track < 0 || s->drives[i].track > 255) {
+            return -EINVAL;
+        }
+    }
+
+    return 0;
+}
+
 static const VMStateDescription vmstate_upd72065 = {
     .name = "upd72065",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = upd72065_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(dor, UPD72065State),
         VMSTATE_UINT8(rate, UPD72065State),

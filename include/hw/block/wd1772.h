@@ -17,6 +17,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(WD1772State, WD1772)
 
 #define WD1772_DRIVES 4
 #define WD1772_BUF    8192
+#define WD1772_SECMAX 1024    /* the largest sector: N = 3 */
 
 typedef struct WD1772Drive {
     WD1772State *ctrl;

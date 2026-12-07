@@ -95,6 +95,15 @@ static void wd1772_format_track(WD1772Drive *d, int track, int head,
 {
     int64_t size;
 
+    /*
+     * Only layouts the drive and the controller's buffer can hold: these
+     * also keep the uint8_t counts from wrapping.
+     */
+    if (track < 0 || track >= 84 || head < 0 || head > 1 ||
+        sectors < 1 || sectors > 64 || secsize < 128 ||
+        secsize > WD1772_SECMAX) {
+        return;
+    }
     if (track == 0 && head == 0) {
         d->sectors = sectors;
         d->secsize = secsize;
@@ -107,7 +116,14 @@ static void wd1772_format_track(WD1772Drive *d, int track, int head,
     d->heads = MAX(d->heads, head + 1);
     size = (int64_t)d->tracks * d->heads * d->sectors * d->secsize;
     if (blk_getlength(d->blk) != size) {
-        blk_truncate(d->blk, size, true, PREALLOC_MODE_OFF, 0, NULL);
+        Error *err = NULL;
+
+        if (blk_truncate(d->blk, size, true, PREALLOC_MODE_OFF, 0,
+                         &err) < 0) {
+            /* the disc keeps its old size: it reads as unformatted */
+            warn_reportf_err(err, "wd1772: cannot resize the floppy image: ");
+            d->sectors = 0;
+        }
     }
 }
 
@@ -266,6 +282,14 @@ static void wd1772_byte_done(WD1772State *s)
     WD1772Drive *d = wd1772_cur(s);
 
     wd1772_set_drq(s, false);
+    /*
+     * The drive is the one selected now: if the guest has selected one
+     * with no disc in the middle of a write, the write fails.
+     */
+    if ((s->op == OP_WRITE || s->op == OP_WRITETRACK) && !wd1772_media(d)) {
+        wd1772_done(s, ST_MOTOR | ST_RNF);
+        return;
+    }
     switch (s->op) {
     case OP_READ:
         if (s->buf_pos < s->buf_len) {
@@ -643,10 +667,29 @@ static const VMStateDescription vmstate_wd1772_drive = {
     }
 };
 
+/* A saved state is the guest's to shape: keep its indices in range */
+static int wd1772_post_load(void *opaque, int version_id)
+{
+    WD1772State *s = opaque;
+
+    if (s->drive < 0 || s->drive >= WD1772_DRIVES ||
+        s->buf_len > sizeof(s->buf) || s->buf_pos > WRITETRACK_BYTES) {
+        return -EINVAL;
+    }
+    for (int i = 0; i < WD1772_DRIVES; i++) {
+        if (s->drives[i].track < 0 || s->drives[i].track > 83) {
+            return -EINVAL;
+        }
+    }
+
+    return 0;
+}
+
 static const VMStateDescription vmstate_wd1772 = {
     .name = "wd1772",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = wd1772_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(cmd, WD1772State),
         VMSTATE_UINT8(status, WD1772State),
