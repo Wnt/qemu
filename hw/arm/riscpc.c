@@ -26,6 +26,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "system/qtest.h"
 #include "qemu/units.h"
 #include "qemu/datadir.h"
 #include "qemu/error-report.h"
@@ -226,6 +227,13 @@ static void riscpc_load_rom(RiscPCMachineState *rms, MemoryRegion *sysmem)
     unsigned n;
 
     if (!path) {
+        if (qtest_enabled()) {
+            /* the ROM is not in the tree: tests get a blank one */
+            memory_region_init_rom(&rms->rom, NULL, "riscpc.rom", 4 * MiB,
+                                   &error_fatal);
+            memory_region_add_subregion(sysmem, RPC_ROM_BASE, &rms->rom);
+            return;
+        }
         error_report("riscpc: cannot find the ROM '%s' (give it with -bios)",
                      name);
         exit(1);
@@ -307,10 +315,15 @@ static void riscpc_init_superio(RiscPCMachineState *rms)
 static void riscpc_init_ether3(RiscPCMachineState *rms)
 {
     MemoryRegion *sysmem = get_system_memory();
-    DeviceState *dev = qemu_create_nic_device(TYPE_ACORN_ETHER3, true,
-                                              "ether3");
+    g_autofree char *rom = qemu_find_file(QEMU_FILE_TYPE_BIOS, "ether3.rom");
+    DeviceState *dev;
     SysBusDevice *sbd;
 
+    /* the card's ROM is not in the tree: tests run without the card */
+    if (!rom && qtest_enabled()) {
+        return;
+    }
+    dev = qemu_create_nic_device(TYPE_ACORN_ETHER3, true, "ether3");
     if (!dev) {
         return;
     }
