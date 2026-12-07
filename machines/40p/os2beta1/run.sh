@@ -43,7 +43,7 @@ trap 'kill $BB 2>/dev/null' EXIT INT TERM
 # SDL on macOS drops the click that focuses a window
 export SDL_MOUSE_FOCUS_CLICKTHROUGH=1
 exec "$q" \
- -name "OS/2 PPC BETA1 40P 601" \
+ -name "OS/2 Beta 1 POWERPC 40P" \
  -M 40p,vga-bar=on -cpu 601 -m 128 \
  -bios fw/P12H0456.IMG \
  -drive file=nvram.bin,if=none,id=nvram,format=raw -global isa-m48t59.drive=nvram \
