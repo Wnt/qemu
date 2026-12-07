@@ -23,12 +23,9 @@
  * The physical memory is 2 MB, with the RAM at its top; reads of empty
  * memory see the last word written, which the boot ROM's sizing expects.
  *
- * QEMU's TLB works in 4 KB pages, but segments start on 512-byte pages.
- * So each physical space appears 8 times in the CPU's address space, each
- * copy shifted by 512 bytes more, and a segment is mapped through the copy
- * that puts its origin on a 4 KB boundary: whole pages then translate once.
- * Pages cut by a segment's limit come back to the MMU on every access, as
- * does all of memory while the parity hardware is being tested.
+ * Segments start and end on 512-byte pages, so the machine asks QEMU for
+ * pages of 512 bytes.  While the parity hardware is being tested, memory
+ * is seen through lisa_parity_ops.
  */
 
 #include "qemu/osdep.h"
@@ -57,6 +54,7 @@
 #include "hw/block/lisa_profile.h"
 #include "hw/audio/lisa_speaker.h"
 #include "system/blockdev.h"
+#include "system/qtest.h"
 #include "exec/cputlb.h"
 #include "exec/tb-flush.h"
 #include "exec/page-protection.h"
@@ -80,12 +78,15 @@ OBJECT_DECLARE_TYPE(LisaState, LisaMachineClass, LISA_MACHINE)
 #define LISA_VIA_FAST_HZ    1273440         /* 20.37504 MHz / 16 */
 #define LISA_SCC_HZ         7833600
 
-/* The copies of the physical spaces in the CPU's address space */
-#define WIN_STRIDE          0x02000000
-#define MEM_WIN(k)          (0x10000000 + (k) * WIN_STRIDE)
-#define IO_WIN(k)           (0x30000000 + (k) * WIN_STRIDE)
-#define SIO_WIN(k)          (0x50000000 + (k) * WIN_STRIDE)
-#define PAR_WIN(k)          (0x70000000 + (k) * WIN_STRIDE)
+/*
+ * The physical spaces in the CPU's address space.  The MMU maps segments
+ * in 512-byte steps, and so are the machine's pages.
+ */
+#define LISA_PAGE_BITS      9
+#define MEM_WIN             0x10000000
+#define IO_WIN              0x30000000
+#define SIO_WIN             0x50000000
+#define PAR_WIN             0x70000000
 #define MEM_SPACE_SIZE      (4 * MiB)       /* 2 MB and its mirror */
 #define IO_SPACE_SIZE       (4 * MiB)       /* 64 KB, mirrored */
 #define SIO_SPACE_SIZE      (16 * MiB)
@@ -126,16 +127,6 @@ enum {
     IRQ_COUNT,
 };
 
-/*
- * A copy of a space shifted by 512 bytes or more: QEMU's TLB cannot point
- * into I/O regions at offsets that are not whole pages, so the accesses
- * go on to the unshifted copy.
- */
-typedef struct LisaForward {
-    MemoryRegion mr;
-    hwaddr target;
-} LisaForward;
-
 struct LisaMachineClass {
     MachineClass parent_class;
 
@@ -166,12 +157,8 @@ struct LisaState {
     MemoryRegion rom_alias[128];
     MemoryRegion mmu_regs;
     MemoryRegion mmu_alias[128];
-    MemoryRegion mem_win[8], io_win[8], sio_win[8];
-    MemoryRegion ram;           /* the RAM, with a page to spare */
+    MemoryRegion ram;
     MemoryRegion ram_phys;      /* the RAM in the physical space */
-    MemoryRegion ram_view[8];   /* the RAM from 512 * k bytes on */
-    MemoryRegion ram_win[8][2];
-    LisaForward fwd[4][8];
     MemoryRegion slots, misc_io, fdc_io_alias;
     MemoryRegion scc_alias[32];
     MemoryRegion kbd_via_alias[32];   /* $DC00-$DFFF */
@@ -329,10 +316,8 @@ static bool lisa_mmu_translate(void *opaque, vaddr addr, MMUAccessType type,
     uint32_t a = addr & 0xffffff;
     int segno = a >> 17;
     uint32_t off = a & 0x1ffff;
-    uint32_t p, page_lo, page_hi;
+    uint32_t p;
     const LisaSegment *e;
-    bool whole;
-    int k;
 
     if (s->setup && !(a & 0x4000)) {
         /*
@@ -340,16 +325,14 @@ static bool lisa_mmu_translate(void *opaque, vaddr addr, MMUAccessType type,
          * in every segment: use segment 0's, as the ROM's own segment 127
          * does, so that its code has one physical address.
          */
-        *phys = SIO_WIN(0) + (off < LISA_ROM_SIZE ? off : a);
+        *phys = SIO_WIN + (off < LISA_ROM_SIZE ? off : a);
         *prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
-        *lg_page_size = TARGET_PAGE_BITS;
+        *lg_page_size = LISA_PAGE_BITS;
         return true;
     }
 
     e = &s->seg[s->setup || super ? 0 : s->seg_bits][segno];
     p = e->base + off;
-    page_lo = e->base + (off & ~0xfff);
-    page_hi = page_lo + 0x1000;
 
     switch (e->type) {
     case SEG_RO:
@@ -359,14 +342,12 @@ static bool lisa_mmu_translate(void *opaque, vaddr addr, MMUAccessType type,
         if (p >= e->limit) {
             return false;
         }
-        whole = page_hi <= e->limit;
         break;
     case SEG_RO_STACK:
     case SEG_RW_STACK:
         if (p < e->limit) {
             return false;
         }
-        whole = page_lo >= e->limit;
         break;
     default:
         return false;
@@ -380,19 +361,18 @@ static bool lisa_mmu_translate(void *opaque, vaddr addr, MMUAccessType type,
     if (e->type != SEG_RO && e->type != SEG_RO_STACK) {
         *prot |= PAGE_WRITE;
     }
-    *lg_page_size = whole ? TARGET_PAGE_BITS : 9;
+    *lg_page_size = LISA_PAGE_BITS;
 
-    k = (e->base >> 9) & 7;
     switch (e->type) {
     case SEG_IO:
-        *phys = IO_WIN(k) + p - k * 512;
+        *phys = IO_WIN + p;
         break;
     case SEG_SPECIAL:
-        *phys = SIO_WIN(k) + p - k * 512;
+        *phys = SIO_WIN + p;
         break;
     default:
         /* while parity is tested, memory goes through lisa_parity_ops */
-        *phys = (s->parity_tracking ? PAR_WIN(k) : MEM_WIN(k)) + p - k * 512;
+        *phys = (s->parity_tracking ? PAR_WIN : MEM_WIN) + p;
         break;
     }
     return true;
@@ -460,7 +440,7 @@ static MemTxResult lisa_parity_read(void *opaque, hwaddr addr, uint64_t *val,
     uint32_t p = addr & (LISA_PHYS_SIZE - 1);
     MemTxResult r;
 
-    r = address_space_read(&address_space_memory, MEM_WIN(0) + p, attrs,
+    r = address_space_read(&address_space_memory, MEM_WIN + p, attrs,
                            val, size);
     *val = size == 1 ? ldub_p(val) : size == 2 ? lduw_be_p(val) :
            ldl_be_p(val);
@@ -487,58 +467,13 @@ static MemTxResult lisa_parity_write(void *opaque, hwaddr addr, uint64_t val,
     if (!attrs.debug) {
         lisa_parity_access(s, p, true);
     }
-    return address_space_write(&address_space_memory, MEM_WIN(0) + p, attrs,
+    return address_space_write(&address_space_memory, MEM_WIN + p, attrs,
                                buf, size);
 }
 
 static const MemoryRegionOps lisa_parity_ops = {
     .read_with_attrs = lisa_parity_read,
     .write_with_attrs = lisa_parity_write,
-    .endianness = DEVICE_BIG_ENDIAN,
-    .valid = {
-        .min_access_size = 1,
-        .max_access_size = 4,
-    },
-    .impl = {
-        .min_access_size = 1,
-        .max_access_size = 4,
-    },
-};
-
-static MemTxResult lisa_fwd_read(void *opaque, hwaddr addr, uint64_t *val,
-                                 unsigned size, MemTxAttrs attrs)
-{
-    LisaForward *f = opaque;
-    uint8_t buf[4];
-    MemTxResult r;
-
-    r = address_space_read(&address_space_memory, f->target + addr, attrs,
-                           buf, size);
-    *val = size == 1 ? ldub_p(buf) : size == 2 ? lduw_be_p(buf) :
-           ldl_be_p(buf);
-    return r;
-}
-
-static MemTxResult lisa_fwd_write(void *opaque, hwaddr addr, uint64_t val,
-                                  unsigned size, MemTxAttrs attrs)
-{
-    LisaForward *f = opaque;
-    uint8_t buf[4];
-
-    if (size == 1) {
-        stb_p(buf, val);
-    } else if (size == 2) {
-        stw_be_p(buf, val);
-    } else {
-        stl_be_p(buf, val);
-    }
-    return address_space_write(&address_space_memory, f->target + addr,
-                               attrs, buf, size);
-}
-
-static const MemoryRegionOps lisa_fwd_ops = {
-    .read_with_attrs = lisa_fwd_read,
-    .write_with_attrs = lisa_fwd_write,
     .endianness = DEVICE_BIG_ENDIAN,
     .valid = {
         .min_access_size = 1,
@@ -965,6 +900,10 @@ static int lisa_post_load(void *opaque, int version_id)
 {
     LisaState *s = opaque;
 
+    /* the context indexes sor[] and slr[] */
+    if (s->seg_bits > 3) {
+        return -EINVAL;
+    }
     for (int c = 0; c < 4; c++) {
         for (int i = 0; i < 128; i++) {
             lisa_mmu_decode(s, c, i);
@@ -1079,7 +1018,7 @@ static void lisa_init(MachineState *machine)
                           LISA_PHYS_SIZE);
     memory_region_add_subregion(&s->phys, 0, &s->empty);
     memory_region_init_ram(&s->ram, NULL, "lisa.ram",
-                           machine->ram_size + TARGET_PAGE_SIZE, &error_fatal);
+                           machine->ram_size, &error_fatal);
     memory_region_init_alias(&s->ram_phys, NULL, "lisa.ram-phys", &s->ram, 0,
                              machine->ram_size);
     memory_region_add_subregion_overlap(&s->phys, s->ram_base, &s->ram_phys,
@@ -1095,9 +1034,14 @@ static void lisa_init(MachineState *machine)
     /* the special I/O space: ROM and MMU registers in every segment */
     memory_region_init_rom(&s->rom, NULL, "lisa.rom", LISA_ROM_SIZE,
                            &error_fatal);
+    /* qtest runs without the ROMs, which are not in the tree */
     if (!lisa_load_rom(s, machine, &err)) {
-        error_report_err(err);
-        exit(1);
+        if (!qtest_enabled()) {
+            error_report_err(err);
+            exit(1);
+        }
+        error_free(err);
+        err = NULL;
     }
     memory_region_init_io(&s->mmu_regs, NULL, &lisa_mmu_regs_ops, s,
                           "lisa-mmu", SIO_SPACE_SIZE);
@@ -1138,75 +1082,24 @@ static void lisa_init(MachineState *machine)
     memory_region_init_io(&s->parity_space, NULL, &lisa_parity_ops, s,
                           "lisa-parity", MEM_SPACE_SIZE);
 
-    /*
-     * Each space 8 times, shifted by 512 bytes more each time.  The first
-     * copies are the spaces themselves; the others forward their accesses
-     * to them, but for the RAM, which is mapped straight.
-     */
-    memory_region_add_subregion(sysmem, MEM_WIN(0), &s->mem_space);
-    memory_region_add_subregion(sysmem, IO_WIN(0), &s->io_space);
-    memory_region_add_subregion(sysmem, SIO_WIN(0), &s->sio_space);
-    memory_region_add_subregion(sysmem, PAR_WIN(0), &s->parity_space);
-    for (int k = 1; k < 8; k++) {
-        static const struct {
-            hwaddr base;
-            uint64_t size;
-            const char *name;
-        } spaces[4] = {
-            { MEM_WIN(0), MEM_SPACE_SIZE, "lisa-mem-win" },
-            { IO_WIN(0), IO_SPACE_SIZE, "lisa-io-win" },
-            { SIO_WIN(0), SIO_SPACE_SIZE, "lisa-special-win" },
-            { PAR_WIN(0), MEM_SPACE_SIZE, "lisa-parity-win" },
-        };
-        uint32_t shift = k * 512;
-
-        for (int i = 0; i < 4; i++) {
-            LisaForward *f = &s->fwd[i][k];
-
-            f->target = spaces[i].base + shift;
-            memory_region_init_io(&f->mr, NULL, &lisa_fwd_ops, f,
-                                  spaces[i].name, spaces[i].size - shift);
-            if (i == 0) {
-                /*
-                 * The memory copy: the RAM straight, twice, over it.  The
-                 * TLB needs RAM pages that start on a page of their
-                 * RAMBlock, so the RAM is seen through a RAMBlock of its
-                 * own that starts 512 * k bytes into it; the few bytes
-                 * before it on the first page go through the forwarder.
-                 */
-                memory_region_init_ram_ptr(&s->ram_view[k], NULL,
-                                           "lisa.ram-view",
-                                           machine->ram_size,
-                                           (uint8_t *)memory_region_get_ram_ptr(
-                                               &s->ram) + shift);
-                memory_region_init(&s->mem_win[k], NULL, "lisa-mem-win",
-                                   spaces[i].size - shift);
-                memory_region_add_subregion(&s->mem_win[k], 0, &f->mr);
-                for (int c = 0; c < 2; c++) {
-                    memory_region_init_alias(&s->ram_win[k][c], NULL,
-                                             "lisa-ram-win", &s->ram_view[k],
-                                             0, machine->ram_size);
-                    memory_region_add_subregion_overlap(
-                        &s->mem_win[k], c * LISA_PHYS_SIZE + s->ram_base,
-                        &s->ram_win[k][c], 1);
-                }
-                memory_region_add_subregion(sysmem, MEM_WIN(k),
-                                            &s->mem_win[k]);
-            } else {
-                memory_region_add_subregion(sysmem, spaces[i].base +
-                                            k * WIN_STRIDE, &f->mr);
-            }
-        }
-    }
+    memory_region_add_subregion(sysmem, MEM_WIN, &s->mem_space);
+    memory_region_add_subregion(sysmem, IO_WIN, &s->io_space);
+    memory_region_add_subregion(sysmem, SIO_WIN, &s->sio_space);
+    memory_region_add_subregion(sysmem, PAR_WIN, &s->parity_space);
 
     /* the video, with its state ROM */
     vprom = g_malloc0(256);
     vpath = qemu_find_file(QEMU_FILE_TYPE_BIOS, lmc->vidstate);
     vsize = vpath ? load_image_size(vpath, vprom, 256) : -1;
     if (vsize != 256) {
-        error_report("lisa: no video state ROM: put %s where -L points",
-                     lmc->vidstate);
-        exit(1);
+        if (!qtest_enabled()) {
+            error_report("lisa: no video state ROM: put %s where -L points",
+                         lmc->vidstate);
+            exit(1);
+        }
+        /* for qtest, a frame of one line of 64 steps */
+        memset(vprom, 0, 256);
+        vprom[63] = 0x09;
     }
     dev = qdev_new(TYPE_LISA_VIDEO);
     s->video = LISA_VIDEO(dev);
@@ -1214,7 +1107,7 @@ static void lisa_init(MachineState *machine)
     object_property_set_link(OBJECT(dev), "ram", OBJECT(&s->ram_phys),
                              &error_abort);
     qdev_prop_set_uint32(dev, "ram-base", s->ram_base);
-    qdev_prop_set_uint64(dev, "phys-window", MEM_WIN(0));
+    qdev_prop_set_uint64(dev, "phys-window", MEM_WIN);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                        qemu_allocate_irq(lisa_set_irq, s, IRQ_VINT));
@@ -1334,6 +1227,7 @@ static void lisa_init(MachineState *machine)
     qdev_prop_set_uint32(dev, "frequency", LISA_SCC_HZ);
     qdev_prop_set_uint32(dev, "it_shift", 1);
     qdev_prop_set_bit(dev, "bit_swap", true);
+    qdev_prop_set_bit(dev, "vector-readback", true);
     qdev_prop_set_chr(dev, "chrA", serial_hd(0));
     qdev_prop_set_chr(dev, "chrB", serial_hd(1));
     qdev_prop_set_uint32(dev, "chnBtype", 0);
@@ -1367,6 +1261,7 @@ static void lisa_machine_class_init(ObjectClass *oc, const void *data)
     mc->valid_cpu_types = valid_cpu_types;
     mc->default_ram_size = 1 * MiB;
     mc->max_cpus = 1;
+    mc->minimum_page_bits = LISA_PAGE_BITS;
     /* -hda is the ProFile, -fda the floppy */
     mc->block_default_type = IF_IDE;
     mc->no_cdrom = 1;
