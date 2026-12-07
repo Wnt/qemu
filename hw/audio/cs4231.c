@@ -978,6 +978,14 @@ static void cs4231_init(Object *obj)
     s->pmi_at = -1;
 }
 
+/* Also of an instance that was never realized (device-list-properties) */
+static void cs4231_finalize(Object *obj)
+{
+    CSState *s = CS4231(obj);
+
+    timer_free(s->irq_timer);
+}
+
 static void cs4231_realize(DeviceState *dev, Error **errp)
 {
     CSState *s = CS4231(dev);
@@ -1017,6 +1025,7 @@ static const TypeInfo cs4231_info = {
     .parent        = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(CSState),
     .instance_init = cs4231_init,
+    .instance_finalize = cs4231_finalize,
     .class_init    = cs4231_class_init,
 };
 
