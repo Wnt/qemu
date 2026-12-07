@@ -307,6 +307,12 @@ static void c710_realize(DeviceState *dev, Error **errp)
      * the next sector with nIEN set, and its end would be lost.
      */
     qdev_prop_set_bit(s->ide, "strict-ata", true);
+    /*
+     * RISC OS 3.7's ADFS leaves a transfer unread and goes on; its CD
+     * driver asks for SFF-8020's READ HEADER and MODE SELECT.
+     */
+    qdev_prop_set_bit(s->ide, "regs-during-drq", true);
+    qdev_prop_set_bit(s->ide, "atapi-sff8020", true);
     /* mmio-ide takes its IRQ line as it realizes: connect it first */
     sysbus_connect_irq(SYS_BUS_DEVICE(s->ide), 0, fwd[OUT_IDE]);
     if (!sysbus_realize(SYS_BUS_DEVICE(s->ide), errp)) {
@@ -328,10 +334,23 @@ static void c710_reset(DeviceState *dev)
     s->lpt_ctrl = 0;
 }
 
+/* A saved state is the guest's to shape: keep its indices in range */
+static int c710_post_load(void *opaque, int version_id)
+{
+    Acorn82C710State *s = opaque;
+
+    if (s->cfg_index >= ARRAY_SIZE(s->cfg)) {
+        return -EINVAL;
+    }
+
+    return 0;
+}
+
 static const VMStateDescription vmstate_c710 = {
     .name = "acorn-82c710",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = c710_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(lpt_data, Acorn82C710State),
         VMSTATE_UINT8(lpt_ctrl, Acorn82C710State),

@@ -490,10 +490,24 @@ static void hd63463_realize(DeviceState *dev, Error **errp)
     sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
 }
 
+/* A saved state is the guest's to shape: keep its indices in range */
+static int hd63463_post_load(void *opaque, int version_id)
+{
+    HD63463State *s = opaque;
+
+    if (s->rp < 0 || s->rp > BUF_END || s->wp < 0 || s->wp > BUF_END ||
+        s->drive < 0 || s->drive >= HD63463_DRIVES) {
+        return -EINVAL;
+    }
+
+    return 0;
+}
+
 static const VMStateDescription vmstate_hd63463 = {
     .name = "hd63463",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = hd63463_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(status, HD63463State),
         VMSTATE_UINT8(ssb, HD63463State),

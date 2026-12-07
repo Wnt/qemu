@@ -460,10 +460,23 @@ static const VMStateDescription vmstate_aka31_ch = {
     }
 };
 
+/* A saved state is the guest's to shape: keep its indices in range */
+static int aka31_post_load(void *opaque, int version_id)
+{
+    AcornAKA31State *s = opaque;
+
+    if (s->selch >= ARRAY_SIZE(s->ch)) {
+        return -EINVAL;
+    }
+
+    return 0;
+}
+
 static const VMStateDescription vmstate_aka31 = {
     .name = "acorn-aka31",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = aka31_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8_ARRAY(ram, AcornAKA31State, AKA31_RAM_SIZE),
         VMSTATE_UINT8(page, AcornAKA31State),

@@ -416,10 +416,25 @@ static void acorn_vidc_realize(DeviceState *dev, Error **errp)
     audio_be_set_active_out(s->audio_be, s->voice, true);
 }
 
+/* A saved state is the guest's to shape: keep its indices in range */
+static int vidc_post_load(void *opaque, int version_id)
+{
+    AcornVIDCState *s = opaque;
+
+    for (int i = 0; i < ARRAY_SIZE(s->stereo); i++) {
+        if (s->stereo[i] > 7) {
+            return -EINVAL;
+        }
+    }
+
+    return 0;
+}
+
 static const VMStateDescription vmstate_acorn_vidc = {
     .name = "acorn-vidc",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = vidc_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, AcornVIDCState, 64),
         VMSTATE_UINT32_ARRAY(palette, AcornVIDCState, 16),

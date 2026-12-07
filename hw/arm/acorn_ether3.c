@@ -200,10 +200,23 @@ static void ether3_unrealize(DeviceState *dev)
     g_free(s->rom);
 }
 
+/* A saved state is the guest's to shape: keep its indices in range */
+static int ether3_post_load(void *opaque, int version_id)
+{
+    AcornEther3State *s = opaque;
+
+    if (s->page >= ETHER3_ROM_SIZE / 4096) {
+        return -EINVAL;
+    }
+
+    return 0;
+}
+
 static const VMStateDescription vmstate_ether3 = {
     .name = "acorn-ether3",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = ether3_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(page, AcornEther3State),
         VMSTATE_END_OF_LIST()

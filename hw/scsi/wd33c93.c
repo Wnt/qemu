@@ -994,10 +994,23 @@ static void wd33c93_realize(DeviceState *dev, Error **errp)
     s->phase = -1;
 }
 
+/* A saved state is the guest's to shape: keep its indices in range */
+static int wd33c93_post_load(void *opaque, int version_id)
+{
+    WD33C93State *s = opaque;
+
+    if (s->addr >= ARRAY_SIZE(s->regs)) {
+        return -EINVAL;
+    }
+
+    return 0;
+}
+
 static const VMStateDescription vmstate_wd33c93 = {
     .name = "wd33c93a",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = wd33c93_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8_ARRAY(regs, WD33C93State, 32),
         VMSTATE_UINT8(addr, WD33C93State),
