@@ -27,6 +27,12 @@ Each folder has a `run.sh` for a ready-to-run disk next to it.
   `ser0:234:respawn:/usr/sbin/getty -h tty2p0 console`.
   `firmware-console=serial` puts the console on the serial port instead:
   then remove the `ser0` line, or two logins share the port.
+- OpenVMS with DECwindows (CDE): `-vga ati -global ati-vga.guest_hwcursor=true`
+  and `-use-usb-mouse-instead-of-tablet`. The VMS console (OPA0) is then the
+  screen: the boot text in blue, then the login. VMS then has no login on the
+  serial port: use telnet. Screen size: `decw$xsize_in_pixels == 1280` and
+  `decw$ysize_in_pixels == 1024` in `SYS$MANAGER:DECW$PRIVATE_SERVER_SETUP.COM`.
+  DECwindows needs the DW-MOTIF licence (PAK).
 - HP-UX idle CPU: `kctune idle_cpu_hint_enable=1` in the guest. The idle
   loop then calls PAL_HALT_LIGHT, and QEMU halts the vCPU until the next
   interrupt. An idle guest uses about 6% of a host core instead of 100%.
