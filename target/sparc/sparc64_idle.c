@@ -146,10 +146,20 @@ static bool sparc64_idle_polled(CPUSPARCState *env)
  * Read a 4- or 8-byte kernel word that the loop has just loaded; false if
  * it is not mapped RAM. With one CPU nothing can take the TLB entry away
  * between the load and here.
+ *
+ * A probe that finds no mapping has still walked the guest's TLB, which
+ * records the miss or the fault as for a trap: the exception and the
+ * D-MMU's tag access, fault status and fault address registers. No trap
+ * follows here, so put them back.
  */
 static bool sparc64_idle_read(CPUSPARCState *env, target_ulong addr,
                               int size, uint64_t *val)
 {
+    CPUState *cs = env_cpu(env);
+    int32_t exception_index = cs->exception_index;
+    uint64_t tag_access = env->dmmu.tag_access;
+    uint64_t sfsr = env->dmmu.sfsr;
+    uint64_t sfar = env->dmmu.sfar;
     void *host;
     int flags;
 
@@ -157,9 +167,15 @@ static bool sparc64_idle_read(CPUSPARCState *env, target_ulong addr,
         return false;
     }
     flags = probe_access_flags(env, addr, size, MMU_DATA_LOAD,
-                               cpu_mmu_index(env_cpu(env), false), true,
-                               &host, 0);
-    if ((flags & TLB_INVALID_MASK) || !host) {
+                               cpu_mmu_index(cs, false), true, &host, 0);
+    if (flags & TLB_INVALID_MASK) {
+        cs->exception_index = exception_index;
+        env->dmmu.tag_access = tag_access;
+        env->dmmu.sfsr = sfsr;
+        env->dmmu.sfar = sfar;
+        return false;
+    }
+    if (!host) {
         return false;
     }
     *val = size == 8 ? ldq_be_p(host) : ldl_be_p(host);
