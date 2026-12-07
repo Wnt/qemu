@@ -19,6 +19,7 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/fifo8.h"
+#include "migration/vmstate.h"
 #include "hw/arm/acorn.h"
 #include "ui/input.h"
 #include "trace.h"
@@ -339,6 +340,37 @@ void acorn_kbd_reset(AcornKbdState *k)
               10 * SCALE_MS);
 }
 
+static int acorn_kbd_post_load(void *opaque, int version_id)
+{
+    AcornKbdState *k = opaque;
+
+    if (k->state < KBD_RESET || k->state > KBD_SINGLE) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_acorn_kbd = {
+    .name = "acorn-kbd",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = acorn_kbd_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT32(state, AcornKbdState),
+        VMSTATE_UINT8_ARRAY(data, AcornKbdState, 2),
+        VMSTATE_BOOL(key_en, AcornKbdState),
+        VMSTATE_BOOL(mouse_en, AcornKbdState),
+        VMSTATE_FIFO8(keys, AcornKbdState),
+        VMSTATE_INT32(dx, AcornKbdState),
+        VMSTATE_INT32(dy, AcornKbdState),
+        VMSTATE_BOOL_ARRAY(buttons, AcornKbdState, 3),
+        VMSTATE_INT64(hold_until, AcornKbdState),
+        VMSTATE_TIMER_PTR(rx_timer, AcornKbdState),
+        VMSTATE_TIMER_PTR(poll_timer, AcornKbdState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 AcornKbdState *acorn_kbd_new(AcornIOCState *ioc)
 {
     AcornKbdState *k = g_new0(AcornKbdState, 1);
@@ -349,5 +381,7 @@ AcornKbdState *acorn_kbd_new(AcornIOCState *ioc)
     k->poll_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, acorn_kbd_poll_cb, k);
     k->hs = qemu_input_handler_register(DEVICE(ioc), &acorn_kbd_handler);
     qemu_input_handler_activate(k->hs);
+    /* not a device of its own: the IOC, which owns it, saves it */
+    vmstate_register_any(VMSTATE_IF(ioc), &vmstate_acorn_kbd, k);
     return k;
 }
