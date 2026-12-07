@@ -50,6 +50,7 @@ exec "$q" \
  -global mc146818rtc.base_year=1900 \
  -vga none -device s3-trio,model=1,vram_size_mb=2 \
  -global lsi53c810.select-latency-us=200 -global lsi53c810.select-timeout=on \
+ -global raven-pcihost.prep-non-contiguous-io=on \
  -monitor stdio \
  -chardev socket,id=com1,path=$SOCK,server=on,wait=off,logfile=$LOG -serial chardev:com1 \
  -drive file=hd0.img,if=none,id=hd0,format=raw \
