@@ -5,8 +5,7 @@ assertion `vm_map.c:4773` and stop at its kernel debugger `db>` **on COM1**, whi
 screen just freezes on the current "Installing ..." line. This is benign: sending `c`
 (continue) to the debugger resumes the install. It can happen several times per install
 (so far 0 to 2, around `os2/ansi.exe`), and it does not happen on every install. This
-guide describes the full install with that pitfall handled. Root-cause analysis:
-`STATUS.md`, key finding "Kernel assert vm_map.c:4773".
+guide describes the full install with that pitfall handled.
 
 ## Requirements
 
