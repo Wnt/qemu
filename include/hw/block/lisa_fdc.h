@@ -65,6 +65,11 @@ typedef struct LisaFloppy {
     uint32_t track_len;
     int track_cyl, track_side;
     bool track_dirty;
+
+    /* for the saved state */
+    uint64_t turns_bits;
+    uint32_t track_saved_len;
+    bool reload;            /* read the medium again before running */
 } LisaFloppy;
 
 struct LisaFDCState {
@@ -85,6 +90,7 @@ struct LisaFDCState {
     uint8_t rom[LISA_FDC_ROM];
     int64_t epoch_ns;       /* virtual time of the 6504's cycle 0 */
     QEMUTimer *timer;
+    VMChangeStateEntry *vmsentry;
 
     /* the latches */
     uint16_t latch;

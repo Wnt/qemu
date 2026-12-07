@@ -64,6 +64,8 @@
 #include "hw/core/loader.h"
 #include "hw/block/lisa_fdc.h"
 #include "system/block-backend.h"
+#include "system/qtest.h"
+#include "system/runstate.h"
 #include "migration/vmstate.h"
 #include "trace.h"
 
@@ -1513,6 +1515,9 @@ static void lisa_fdc_reset_hold(Object *obj, ResetType type)
     }
 }
 
+static void lisa_fdc_vm_state_change(void *opaque, bool running,
+                                     RunState state);
+
 static void lisa_fdc_realize(DeviceState *dev, Error **errp)
 {
     LisaFDCState *s = LISA_FDC(dev);
@@ -1524,14 +1529,18 @@ static void lisa_fdc_realize(DeviceState *dev, Error **errp)
         return;
     }
     path = qemu_find_file(QEMU_FILE_TYPE_BIOS, s->romfile);
-    if (!path) {
+    if (!path && qtest_enabled()) {
+        /* qtest runs without the ROMs, which are not in the tree */
+        memset(s->rom, 0, LISA_FDC_ROM);
+    } else if (!path) {
         error_setg(errp, "lisa-fdc: I/O ROM '%s' not found", s->romfile);
         return;
-    }
-    size = load_image_size(path, s->rom, LISA_FDC_ROM);
-    if (size != LISA_FDC_ROM) {
-        error_setg(errp, "lisa-fdc: I/O ROM '%s' is not 4 KB", path);
-        return;
+    } else {
+        size = load_image_size(path, s->rom, LISA_FDC_ROM);
+        if (size != LISA_FDC_ROM) {
+            error_setg(errp, "lisa-fdc: I/O ROM '%s' is not 4 KB", path);
+            return;
+        }
     }
 
     for (int i = 0; i < 0x40; i++) {
@@ -1566,6 +1575,8 @@ static void lisa_fdc_realize(DeviceState *dev, Error **errp)
     s->cpu.write = fdc_cpu_write;
     s->cpu.opaque = s;
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, fdc_timer, s);
+    s->vmsentry = qemu_add_vm_change_state_handler(lisa_fdc_vm_state_change,
+                                                   s);
 
     for (int i = 0; i < LISA_FDC_DRIVES; i++) {
         LisaFloppy *d = &s->drive[i];
@@ -1604,16 +1615,175 @@ static void lisa_fdc_unrealize(DeviceState *dev)
         timer_free(s->pram_timer);
         s->pram_timer = NULL;
     }
+    if (s->vmsentry) {
+        qemu_del_vm_change_state_handler(s->vmsentry);
+        s->vmsentry = NULL;
+    }
     for (int i = 0; i < LISA_FDC_DRIVES; i++) {
         floppy_flush_track(&s->drive[i]);
         floppy_unload(&s->drive[i]);
     }
 }
 
-static const VMStateDescription vmstate_lisa_fdc = {
-    .name = "lisa-fdc",
+/*
+ * A drive's state, with the track under its head: what the Lisa wrote on
+ * it goes to the image when the head leaves the track.
+ */
+static int lisa_floppy_pre_save(void *opaque)
+{
+    LisaFloppy *d = opaque;
+
+    memcpy(&d->turns_bits, &d->turns, sizeof(d->turns_bits));
+    d->track_saved_len = d->track ? d->track_len : 0;
+    return 0;
+}
+
+static int lisa_floppy_pre_load(void *opaque)
+{
+    LisaFloppy *d = opaque;
+
+    /* the saved track takes its place */
+    g_free(d->track);
+    d->track = NULL;
+    d->track_saved_len = 0;
+    return 0;
+}
+
+/* nibbles in the track a drive builds for @cyl and @side */
+static uint32_t floppy_track_len(LisaFloppy *d, int cyl, bool side)
+{
+    int track;
+
+    if (d->type == LISA_DRIVE_SONY) {
+        return sony_track_nibbles(cyl);
+    }
+    twiggy_track(cyl, side, &track);
+    return twiggy_track_nibbles(MAX(0, MIN(track, TW_TRACKS - 1)));
+}
+
+static int lisa_floppy_post_load(void *opaque, int version_id)
+{
+    LisaFloppy *d = opaque;
+    uint32_t len = d->track_saved_len;
+    bool bad = false;
+
+    memcpy(&d->turns, &d->turns_bits, sizeof(d->turns));
+    if (d->type == LISA_DRIVE_SONY) {
+        bad = d->cyl < 0 || d->cyl >= 80 ||
+              (d->track && (d->track_cyl < 0 || d->track_cyl >= 80));
+    } else if (d->type == LISA_DRIVE_TWIGGY) {
+        bad = d->hstep < 0 || d->hstep > 2 * TW_STEP_MAX;
+        if (!bad) {
+            twiggy_set_cyl(d);
+        }
+    }
+    if (bad || !(d->turns >= 0 && d->turns < 1e12) || d->turns_cycles < 0 ||
+        (d->track && (d->type == LISA_DRIVE_NONE || (d->track_side & ~1) ||
+                      len != floppy_track_len(d, d->track_cyl,
+                                              d->track_side)))) {
+        g_free(d->track);
+        d->track = NULL;
+        return -EINVAL;
+    }
+    d->track_len = len;
+    if (!d->track) {
+        d->track_cyl = -1;
+        d->track_dirty = false;
+    }
+    /* the medium is read again before the machine runs */
+    d->reload = true;
+    return 0;
+}
+
+/*
+ * After a saved state is loaded, before the machine runs: read the medium
+ * as the block device holds it now (the image may have been written since
+ * this QEMU read it), and keep the saved track under the head.  Loading
+ * runs in a coroutine, where the block layer cannot be called like this.
+ */
+static void lisa_fdc_vm_state_change(void *opaque, bool running,
+                                     RunState state)
+{
+    LisaFDCState *s = opaque;
+
+    if (!running) {
+        return;
+    }
+    for (int i = 0; i < LISA_FDC_DRIVES; i++) {
+        LisaFloppy *d = &s->drive[i];
+        uint8_t *track = d->track;
+        uint32_t len = d->track_len;
+        int track_cyl = d->track_cyl, track_side = d->track_side;
+        bool dirty = d->track_dirty;
+        Error *err = NULL;
+
+        if (!d->reload) {
+            continue;
+        }
+        d->reload = false;
+        d->track = NULL;
+        if (d->type != LISA_DRIVE_NONE && !floppy_load(d, &err)) {
+            error_report_err(err);
+        }
+        if (track && d->inserted) {
+            d->track = track;
+            d->track_len = len;
+            d->track_cyl = track_cyl;
+            d->track_side = track_side;
+            d->track_dirty = dirty;
+        } else {
+            g_free(track);
+            d->track_cyl = -1;
+            d->track_dirty = false;
+        }
+    }
+}
+
+static const VMStateDescription vmstate_lisa_floppy = {
+    .name = "lisa-floppy",
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_save = lisa_floppy_pre_save,
+    .pre_load = lisa_floppy_pre_load,
+    .post_load = lisa_floppy_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT32(cyl, LisaFloppy),
+        VMSTATE_BOOL(side, LisaFloppy),
+        VMSTATE_BOOL(dir_down, LisaFloppy),
+        VMSTATE_BOOL(motor, LisaFloppy),
+        VMSTATE_BOOL(dskchg, LisaFloppy),
+        VMSTATE_BOOL(tray_open, LisaFloppy),
+        VMSTATE_BOOL(eject_button, LisaFloppy),
+        VMSTATE_INT32(hstep, LisaFloppy),
+        VMSTATE_UINT8(speed, LisaFloppy),
+        VMSTATE_UINT64(turns_bits, LisaFloppy),
+        VMSTATE_INT64(turns_cycles, LisaFloppy),
+        VMSTATE_INT32(track_cyl, LisaFloppy),
+        VMSTATE_INT32(track_side, LisaFloppy),
+        VMSTATE_BOOL(track_dirty, LisaFloppy),
+        VMSTATE_UINT32(track_saved_len, LisaFloppy),
+        VMSTATE_VBUFFER_ALLOC_UINT32(track, LisaFloppy, 0, NULL,
+                                     track_saved_len),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static int lisa_fdc_post_load(void *opaque, int version_id)
+{
+    LisaFDCState *s = opaque;
+
+    /* write_pos indexes the track, modulo its length */
+    if (s->write_pos < 0 || s->sel > 3) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_lisa_fdc = {
+    .name = "lisa-fdc",
+    .version_id = 2,
+    .minimum_version_id = 2,
+    .post_load = lisa_fdc_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT(cpu, LisaFDCState, 1, vmstate_m6502, M6502),
         VMSTATE_UINT8_ARRAY(ram, LisaFDCState, LISA_FDC_RAM),
@@ -1630,6 +1800,9 @@ static const VMStateDescription vmstate_lisa_fdc = {
         VMSTATE_UINT8(iwm_mode, LisaFDCState),
         VMSTATE_INT64(last_read_pos, LisaFDCState),
         VMSTATE_INT64(write_pos, LisaFDCState),
+        VMSTATE_UINT8(data_latch, LisaFDCState),
+        VMSTATE_STRUCT_ARRAY(drive, LisaFDCState, LISA_FDC_DRIVES, 1,
+                             vmstate_lisa_floppy, LisaFloppy),
         VMSTATE_TIMER_PTR(timer, LisaFDCState),
         VMSTATE_END_OF_LIST()
     }
