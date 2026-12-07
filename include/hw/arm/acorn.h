@@ -22,6 +22,7 @@
 #define ACORN_LOGICAL_SIZE   0x02000000  /* translated through the CAM */
 #define ACORN_PHYS_RAM_BASE  0x02000000  /* 16 MB of physical RAM */
 #define ACORN_PHYS_RAM_SIZE  0x01000000
+#define ACORN_MIN_RAM        (512 * KiB)    /* the smallest RAM fitted */
 #define ACORN_IO_BASE        0x03000000  /* IOC and expansion cards */
 #define ACORN_IO_SIZE        0x00400000
 #define ACORN_HIGH_BASE      0x03400000  /* ROM reads; VIDC/MEMC/CAM writes */

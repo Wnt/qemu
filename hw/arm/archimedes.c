@@ -95,7 +95,8 @@ struct ArchimedesMachineState {
     uint8_t prn_data;
     uint8_t latch_a, latch_b;
     QEMUTimer *prn_ack_timer;
-    MemoryRegion ram_alias[16];
+    /* RAM's mirrors in its 16 MB window: 32 with the smallest, 512 KB */
+    MemoryRegion ram_alias[ACORN_PHYS_RAM_SIZE / ACORN_MIN_RAM];
 };
 
 /* ---- I/O space: 0x3000000 to 0x33fffff ---- */
@@ -462,7 +463,7 @@ static void archimedes_init(MachineState *machine)
 
     if (machine->ram_size > MIN(ACORN_PHYS_RAM_SIZE,
                                 amc->max_memcs * 4 * MiB) ||
-        machine->ram_size < 512 * KiB ||
+        machine->ram_size < ACORN_MIN_RAM ||
         (machine->ram_size & (machine->ram_size - 1))) {
         error_report("RAM size must be a power of two from 512 KB to %u MB",
                      MIN(16, amc->max_memcs * 4));
@@ -470,7 +471,8 @@ static void archimedes_init(MachineState *machine)
     }
 
     /* Physical RAM, mirrored through its 16 MB window */
-    for (n = 0; n * machine->ram_size < ACORN_PHYS_RAM_SIZE; n++) {
+    for (n = 0; n * machine->ram_size < ACORN_PHYS_RAM_SIZE &&
+                n < ARRAY_SIZE(ams->ram_alias); n++) {
         if (n == 0) {
             memory_region_add_subregion(sysmem, ACORN_PHYS_RAM_BASE,
                                         machine->ram);
