@@ -178,7 +178,12 @@ static bool cu_transmit(I82586State *s, uint32_t blk)
         mem_rw(s, blk + 14, frame + 12, 2, false);  /* length or type */
         len = 14;
     }
-    while (tbd != NIL) {
+    /*
+     * The buffer list is the guest's: stop when the frame is full or after
+     * as many buffers as could hold one, so a list that loops ends too.
+     */
+    for (int guard = 0; tbd != NIL && len < (int)sizeof(frame) &&
+                        guard < (int)sizeof(frame); guard++) {
         uint32_t bd = ptr(s, tbd);
         uint16_t cnt = rd16(s, bd);
         int n = MIN(cnt & RBD_COUNT, (int)sizeof(frame) - len);
@@ -324,13 +329,17 @@ static ssize_t i82586_receive(NetClientState *nc, const uint8_t *buf,
         rem -= 14;
     }
 
-    /* the data goes into the free buffers, in their order */
-    while (rem > 0) {
+    /*
+     * The data goes into the free buffers, in their order.  The list is
+     * the guest's: give up after as many buffers as the frame has bytes,
+     * so a loop of empty buffers ends too.
+     */
+    for (size_t guard = 0; rem > 0; guard++) {
         uint32_t bd;
         uint16_t bsize;
         size_t n;
 
-        if (s->rbd == NIL) {
+        if (s->rbd == NIL || guard > size) {
             fits = false;
             break;
         }
