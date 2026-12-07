@@ -58,6 +58,7 @@
 #include "exec/cputlb.h"
 #include "exec/tb-flush.h"
 #include "exec/page-protection.h"
+#include "exec/icount.h"
 #include "ui/console.h"
 #include "migration/vmstate.h"
 #include "trace.h"
@@ -176,9 +177,13 @@ struct LisaState {
     bool setup;
 
     /* parity */
-    bool diag2;             /* write wrong parity */
+    bool diag1;             /* force soft errors on writes */
+    bool diag2;             /* write wrong parity, force hard errors */
     bool hard_error;
     bool hard_error_mask;   /* parity errors are ignored */
+    bool soft_error;
+    bool soft_error_mask;   /* soft errors are ignored */
+    bool bus_timeout;       /* an access timed out; reading $F000 clears */
     uint32_t bad_parity;    /* the word written with wrong parity, or ~0 */
     uint32_t parity_address;
     bool parity_tracking;
@@ -214,7 +219,8 @@ static void lisa_update_irq(LisaState *s)
     if (s->irq[IRQ_SCC_A] || s->irq[IRQ_SCC_B]) {
         level = 6;
     }
-    if ((s->hard_error && !s->hard_error_mask) || s->irq[IRQ_NMI_KEY]) {
+    if ((s->hard_error && !s->hard_error_mask) ||
+        (s->soft_error && !s->soft_error_mask) || s->irq[IRQ_NMI_KEY]) {
         level = 7;
     }
     trace_lisa_irq(level, s->irq[IRQ_FDIR], s->irq[IRQ_VINT],
@@ -283,7 +289,7 @@ static void lisa_flush_segment(LisaState *s, int ctx, int seg)
 
 static void lisa_parity_update(LisaState *s)
 {
-    bool track = s->diag2 || s->bad_parity != ~0u;
+    bool track = s->diag1 || s->diag2 || s->bad_parity != ~0u;
 
     if (track != s->parity_tracking) {
         s->parity_tracking = track;
@@ -291,10 +297,32 @@ static void lisa_parity_update(LisaState *s)
     }
 }
 
+/*
+ * DIAG1 and DIAG2 force a soft and a hard memory error on every write
+ * cycle, to memory or not, which the CPU sees at once if that kind of
+ * error is detected (the hardware manual, 4.7.2; LisaTest's CPUERR).
+ */
+static void lisa_forced_error(LisaState *s, uint32_t paddr)
+{
+    bool raise = false;
+
+    if (s->diag1 && !s->soft_error_mask) {
+        s->soft_error = raise = true;
+    }
+    if (s->diag2 && !s->hard_error_mask) {
+        s->hard_error = raise = true;
+    }
+    if (raise) {
+        s->parity_address = paddr & ((LISA_PHYS_SIZE - 1) & ~1);
+        lisa_update_irq(s);
+    }
+}
+
 static void lisa_parity_access(LisaState *s, uint32_t paddr, bool write)
 {
     paddr &= (LISA_PHYS_SIZE - 1) & ~1;
     if (write) {
+        lisa_forced_error(s, paddr);
         if (s->diag2) {
             s->bad_parity = paddr;
         } else if (paddr == s->bad_parity) {
@@ -530,7 +558,9 @@ static void lisa_strobe(LisaState *s, hwaddr addr)
 
     trace_lisa_strobe((addr >> 2) & 7, on);
     switch ((addr >> 2) & 7) {
-    case 0: /* DIAG1: soft errors, not modelled */
+    case 0: /* DIAG1: force soft errors */
+        s->diag1 = on;
+        lisa_parity_update(s);
         break;
     case 1: /* DIAG2: write wrong parity */
         s->diag2 = on;
@@ -551,7 +581,12 @@ static void lisa_strobe(LisaState *s, hwaddr addr)
             lisa_tlb_flush(s);
         }
         break;
-    case 5: /* SERR: soft error detection */
+    case 5: /* SERR: $E014 ignores soft errors, $E016 reports them */
+        if (!on) {
+            s->soft_error = false;
+        }
+        s->soft_error_mask = !on;
+        lisa_update_irq(s);
         break;
     case 6: /* VTMSK: $E018 disables the retrace interrupt */
         lisa_video_set_vtmsk(s->video, !on);
@@ -586,9 +621,15 @@ static uint64_t lisa_misc_read(void *opaque, hwaddr addr, unsigned size)
         break;
     case 0x1000:    /* $F000: the parity error address */
         v = s->parity_address >> 5;
+        s->bus_timeout = false;
         break;
     case 0x1800:    /* $F800: status */
-        v = lisa_video_status(s->video) | 0x01 | (s->hard_error ? 0 : 0x02);
+        /*
+         * Low bits, active low: soft error, hard error, retrace and bus
+         * timeout (LisaTest's CPUERR reads it in its bus error handler).
+         */
+        v = lisa_video_status(s->video) | (s->soft_error ? 0 : 0x01) |
+            (s->hard_error ? 0 : 0x02) | (s->bus_timeout ? 0 : 0x08);
         break;
     }
     if (size == 1) {
@@ -612,6 +653,8 @@ static void lisa_misc_write(void *opaque, hwaddr addr, uint64_t val,
         lisa_video_set_base(s->video, size == 1 ? val : val >> 8);
         break;
     }
+    /* a write cycle, after the strobe it may have set */
+    lisa_forced_error(s, addr);
 }
 
 static const MemoryRegionOps lisa_misc_ops = {
@@ -666,17 +709,32 @@ static const MemoryRegionOps lisa_unused_ops = {
  * ROM and the Lisa OS (EXISTS_CARD) tell that no card is there.  Writes
  * are ignored.
  */
+/* An empty slot: the access waits for the bus timeout */
 static MemTxResult lisa_slots_read(void *opaque, hwaddr addr, uint64_t *val,
                                    unsigned size, MemTxAttrs attrs)
 {
     *val = size == 1 ? 0xff : 0xffff;
-    return attrs.debug ? MEMTX_OK : MEMTX_ERROR;
+    if (attrs.debug) {
+        return MEMTX_OK;
+    }
+    icount_add_wait(LISA_BUS_TIMEOUT_NS);
+    ((LisaState *)opaque)->bus_timeout = true;
+    return MEMTX_ERROR;
 }
 
+/*
+ * No card answers a write either: the CPU times out and takes a bus error.
+ * LisaTest finds the cards by writing their VIAs' registers.
+ */
 static MemTxResult lisa_slots_write(void *opaque, hwaddr addr, uint64_t val,
                                     unsigned size, MemTxAttrs attrs)
 {
-    return MEMTX_OK;
+    if (attrs.debug) {
+        return MEMTX_OK;
+    }
+    icount_add_wait(LISA_BUS_TIMEOUT_NS);
+    ((LisaState *)opaque)->bus_timeout = true;
+    return MEMTX_ERROR;
 }
 
 static const MemoryRegionOps lisa_slots_ops = {
@@ -838,6 +896,15 @@ static const VIA6522Ports lisa_par_via_ports = {
     .ca2 = lisa_par_via_ca2,
 };
 
+static void lisa_bus_timeout(void *opaque, int n, int level)
+{
+    LisaState *s = opaque;
+
+    if (level) {
+        s->bus_timeout = true;
+    }
+}
+
 static void lisa_fdc_diag(void *opaque, int n, int level)
 {
     LisaState *s = opaque;
@@ -916,17 +983,21 @@ static int lisa_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_lisa = {
     .name = "lisa",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .post_load = lisa_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_2DARRAY(sor, LisaState, 4, 128),
         VMSTATE_UINT16_2DARRAY(slr, LisaState, 4, 128),
         VMSTATE_UINT8(seg_bits, LisaState),
         VMSTATE_BOOL(setup, LisaState),
+        VMSTATE_BOOL(diag1, LisaState),
         VMSTATE_BOOL(diag2, LisaState),
         VMSTATE_BOOL(hard_error, LisaState),
         VMSTATE_BOOL(hard_error_mask, LisaState),
+        VMSTATE_BOOL(soft_error, LisaState),
+        VMSTATE_BOOL(soft_error_mask, LisaState),
+        VMSTATE_BOOL(bus_timeout, LisaState),
         VMSTATE_UINT32(bad_parity, LisaState),
         VMSTATE_UINT32(parity_address, LisaState),
         VMSTATE_BOOL(parity_tracking, LisaState),
@@ -964,9 +1035,13 @@ static void lisa_reset(MachineState *machine, ResetType type)
     }
     s->seg_bits = 0;
     s->setup = true;
+    s->diag1 = false;
     s->diag2 = false;
     s->hard_error = false;
     s->hard_error_mask = true;
+    s->soft_error = false;
+    s->soft_error_mask = true;
+    s->bus_timeout = false;
     s->bad_parity = ~0u;
     s->parity_tracking = false;
     s->open_bus = 0;
@@ -1006,6 +1081,8 @@ static void lisa_init(MachineState *machine)
 
     s->cpu = M68K_CPU(cpu_create(machine->cpu_type));
     m68k_cpu_set_board_mmu(s->cpu, lisa_mmu_translate, s);
+    /* the 68000 waits for the E clock when it reaches the VIAs */
+    icount_enable_wait_states();
     m68k_cpu_set_board_halt(s->cpu, lisa_cpu_halted, s);
     s->nmi_key_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, lisa_nmi_key_end, s);
     vmstate_register(NULL, 0, &vmstate_lisa, s);
@@ -1128,6 +1205,7 @@ static void lisa_init(MachineState *machine)
     qdev_prop_set_uint32(dev, "frequency", lmc->via_hz);
     qdev_prop_set_uint8(dev, "reg-shift", 1);
     qdev_prop_set_bit(dev, "odd-only", true);
+    qdev_prop_set_bit(dev, "e-sync", true);
     object_property_add_child(OBJECT(machine), "kbd-via", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     via6522_set_ports(s->kbd_via, &lisa_kbd_via_ports, s);
@@ -1147,6 +1225,7 @@ static void lisa_init(MachineState *machine)
     qdev_prop_set_uint32(dev, "frequency", lmc->via_hz);
     qdev_prop_set_uint8(dev, "reg-shift", 3);
     qdev_prop_set_bit(dev, "odd-only", true);
+    qdev_prop_set_bit(dev, "e-sync", true);
     object_property_add_child(OBJECT(machine), "par-via", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     via6522_set_ports(s->par_via, &lisa_par_via_ports, s);
@@ -1217,6 +1296,8 @@ static void lisa_init(MachineState *machine)
                                 qemu_allocate_irq(lisa_fdc_fdir, s, 0));
     qdev_connect_gpio_out_named(dev, "diag", 0,
                                 qemu_allocate_irq(lisa_fdc_diag, s, 0));
+    qdev_connect_gpio_out_named(dev, "bus-timeout", 0,
+                                qemu_allocate_irq(lisa_bus_timeout, s, 0));
     memory_region_add_subregion(&s->io_block, 0xc000,
                                 sysbus_mmio_get_region(sbd, 0));
 
