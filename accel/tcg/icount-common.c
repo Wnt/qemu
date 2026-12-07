@@ -46,12 +46,14 @@
  * is TCG-specific, and does not need to be built for other accels.
  */
 static bool icount_sleep = true;
+/* Arbitrarily pick 1MIPS as the minimum allowable speed.  */
+#define MAX_ICOUNT_SHIFT 10
 /*
- * The slowest allowed speed: 2^11 ns per instruction, about 0.5 MIPS, as fast
- * as a 5 MHz 68000 such as the Apple Lisa's, whose ROMs time the hardware
- * with loops of instructions.
+ * A fixed shift may go one lower: 2^11 ns per instruction, about 0.5 MIPS,
+ * as fast as a 5 MHz 68000 such as the Apple Lisa's, whose ROMs time the
+ * hardware with loops of instructions.  shift=auto keeps to 1 MIPS.
  */
-#define MAX_ICOUNT_SHIFT 11
+#define MAX_ICOUNT_FIXED_SHIFT 11
 
 bool icount_align_option;
 
@@ -538,7 +540,7 @@ bool icount_configure(QemuOpts *opts, Error **errp)
 
     if (strcmp(option, "auto") != 0) {
         if (qemu_strtol(option, NULL, 0, &time_shift) < 0
-            || time_shift < 0 || time_shift > MAX_ICOUNT_SHIFT) {
+            || time_shift < 0 || time_shift > MAX_ICOUNT_FIXED_SHIFT) {
             error_setg(errp, "icount: Invalid shift value");
             return false;
         }
