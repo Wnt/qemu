@@ -358,6 +358,10 @@ static void escc_update_intr_regs(ESCCChannelState *s)
         }
         break;
     }
+    if (!a->vector_readback) {
+        b->rregs[R_IVEC] = ivec;
+        return;
+    }
     /*
      * WR2, the vector, is one register for both channels: channel A reads
      * it back as written, channel B with the status in bits 3-1, or 6-4.
@@ -629,9 +633,13 @@ static void escc_mem_write(void *opaque, hwaddr addr,
             }
             break;
         case W_IVEC:
-            s->wregs[W_IVEC] = val;
-            s->otherchn->wregs[W_IVEC] = val;
-            escc_update_intr_regs(s);
+            if (s->vector_readback) {
+                s->wregs[W_IVEC] = val;
+                s->otherchn->wregs[W_IVEC] = val;
+                escc_update_intr_regs(s);
+            } else {
+                s->wregs[s->reg] = val;
+            }
             break;
         case W_INTR:
         case W_SYNC1 ... W_TXBUF:
@@ -1123,6 +1131,8 @@ static void escc_realize(DeviceState *dev, Error **errp)
 
     s->chn[0].disabled = s->disabled;
     s->chn[1].disabled = s->disabled;
+    s->chn[0].vector_readback = s->vector_readback;
+    s->chn[1].vector_readback = s->vector_readback;
 
     memory_region_init_io(&s->mmio, OBJECT(dev), &escc_mem_ops, s, "escc",
                           ESCC_SIZE << s->it_shift);
@@ -1150,6 +1160,11 @@ static const Property escc_properties[] = {
     DEFINE_PROP_UINT32("frequency", ESCCState, frequency,   0),
     DEFINE_PROP_UINT32("it_shift",  ESCCState, it_shift,    0),
     DEFINE_PROP_BOOL("bit_swap",    ESCCState, bit_swap,    false),
+    /*
+     * RR2 as the datasheet has it: channel A reads WR2 back, channel B
+     * carries WR2's other bits.  The Lisa's software needs it.
+     */
+    DEFINE_PROP_BOOL("vector-readback", ESCCState, vector_readback, false),
     DEFINE_PROP_UINT32("disabled",  ESCCState, disabled,    0),
     DEFINE_PROP_UINT32("chnBtype",  ESCCState, chn[0].type, 0),
     DEFINE_PROP_UINT32("chnAtype",  ESCCState, chn[1].type, 0),
