@@ -168,6 +168,17 @@ extern const VMStateDescription vmstate_mips_cpu;
 
 static inline bool cpu_mips_hw_interrupts_enabled(const CPUMIPSState *env)
 {
+    if (env->cpu_model->mmu_type == MMU_TYPE_R3000) {
+        /*
+         * MIPS-I has no EXL/ERL: Status bits 1 and 2 are KUc and IEp,
+         * so only IEc gates interrupts.  A user process still takes an
+         * interrupt as soon as it is enabled.
+         */
+        return (env->CP0_Status & (1 << CP0St_IE)) &&
+            !(env->hflags & MIPS_HFLAG_DM) &&
+            !(env->active_tc.CP0_TCStatus & (1 << CP0TCSt_IXMT));
+    }
+
     return (env->CP0_Status & (1 << CP0St_IE)) &&
         !(env->CP0_Status & (1 << CP0St_EXL)) &&
         !(env->CP0_Status & (1 << CP0St_ERL)) &&
