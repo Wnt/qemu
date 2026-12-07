@@ -546,6 +546,7 @@ const mips_def_t mips_defs[] =
                       ASE_DSP | ASE_DSP_R2 | ASE_DSP_R3,
         .mmu_type = MMU_TYPE_R4000,
     },
+#if !defined(TARGET_MIPS64) && !defined(CONFIG_USER_ONLY)
     {
         /*
          * MIPS R3000A with an R3010A FPU, as used by the original Jazz
@@ -572,6 +573,7 @@ const mips_def_t mips_defs[] =
         .insn_flags = CPU_MIPS32R1,
         .mmu_type = MMU_TYPE_R3000,
     },
+#endif
 #if defined(TARGET_MIPS64)
     {
         .name = "R4000",
