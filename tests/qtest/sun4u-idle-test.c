@@ -52,6 +52,7 @@
 #define RAM_TI          0x860ULL        /* Linux's thread_info: %g6 */
 #define RAM_TI_FLAGS    0x868ULL        /* its flags, TIF_NEED_RESCHED 8 */
 #define RAM_TLB_TYPE    0x870ULL        /* Linux's tlb_type: 1, spitfire */
+#define UNMAPPED        0x4000ULL       /* with the D-MMU on: no mapping */
 
 /* PROM: reset at + 0x20, code at + 0x400, trap table at + 0x8000 */
 #define PROM_BASE_HI    0x1fff0000      /* << 12 = 0x1fff0000000 */
@@ -130,6 +131,7 @@ typedef struct IdleCase {
     bool tick;          /* a tick interrupt every millisecond */
     bool halts;
     bool tl_up;         /* the loop one trap level above its kernel's */
+    bool unmapped;      /* the D-MMU on and the word at an unmapped address */
 } IdleCase;
 
 /* The trap level a kernel idles at: FreeBSD's kernel runs at TL 1 */
@@ -467,12 +469,29 @@ static char *write_prom(int k, const IdleCase *t)
             code[n++] = arm_tick[i];
         }
     }
+    if (t->unmapped) {
+        /*
+         * Page 0 mapped 1:1 for the kernel in a locked D-TLB entry, the
+         * D-MMU on, and the word in the page at UNMAPPED
+         */
+        code[n++] = 0x82102030;                     /* mov 0x30, %g1 */
+        code[n++] = 0xc0f04b00;                     /* stxa %g0, [%g1] 0x58 */
+        code[n++] = 0x84102001;                     /* mov 1, %g2 */
+        code[n++] = 0x8528b03f;                     /* sllx %g2, 63, %g2 */
+        code[n++] = 0x8410a046;                     /* or %g2, 0x46, %g2 */
+        code[n++] = 0xc4f00b80;                     /* stxa %g2, [%g0] 0x5c */
+        code[n++] = 0x86102008;                     /* mov 8, %g3 */
+        code[n++] = 0xc6f008a0;                     /* stxa %g3, [%g0] 0x45 */
+        code[n++] = 0x29000000 | (UNMAPPED >> 10);  /* sethi %hi(..), %l4 */
+        code[n++] = 0xac102001;                     /* mov 1, %l6 */
+    }
     code[n++] = 0x8f902000 | (kernel_tl(k) + t->tl_up); /* wrpr %g0, tl, %tl */
     code[n++] = 0x91902000 | t->pil;                /* wrpr %g0, pil, %pil */
     /* Then %g6 (thread_info) in the normal globals, with PSTATE.AG off */
     code[n++] = 0x8d902000 | t->pstate;             /* wrpr .., %pstate */
     code[n] = bcc_to(BA, CODE + n, LOOP); n++;
     code[n++] = 0x8c102860;                         /*  mov 0x860, %g6 */
+    g_assert_cmpint(n, <=, ARRAY_SIZE(code));
     for (i = 0; i < n; i++) {
         be[CODE + i] = code[i];
     }
@@ -486,6 +505,12 @@ static char *write_prom(int k, const IdleCase *t)
     be[FUNC + 2] = 0xaa056001;                      /*  inc %l5 */
     be[FUNC + 3] = 0x81c3e008;                      /* retl */
     be[FUNC + 4] = 0x90102000;                      /*  mov 0, %o0 */
+    if (t->unmapped) {
+        /* runnable_p: 0 before the idle call, 1 after: no load of the word */
+        be[FUNC + 3] = 0xac1da001;                  /* xor %l6, 1, %l6 */
+        be[FUNC + 4] = 0x81c3e008;                  /* retl */
+        be[FUNC + 5] = 0x90100016;                  /*  mov %l6, %o0 */
+    }
 
     /*
      * Trap tables at TL 0 and TL>0: store the trap type (+ 0x200 at TL>0)
@@ -578,6 +603,44 @@ static void test_idle(const void *data)
     } else {
         g_assert_cmpuint(rounds, >, 0);
     }
+}
+
+/*
+ * NetBSD's loop with ci_want_resched at an address that has no mapping,
+ * and work after each call to cpu_idle(), so that the loop never loads
+ * the word itself. At the call QEMU looks at the word and finds no
+ * mapping: it must leave the loop alone, and leave nothing of its look
+ * behind. The guest takes no D-MMU miss, also not when the CPU next
+ * leaves its loop for something other than an interrupt (a stop).
+ */
+static void test_probe_miss(void)
+{
+    static const IdleCase c = {
+        "probe-miss", "sun4u", 0, PS_PEF_PRIV_IE, 0, false, false, false, true
+    };
+    g_autofree char *prom = write_prom(NETBSD, &c);
+    gint64 end = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND;
+    QTestState *qts = qtest_initf("-machine sun4u -accel tcg -nodefaults "
+                                  "-bios %s", prom);
+    uint64_t rounds;
+    int i;
+
+    while (qtest_readq(qts, RAM_ROUNDS) == 0) {
+        g_assert_cmpint(g_get_monotonic_time(), <, end);
+        g_usleep(1000);
+    }
+    for (i = 0; i < 5; i++) {
+        qtest_qmp_assert_success(qts, "{'execute': 'stop'}");
+        qtest_qmp_eventwait(qts, "STOP");
+        rounds = qtest_readq(qts, RAM_ROUNDS);
+        qtest_qmp_assert_success(qts, "{'execute': 'cont'}");
+        qtest_qmp_eventwait(qts, "RESUME");
+        g_usleep(20 * 1000);
+        g_assert_cmphex(qtest_readq(qts, RAM_TRAP), ==, 0);
+        g_assert_cmpuint(qtest_readq(qts, RAM_ROUNDS), >, rounds);
+    }
+    qtest_quit(qts);
+    unlink(prom);
 }
 
 #ifndef _WIN32
@@ -753,6 +816,7 @@ int main(int argc, char **argv)
 #endif
             }
         }
+        qtest_add_func("sun4u-idle/netbsd/probe-miss", test_probe_miss);
     }
 
     return g_test_run();
