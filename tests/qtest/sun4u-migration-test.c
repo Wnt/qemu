@@ -20,6 +20,7 @@
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "qemu/bswap.h"
 #include "qobject/qdict.h"
 #include "hw/pci/pci_regs.h"
 
@@ -278,11 +279,125 @@ static void test_pci_config(void)
     qtest_quit(dst);
 }
 
+/*
+ * Where the sabre's interrupt request is in a saved machine: 248 bytes
+ * into its section (pci_irq_in, pci_control[16], pci_irq_map[8],
+ * pci_err_irq_map[4] and obio_irq_map[32] come first), after the
+ * section's name, instance and version (2; 1 before the pending inos,
+ * which come after it, were added). With no request outstanding it holds
+ * NO_REQUEST.
+ */
+#define NO_REQUEST      0x41
+#define REQUEST_OFFSET  (8 + 4 * (16 + 8 + 4 + 32))
+
+static uint8_t *find_request(uint8_t *buf, size_t len)
+{
+    static const char name[] = "sabre";
+    const size_t nlen = sizeof(name) - 1;
+    uint8_t *found = NULL;
+    size_t i;
+
+    for (i = 0; i + nlen + 8 + REQUEST_OFFSET + 4 <= len; i++) {
+        uint8_t *data = buf + i + nlen + 8;
+
+        if (!memcmp(buf + i, name, nlen) &&
+            (ldl_be_p(data - 4) == 1 || ldl_be_p(data - 4) == 2) &&
+            ldl_be_p(data + REQUEST_OFFSET) == NO_REQUEST) {
+            g_assert_null(found);
+            found = data + REQUEST_OFFSET;
+        }
+    }
+    g_assert_nonnull(found);
+    return found;
+}
+
+/* Loads the file with the sabre's interrupt request set to request */
+static bool load_request(const char *path, uint32_t request)
+{
+    g_autofree char *uri = g_strdup_printf("file:%s", path);
+    g_autofree char *buf = NULL;
+    QTestState *dst;
+    uint8_t *field;
+    bool loaded = false;
+    gsize len;
+    int i;
+
+    g_assert_true(g_file_get_contents(path, &buf, &len, NULL));
+    field = find_request((uint8_t *)buf, len);
+    stl_be_p(field, request);
+    g_assert_true(g_file_set_contents(path, buf, len, NULL));
+
+    dst = qtest_init("-machine sun4u -nodefaults -incoming defer");
+    qtest_qmp_assert_success(dst, "{'execute': 'migrate-incoming',"
+                             " 'arguments': {'uri': %s,"
+                             " 'exit-on-error': false}}", uri);
+    for (i = 0; i < 3000; i++) {
+        QDict *rsp = qtest_qmp_assert_success_ref(dst,
+                                           "{'execute': 'query-migrate'}");
+        const char *status = qdict_haskey(rsp, "status") ?
+                             qdict_get_str(rsp, "status") : "";
+        bool failed = !strcmp(status, "failed");
+
+        loaded = !strcmp(status, "completed");
+        qobject_unref(rsp);
+        if (loaded || failed) {
+            break;
+        }
+        g_usleep(10 * 1000);
+    }
+    g_assert_cmpint(i, <, 3000);
+    if (loaded) {
+        /* The sabre drives the line of the request it was given */
+        find_sabre(dst);
+        qtest_irq_intercept_out_named(dst, sabre, "ivec-irq");
+        qtest_writel(dst, OBIO_IMR_HDD, IMR_ENABLED);
+        line(dst, INO_HDD, 1);
+        line(dst, INO_HDD, 0);
+        qtest_writel(dst, OBIO_CLR_HDD, 0);
+    }
+    qtest_quit(dst);
+
+    /* back to what find_request() looks for */
+    stl_be_p(field, NO_REQUEST);
+    g_assert_true(g_file_set_contents(path, buf, len, NULL));
+    return loaded;
+}
+
+/*
+ * The interrupt request in a saved machine is an index into the sabre's 64
+ * interrupt lines: a file with any other value, but for the one that says
+ * no request is outstanding, is not loaded.
+ */
+static void test_sabre_bad_request(void)
+{
+    g_autofree char *path = NULL;
+    g_autofree char *uri = NULL;
+    QTestState *src;
+    int fd;
+
+    fd = g_file_open_tmp("sun4u-migration-XXXXXX.mig", &path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    uri = g_strdup_printf("file:%s", path);
+    src = qtest_init("-machine sun4u -nodefaults");
+    migrate_to_file(src, uri);
+    qtest_quit(src);
+
+    g_assert_true(load_request(path, NO_REQUEST));
+    g_assert_true(load_request(path, INO_HDD));
+    g_assert_true(load_request(path, 0x3f));
+    g_assert_false(load_request(path, 0x40));
+    g_assert_false(load_request(path, NO_REQUEST + 1));
+    g_assert_false(load_request(path, 0xffffffff));
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
 
     qtest_add_func("sun4u-migration/sabre", test_sabre);
+    qtest_add_func("sun4u-migration/sabre-bad-request", test_sabre_bad_request);
     qtest_add_func("sun4u-migration/iommu", test_iommu);
     qtest_add_func("sun4u-migration/pci-config", test_pci_config);
 
