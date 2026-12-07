@@ -22,6 +22,8 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/misc/via6522.h"
 #include "migration/vmstate.h"
+#include "exec/icount.h"
+#include "hw/core/cpu.h"
 #include "trace.h"
 
 /* ACR bits */
@@ -661,12 +663,29 @@ static void via_reg_write(VIA6522State *s, int reg, uint8_t val)
     }
 }
 
+/*
+ * A 68000 reaches a 6522 through VPA: the access waits for the next edge
+ * of the E clock, which is the VIA's clock.  A loop that reads a VIA so
+ * runs in whole VIA cycles, as the Lisa's LisaTest measures.
+ */
+static void via_e_sync(VIA6522State *s)
+{
+    /* only the CPU waits: not the monitor, nor a device */
+    if (s->e_sync && current_cpu) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+        icount_add_wait(via_tick_ns(s, via_ticks(s) + 1) - now);
+    }
+}
+
 static uint64_t via6522_read(void *opaque, hwaddr addr, unsigned size)
 {
     VIA6522State *s = opaque;
     uint8_t val;
     int reg;
 
+    /* the even byte has no VIA on it, but the access waits all the same */
+    via_e_sync(s);
     if (s->odd_only && !(addr & 1)) {
         return 0xff;
     }
@@ -683,6 +702,7 @@ static void via6522_write(void *opaque, hwaddr addr, uint64_t val,
     VIA6522State *s = opaque;
     int reg;
 
+    via_e_sync(s);
     if (s->odd_only && !(addr & 1)) {
         return;
     }
@@ -812,6 +832,7 @@ static const Property via6522_properties[] = {
     DEFINE_PROP_UINT32("frequency", VIA6522State, frequency, 500000),
     DEFINE_PROP_UINT8("reg-shift", VIA6522State, reg_shift, 0),
     DEFINE_PROP_BOOL("odd-only", VIA6522State, odd_only, false),
+    DEFINE_PROP_BOOL("e-sync", VIA6522State, e_sync, false),
 };
 
 static void via6522_class_init(ObjectClass *oc, const void *data)

@@ -83,6 +83,7 @@ struct VIA6522State {
     uint32_t frequency;     /* phase 2 clock, Hz */
     uint8_t reg_shift;      /* register n is at n << reg_shift */
     bool odd_only;          /* only odd byte addresses decode */
+    bool e_sync;            /* the CPU waits for the clock's edge */
 
     const VIA6522Ports *ports;
     void *opaque;
