@@ -6364,6 +6364,7 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
     CPUM68KState *env = cpu_env(cpu);
     uint16_t insn;
 
+#ifndef CONFIG_USER_ONLY
     if (dc->g0 && (dc->base.pc_next & 1)) {
         /* A 68000 takes an address error on an odd instruction fetch. */
         update_cc_op(dc);
@@ -6374,6 +6375,7 @@ static void m68k_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
         dc->base.pc_next += 2;
         return;
     }
+#endif
 
     insn = read_im16(env, dc);
     if (dc->g0) {
