@@ -3836,8 +3836,8 @@ static bool get_phys_addr_ext(CPUARMState *env, S1Translate *ptw,
     }
     k = ARM_EXTERNAL_MMU_GET_CLASS(cpu->ext_mmu);
     if (!k->translate(ARM_EXTERNAL_MMU(cpu->ext_mmu), address, access_type,
-                      regime_is_user(ptw->in_mmu_idx), &phys, &prot,
-                      &lg_page_size)) {
+                      regime_is_user(ptw->in_mmu_idx), ptw->in_debug,
+                      &phys, &prot, &lg_page_size)) {
         fi->type = ARMFault_Permission;
         fi->level = 2;
         fi->domain = 0;

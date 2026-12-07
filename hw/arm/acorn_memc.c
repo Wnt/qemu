@@ -244,7 +244,7 @@ static int acorn_memc_page_prot(AcornMEMCState *s, unsigned ppl, bool user)
 }
 
 static bool acorn_memc_translate(ArmExternalMMU *mmu, uint32_t addr,
-                                 MMUAccessType access, bool user,
+                                 MMUAccessType access, bool user, bool debug,
                                  hwaddr *phys, int *prot, int *lg_page_size)
 {
     AcornMEMCState *s = ACORN_MEMC(mmu);
@@ -285,8 +285,11 @@ static bool acorn_memc_translate(ArmExternalMMU *mmu, uint32_t addr,
         }
     }
 
-    /* An access above the logical space unmaps the boot ROM. */
-    if (s->latchrom) {
+    /*
+     * An access above the logical space unmaps the boot ROM; a debugger's
+     * look there does not.
+     */
+    if (s->latchrom && !debug) {
         s->latchrom = false;
         acorn_memc_flush(s);
     }
@@ -371,10 +374,23 @@ static void acorn_memc_realize(DeviceState *dev, Error **errp)
     sysbus_init_irq(sbd, &s->sirq);
 }
 
+/* A saved state is the guest's to shape: keep its indices in range */
+static int acorn_memc_post_load(void *opaque, int version_id)
+{
+    AcornMEMCState *s = opaque;
+
+    if (s->page_shift < 12 || s->page_shift > 15) {
+        return -EINVAL;
+    }
+
+    return 0;
+}
+
 static const VMStateDescription vmstate_acorn_memc = {
     .name = "acorn-memc",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = acorn_memc_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_INT16_ARRAY(pages, AcornMEMCState, ACORN_MEMC_PAGES),
         VMSTATE_UINT8_ARRAY(ppl, AcornMEMCState, ACORN_MEMC_PAGES),

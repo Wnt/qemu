@@ -32,6 +32,8 @@ struct ArmExternalMMUClass {
      * @addr: the address the CPU puts out
      * @access: load, store or instruction fetch
      * @user: the CPU is in user mode
+     * @debug: a debugger's access (gdbstub, the monitor), not the CPU's:
+     *         it must change no state
      * @phys: set to the physical address
      * @prot: set to the PAGE_READ/PAGE_WRITE/PAGE_EXEC rights of the page
      * @lg_page_size: set to log2 of the size of the mapping
@@ -42,8 +44,8 @@ struct ArmExternalMMUClass {
      * mapping changes.
      */
     bool (*translate)(ArmExternalMMU *mmu, uint32_t addr,
-                      MMUAccessType access, bool user, hwaddr *phys,
-                      int *prot, int *lg_page_size);
+                      MMUAccessType access, bool user, bool debug,
+                      hwaddr *phys, int *prot, int *lg_page_size);
 };
 
 #endif
