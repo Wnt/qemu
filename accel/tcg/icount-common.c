@@ -160,6 +160,30 @@ int64_t icount_get(void)
     return icount;
 }
 
+static bool icount_wait_states;
+
+void icount_enable_wait_states(void)
+{
+    icount_wait_states = true;
+}
+
+void icount_add_wait(int64_t ns)
+{
+    if (!icount_wait_states || !icount_enabled() || ns <= 0) {
+        return;
+    }
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
+    qatomic_set(&timers_state.qemu_icount_bias,
+                timers_state.qemu_icount_bias + ns);
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
+    /* the budget was worked out for the time before the wait */
+    if (current_cpu) {
+        cpu_exit(current_cpu);
+    }
+}
+
 int64_t icount_to_ns(int64_t icount)
 {
     return icount << qatomic_read(&timers_state.icount_time_shift);
