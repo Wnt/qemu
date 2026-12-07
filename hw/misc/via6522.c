@@ -229,6 +229,21 @@ static void via_t1_expire(void *opaque)
     int64_t now = via_ticks(s);
     bool pb7_changed = false;
 
+    if ((s->acr & ACR_T1_FREE) && now >= via_t1_next_timeout(s)) {
+        /* many periods late (the host stalled): skip the whole ones */
+        int64_t period = (int64_t)s->t1_latch + 2;
+        int64_t late = (now - via_t1_next_timeout(s)) / period;
+
+        if (late > 1) {
+            late--;
+            s->t1_load = via_t1_next_timeout(s) + 1 + (late - 1) * period;
+            s->t1_start = s->t1_latch;
+            if (late & 1) {
+                s->t1_pb7 = !s->t1_pb7;
+                pb7_changed = true;
+            }
+        }
+    }
     while (now >= via_t1_next_timeout(s)) {
         int64_t timeout = via_t1_next_timeout(s);
 
@@ -740,10 +755,24 @@ static void via6522_init(Object *obj)
     s->ca1 = s->ca2_in = s->cb1 = s->cb2_in = true;
 }
 
+static int via6522_post_load(void *opaque, int version_id)
+{
+    VIA6522State *s = opaque;
+    int64_t now = via_ticks(s);
+
+    /* the timers count from ticks that have been, at most one ahead */
+    if (s->t1_load > now + 1 || s->t2_load > now + 1 ||
+        s->sr_count < 0 || s->sr_count > 8) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_via6522 = {
     .name = "via6522",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = via6522_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(orb, VIA6522State),
         VMSTATE_UINT8(ora, VIA6522State),
