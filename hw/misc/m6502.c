@@ -332,6 +332,8 @@ int m6502_step(M6502 *c)
     int cycles, aaa, mode;
 
     if (c->jammed) {
+        /* stopped until a reset: time still passes */
+        c->cycles += 2;
         return 2;
     }
     if (c->nmi) {
