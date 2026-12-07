@@ -1540,13 +1540,13 @@ void mips_cpu_do_interrupt(CPUState *cs)
         if (r3000) {
             /*
              * MIPS-I refill/general vectors are 0x80000000/0x80000080 with
-             * BEV=0 and 0xBFC00000/0xBFC00180 with BEV=1, unlike MIPS32's
+             * BEV=0 and 0xBFC00100/0xBFC00180 with BEV=1, unlike MIPS32's
              * 0x80000100/0x80000180 and 0xBFC00200/0xBFC00380.
              */
             bool bev = env->CP0_Status & (1 << CP0St_BEV);
-            target_ulong base = bev ? env->exception_base : 0x80000000u;
+            target_ulong base = bev ? env->exception_base : KSEG0_BASE;
 
-            env->active_tc.PC = base + (r3000_refill ? 0 :
+            env->active_tc.PC = base + (r3000_refill ? (bev ? 0x100 : 0) :
                                         (bev ? 0x180 : 0x80));
         }
         set_hflags_for_handler(env);
