@@ -70,6 +70,20 @@ real I/O ROM, with the Twiggy and Sony drives), `hw/block/lisa_profile.c`
   presses the drive's eject button (QEMU answers that the drive is
   locked) and the Lisa throws the disk out; `eject -f` pulls it at once.
 
+### LisaTest
+
+- Apple's LisaTest 3.0 diskette starts on the `lisa2` machine and runs its
+  short test. The memory boards, the I/O board, the diskette drive and the
+  ProFile pass.
+- The CPU board fails one check: the video test counts turns of a
+  five-instruction loop between two vertical retraces, and wants a count
+  within 0.1%. QEMU gives every instruction the same time, not the 68000's
+  cycles, so the count comes out about 25% short.
+- The CPU board's other tests pass. They time the VIAs (the 68000 waits for
+  their E clock), the bus timeout and the clock's alarm.
+- LisaTest writes its error log to the diskette (block 771): the test's file
+  name, then the error and the step.
+
 ## Kits
 
 | Kit (`<name>.tar.lz`) | Guest | Machine | Disk | Starts at |
