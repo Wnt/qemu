@@ -61,6 +61,7 @@ struct PREPPCIState {
     AddressSpace bm_as;
 
     int contiguous_map;
+    bool prep_non_contiguous_io;
 };
 
 #define PCI_IO_BASE_ADDR    0x80000000  /* Physical address on main bus */
@@ -235,10 +236,34 @@ static void raven_io_write(void *opaque, hwaddr addr,
 }
 
 /*
- * PReP Sandalfoot planars also decode an 8 MB non-contiguous I/O window at
- * 0xF0800000, always in the 8 MB mode: guests such as OS/2 for PowerPC
- * reach an ISA port with inb(0xF0800000 + ((port & 0xffe0) << 7) +
- * (port & 0x1f)).
+ * A second window with the Raven's non-contiguous I/O translation, at the
+ * fixed base 0xF0800000 and always in the 8 MB mode, independent of the
+ * GPIO that switches the window at 0x80000000: guests such as the OS/2 for
+ * PowerPC Beta 1 reach an ISA port with inb(0xF0800000 + ((port & 0xffe0)
+ * << 7) + (port & 0x1f)).
+ *
+ * The translation itself is documented hardware behavior: it spreads the
+ * 64 KB ISA I/O space over 8 MB of CPU address space, mapping the first
+ * 32 bytes of every 4 KB page to the matching 32 bytes of ISA I/O, so a
+ * processor can map each I/O device on its own page and protect it with
+ * the page-protection mechanism (IBM patent US5548746, "Non-contiguous
+ * mapping of I/O addresses to use page protection of a process", filed
+ * 1994 for the PowerPC 601 to PCI/ISA bridge; IBM PowerPC 603/604
+ * Reference Design Technical Specification MPRH01TSU-02, section 2.3.1
+ * "Address Mapping for Non-Contiguous I/O").
+ *
+ * The base 0xF0800000 is not in any public datasheet found so far. The
+ * only known user is IBM's own OS/2 for PowerPC Beta 1 kernel, which
+ * hardcodes it in its inb/outb/inl/outl entry points (disassembly of
+ * MACHKERN.PPC, symbol inb at 0xf0107d90: lis 0x8000; addis 0x7080). No
+ * 0xF0800000 constant appears in the planar firmware P12H0456.IMG, and no
+ * other guest needs the window: AIX, Windows NT and Solaris use the Raven
+ * windows at 0x80000000, and the OS/2 PowerPC GA switches to the GPIO
+ * non-contiguous map there instead.
+ *
+ * The window hides PCI memory 0x30800000-0x30FFFFFF, so it is off by
+ * default; the os2beta1 kit turns it on with
+ * -global raven-pcihost.prep-non-contiguous-io=on.
  */
 static uint64_t raven_prep_io_read(void *opaque, hwaddr addr,
                                    unsigned int size)
@@ -347,8 +372,10 @@ static void raven_pcihost_realizefn(DeviceState *d, Error **errp)
                                 &s->pci_io_system);
     memory_region_add_subregion_overlap(address_space_mem, PCI_IO_BASE_ADDR,
                                         &s->pci_io_non_contiguous, 1);
-    memory_region_add_subregion_overlap(address_space_mem, 0xF0800000,
-                                        &s->pci_io_non_contiguous_prep, 1);
+    if (s->prep_non_contiguous_io) {
+        memory_region_add_subregion_overlap(address_space_mem, 0xF0800000,
+                                            &s->pci_io_non_contiguous_prep, 1);
+    }
     memory_region_add_subregion(address_space_mem, 0xc0000000, &s->pci_memory);
     memory_region_add_subregion_overlap(address_space_mem,
                                         PCI_IO_MMIO_ALIAS_BASE_ADDR,
@@ -414,12 +441,18 @@ static void raven_pcihost_reset(DeviceState *d)
     RAVEN_PCI_HOST_BRIDGE(d)->contiguous_map = 0;
 }
 
+static const Property raven_pcihost_props[] = {
+    DEFINE_PROP_BOOL("prep-non-contiguous-io", PREPPCIState,
+                     prep_non_contiguous_io, false),
+};
+
 static void raven_pcihost_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = raven_pcihost_realizefn;
     device_class_set_legacy_reset(dc, raven_pcihost_reset);
+    device_class_set_props(dc, raven_pcihost_props);
     dc->fw_name = "pci";
 }
 
