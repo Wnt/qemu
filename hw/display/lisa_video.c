@@ -324,10 +324,23 @@ static void lisa_video_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->vint);
 }
 
+static int lisa_video_post_load(void *opaque, int version_id)
+{
+    LisaVideoState *s = opaque;
+
+    /* sn_step is a step of this video state ROM's frame */
+    if (s->sn_index < 0 || s->sn_index > 112 || s->sn_step >= s->nsteps) {
+        return -EINVAL;
+    }
+    s->invalidate = true;
+    return 0;
+}
+
 static const VMStateDescription vmstate_lisa_video = {
     .name = "lisa-video",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = lisa_video_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(base, LisaVideoState),
         VMSTATE_BOOL(vint_raw, LisaVideoState),

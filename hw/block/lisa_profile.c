@@ -543,10 +543,27 @@ static void lisa_profile_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(obj), &s->bsy, "bsy", 1);
 }
 
+static int lisa_profile_post_load(void *opaque, int version_id)
+{
+    LisaProfileState *s = opaque;
+
+    /* a block taken goes to buf[4 + pos], a block given comes from buf[pos] */
+    if (s->state < P_IDLE || s->state > P_WDONE ||
+        s->next_state < P_IDLE || s->next_state > P_WDONE ||
+        s->ncommand < 0 || s->ncommand > sizeof(s->command) ||
+        s->len < 0 || s->len > sizeof(s->buf) ||
+        (s->state == P_RECEIVE && s->len > PROFILE_BLOCK) ||
+        s->pos < 0 || s->pos > s->len) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_lisa_profile = {
     .name = "lisa-profile",
     .version_id = 2,
     .minimum_version_id = 2,
+    .post_load = lisa_profile_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_INT32(state, LisaProfileState),
         VMSTATE_BOOL(busy, LisaProfileState),
