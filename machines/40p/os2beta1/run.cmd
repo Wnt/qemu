@@ -13,7 +13,7 @@ for %%f in (fw\P12H0456.IMG nvram.bin hd0.img cd-nb.iso) do (
 start "" /min powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File os2beta1-com1.ps1
 bin\windows-x86_64\qemu-system-ppc.exe ^
  -name "OS/2 PPC BETA1 40P 601" ^
- -M 40p -cpu 601 -m 128 ^
+ -M 40p,vga-bar=on -cpu 601 -m 128 ^
  -bios fw\P12H0456.IMG ^
  -drive file=nvram.bin,if=none,id=nvram,format=raw -global isa-m48t59.drive=nvram ^
  -global mc146818rtc.base_year=1900 ^
