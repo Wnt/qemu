@@ -523,10 +523,22 @@ static char *sabre_ofw_unit_address(const SysBusDevice *dev)
  * interrupt from the on-board devices, the serial console among them,
  * reached the CPU.
  */
+static int sabre_post_load(void *opaque, int version_id)
+{
+    SabreState *s = opaque;
+
+    /* irq_request is an index into ivec_irqs[] */
+    if (s->irq_request >= MAX_IVEC && s->irq_request != NO_IRQ_REQUEST) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_sabre = {
     .name = "sabre",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = sabre_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT64(pci_irq_in, SabreState),
         VMSTATE_UINT32_ARRAY(pci_control, SabreState, 16),
