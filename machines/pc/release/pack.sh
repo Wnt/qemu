@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Pack a PC kit: the disks and firmware from VMDIR, run.sh, run.cmd and
 # README.txt from ../GUEST, the binaries from BINDIR
-# usage: pack.sh nt31|nt351|nt40|aix13|aix13tcf|dellunix|dgux|sinixz|unixware10|xenix234|ix20 VMDIR BINDIR OUT.tar.lz
+# usage: pack.sh nt31|nt351|nt40|aix13|aix13tcf|dellunix|dgux|sinixz|unixware10|xenix234|ix20|isc22|isc30 VMDIR BINDIR OUT.tar.lz
 #   VMDIR   holds disk/DISK.qcow2 for each disk of the guest (GUEST.qcow2;
 #           aix13tcf: site1.qcow2 and site2.qcow2) and fw/928-n9.bin, for
 #           nt351 also fw/bios-nt351.bin (dellunix: fw/s3t64vp.bin only, the
 #           S3 Trio64V+ video BIOS; nt31: fw/bios-nt31.bin too; nt40: no fw/;
 #           dgux: fw/NCR307-810.BIN only, and the DG/UX install CD's .iso;
-#           sinixz: fw/aha1540b320_330.bin only; unixware10, xenix234 and
-#           ix20: no fw/); it is only read
+#           sinixz: fw/aha1540b320_330.bin only; unixware10, xenix234, ix20,
+#           isc22 and isc30: no fw/); it is only read
 #   BINDIR  STAGE/i386 of ../../release/stage.sh
 # nt31 makes nt31x86-lemu, nt351 nt351x86-lemu, nt40 nt40x86-lemu, aix13 makes aix13ps2-lemu (AIX PS/2 1.3),
 # aix13tcf makes aix13ps2-tcf-lemu (two AIX PS/2 1.3 VMs as a TCF cluster),
@@ -18,9 +18,11 @@
 # sinixz makes sinixz542-lemu (SINIX-Z 5.42 B20),
 # unixware10 makes unixware10x86-lemu (UnixWare 1.0 Personal Edition),
 # xenix234 makes xenix234x86-lemu (SCO XENIX System V 386 2.3.4, isapc),
-# ix20 makes 386ix20x86-lemu (INTERACTIVE 386/ix 2.0, isapc).
+# ix20 makes 386ix20x86-lemu (INTERACTIVE 386/ix 2.0, isapc),
+# isc22 makes isc22x86-lemu (INTERACTIVE UNIX 2.2, isapc),
+# isc30 makes isc30x86-lemu (INTERACTIVE UNIX 3.0, isapc).
 set -e
-[ $# -eq 4 ] || { echo "usage: $0 nt31|nt351|nt40|aix13|aix13tcf|dellunix|dgux|sinixz|unixware10|xenix234|ix20 VMDIR BINDIR OUT.tar.lz" >&2; exit 1; }
+[ $# -eq 4 ] || { echo "usage: $0 nt31|nt351|nt40|aix13|aix13tcf|dellunix|dgux|sinixz|unixware10|xenix234|ix20|isc22|isc30 VMDIR BINDIR OUT.tar.lz" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../../.." && pwd)
 g=$1 vm=$2 bin=$3 files=
@@ -41,6 +43,9 @@ unixware10) k=unixware10x86-lemu disks=unixware10 fw= roms="bios-256k.bin vgabio
 # isapc loads bios.bin; its ISA VGAs load vgabios-cirrus.bin and vgabios.bin
 xenix234) k=xenix234x86-lemu disks=xenix234 fw= roms="bios.bin vgabios-cirrus.bin vgabios.bin" ;;
 ix20) k=386ix20x86-lemu disks=ix20 fw= roms="bios.bin vgabios.bin" ;;
+# et3000 loads vgabios.bin; laserview and wd8003 have no ROM
+isc22) k=isc22x86-lemu disks=isc22 fw= roms="bios.bin vgabios.bin" ;;
+isc30) k=isc30x86-lemu disks=isc30 fw= roms="bios.bin vgabios.bin" ;;
 *) echo "$0: no guest $g" >&2; exit 1 ;;
 esac
 [ -f "$here/../$g/run.sh" ] || { echo "$0: no guest $g in $here/.." >&2; exit 1; }
@@ -48,13 +53,14 @@ for f in $(for x in $disks; do echo disk/$x.qcow2; done) \
          $(for x in $fw; do echo fw/$x; done) $files; do
     [ -f "$vm/$f" ] || { echo "$0: no $vm/$f" >&2; exit 1; }
 done
-plats="macos-arm64 linux-x86_64 linux-aarch64 windows-x86_64"
+plats="macos-arm64 macos-x86_64 linux-x86_64 linux-aarch64 windows-x86_64 windows-arm64"
 for p in $plats; do
     [ -d "$bin/$p" ] || { echo "$0: no $bin/$p" >&2; exit 1; }
 done
 out=$(cd "$(dirname "$4")" && pwd)/$(basename "$4")
 # the macOS binaries must be signed with the Developer ID and notarized
 sh "$here/../../release/sign-mac.sh" -c "$bin/macos-arm64"
+sh "$here/../../release/sign-mac.sh" -c "$bin/macos-x86_64"
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 r=$t/$k
@@ -82,6 +88,7 @@ done
 for x in kvmvapic.bin $roms; do
     cp "$top/pc-bios/$x" "$r/bin/share/qemu/"
     cp "$top/pc-bios/$x" "$r/bin/windows-x86_64/share/"
+    cp "$top/pc-bios/$x" "$r/bin/windows-arm64/share/"
 done
 
 COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --uid 0 --gid 0 \

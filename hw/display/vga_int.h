@@ -75,6 +75,7 @@ typedef struct VGACommonState {
     bool cga_crtc; /* property: keep CR0-9, scale CGA cursor shapes */
     uint32_t vbe_size;
     uint32_t vbe_size_mask;
+    uint32_t plane_addr_mask; /* displayed planar and 256-colour data */
     uint32_t latch;
     bool has_chain4_alias;
     MemoryRegion chain4_alias;

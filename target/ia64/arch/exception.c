@@ -749,6 +749,19 @@ static bool ia64_external_interrupt_enabled(CPUIA64State *env)
         return false;
     }
 
+    if (!nmi_pending && (env->psr & IA64_PSR_IC) &&
+        env->exception_state.psr_ic_inflight) {
+        /*
+         * PSR.ic was just set and is not serialized yet.  An interruption
+         * now would set ISR.ni, and HP-UX 11.31 panics on it ("Nested
+         * interruption"): its kai_itc_d does "ssm psr.i|psr.ic", a branch
+         * and then srlz.d.  Hold external interrupts until the srlz, rfi or
+         * interruption that clears psr_ic_inflight; srlz exits to the main
+         * loop, so the interrupt is taken right after it.
+         */
+        return false;
+    }
+
     if ((env->psr & IA64_PSR_IS) && !nmi_pending) {
         uint32_t eflags = cpu_compute_eflags(&env->ia32);
         bool virtual_if = !(env->ar_cflg & (1ULL << 7)) || (eflags & IF_MASK);

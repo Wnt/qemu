@@ -1,7 +1,7 @@
 IBM AIX PS/2 1.3 (PTF 0024) as a 2-site TCF cluster: two QEMU PCs (each 486, 16 MB, i440FX, S3 86C928 with 1 MB)
 
 TCF (Transparent Computing Facility, from Locus Computing) makes several AIX PS/2 machines one system: one file tree and one process space. AIX PS/2 1.3 has it in its kernel, turned off. Here it is on. IBM's TCF commands (clusterstart and the like) were a separate product that seems lost, so the kit has stand-ins.
-Run ./run.sh (macOS 26+ arm64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64). It starts both VMs, each in its own window: site 1 is aixps2 (10.0.2.15), site 2 is aixps2b (10.0.2.16). The terminal holds site 1's QEMU monitor.
+Run ./run.sh (macOS 26+ arm64 or 13+ x86_64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64 or arm64). It starts both VMs, each in its own window: site 1 is aixps2 (10.0.2.15), site 2 is aixps2b (10.0.2.16). The terminal holds site 1's QEMU monitor.
 Both boot to an X11 login box (xdm) and join the cluster. Log in as root, no password: type root, then press Enter at Password:. telnet localhost 2301 reaches site 1, 2302 site 2. rsh to localhost port 51401 (site 1) or 51402 (site 2) runs commands as root.
 Try it in the AIX Shell window on site 1:
   sites                  lists the sites that are up: 1 aixps2 and 2 aixps2b
@@ -23,5 +23,5 @@ Mouse: QEMU grabs it when you click in a window; Ctrl-Alt-G lets it go.
 To stop: run shutdown -h now on site 2, then on site 1, and wait for "910-772 System halted" in each window. Then type quit in site 1's monitor and close site 2's window.
 macOS: if the binary is blocked, run xattr -cr . in this folder.
 
-AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-i386" -mcp-bridge (on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screens and use the keyboards, mice and serial ports of the running VMs. See MCP.md in the QEMU source.
+AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-i386" -mcp-bridge (on an Intel Mac bin/macos-x86_64, on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screens and use the keyboards, mice and serial ports of the running VMs. See MCP.md in the QEMU source.
 QEMU source: https://github.com/tenox7/lemu branch master (GPLv2, see bin/COPYING). qemu-system-i386 --version names the commit.

@@ -64,6 +64,15 @@ config S3_928
     depends on ISA_BUS
     select VGA
 
+config ET3000
+    bool
+    depends on ISA_BUS
+    select VGA
+
+config LASERVIEW
+    bool
+    depends on ISA_BUS
+
 config VGA_MMIO
     bool
     select VGA

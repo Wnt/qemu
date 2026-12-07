@@ -6,6 +6,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 vm=$1 bin=$2 out=$3
 # the macOS binaries must be signed with the Developer ID and notarized
 sh "$here/../../release/sign-mac.sh" -c "$bin/macos-arm64"
+sh "$here/../../release/sign-mac.sh" -c "$bin/macos-x86_64"
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 r=$t/aix325rs6000-lemu
@@ -19,7 +20,7 @@ sed 's/$/\r/' "$here/../aix325/run.cmd" > "$r/run.cmd"
 cp "$here/../../../COPYING" "$here/../../../COPYING.LIB" "$r/bin/"
 find "$here/../../../pc-bios/keymaps" -type f ! -name meson.build \
     -exec cp {} "$r/bin/share/qemu/keymaps/" \;
-for p in macos-arm64 linux-x86_64 linux-aarch64 windows-x86_64; do
+for p in macos-arm64 macos-x86_64 linux-x86_64 linux-aarch64 windows-x86_64 windows-arm64; do
     cp -a "$bin/$p" "$r/bin/"
 done
 chmod 644 "$r/aix325.qcow2" "$r/nvram.bin" "$r"/fw/*

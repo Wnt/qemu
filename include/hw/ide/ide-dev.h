@@ -68,6 +68,7 @@ struct IDEState {
     char drive_model_str[41];
     bool win2k_install_hack;
     bool cmd_during_drq;        /* a write while DRQ ends a PIO transfer */
+    uint32_t cmd_delay_us;      /* non-data commands end this long after */
     bool ua_reported;           /* the pending unit attention was reported */
     bool no_udma;               /* a drive from before Ultra DMA */
     uint32_t *track_starts;     /* CD tracks, from the tracks property */
@@ -121,6 +122,9 @@ struct IDEState {
     int64_t cd_last_lba;       /* last sector read, for READ SUB-CHANNEL */
     int atapi_dma; /* true if dma is requested for the packet cmd */
     QEMUTimer *atapi_complete_timer;
+    QEMUTimer *cmd_delay_timer; /* ends a non-data command, cmd-delay-us */
+    int64_t cmd_delay_expire;   /* its expiry, for migration */
+    uint8_t delayed_cmd;        /* the command it ends */
     BlockAcctCookie acct;
     BlockAIOCB *pio_aiocb;
     QEMUIOVector qiov;
@@ -183,6 +187,7 @@ struct IDEDevice {
     uint16_t rotation_rate;
     bool win2k_install_hack;
     bool cmd_during_drq;
+    uint32_t cmd_delay_us;
     char *tracks;
     bool udma;
 };

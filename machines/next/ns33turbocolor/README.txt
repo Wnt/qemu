@@ -1,6 +1,6 @@
 NeXTSTEP 3.3 on a NeXTstation Turbo Color (68040 at 33 MHz, 32 MB, 1120x832 screen with 4096 colours, SCSI disk, floppy, Ethernet, DSP56001, ADB keyboard and mouse)
 
-Run ./run.sh (macOS 26+ arm64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64).
+Run ./run.sh (macOS 26+ arm64 or 13+ x86_64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64 or arm64).
 The machine starts from NeXT's ROM (3.3 v74, Rev_3.3_v74.bin), which boots the disk; within two minutes the login window comes up. Log in as root, no password.
 Shells: Terminal in /NextApps. telnet localhost 32333 reaches the guest, but it refuses root over telnet: make a user with UserManager in /NextAdmin first.
 Click in the QEMU window to grab the mouse; Ctrl-Alt-G (Ctrl-Option-G on a Mac) lets it go. The NeXT pointer speeds up a lot with fast moves.
@@ -13,5 +13,5 @@ Shut down: Log Out in the Workspace menu, then Power at the login window and Tur
 nvram.bin holds the NVRAM: the boot command, the Ethernet address, volume and brightness.
 macOS: if the binary is blocked, run xattr -cr . in this folder.
 
-AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-m68k" -mcp-bridge (on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
+AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-m68k" -mcp-bridge (on an Intel Mac bin/macos-x86_64, on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
 QEMU source: https://github.com/tenox7/lemu branch master (GPLv2, see bin/COPYING). qemu-system-m68k --version names the commit.

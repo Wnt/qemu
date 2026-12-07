@@ -1,6 +1,10 @@
 @echo off
 cd /d "%~dp0"
-bin\windows-x86_64\qemu-system-ppc.exe ^
+rem the QEMU for x64 or ARM64 Windows
+set arch=x86_64
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set arch=arm64
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" set arch=arm64
+bin\windows-%arch%\qemu-system-ppc.exe ^
  -name "AIX 5.1 POWERPC 40P" ^
  -M 40p,panel=on -m 128 ^
  -bios fw/P12H0456.IMG ^

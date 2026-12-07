@@ -1,6 +1,10 @@
 @echo off
 cd /d "%~dp0"
-bin\windows-x86_64\qemu-system-ppc64.exe ^
+rem the QEMU for x64 or ARM64 Windows
+set arch=x86_64
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set arch=arm64
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" set arch=arm64
+bin\windows-%arch%\qemu-system-ppc64.exe ^
  -name "AIX 7.2 POWER PSERIES" ^
  -M pseries,ic-mode=xics -cpu POWER8 -m 8G ^
  -serial mon:stdio ^

@@ -1,8 +1,12 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+rem the QEMU for x64 or ARM64 Windows
+set arch=x86_64
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set arch=arm64
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" set arch=arm64
 if not defined VGA set VGA=cirrus
-bin\windows-x86_64\qemu-system-i386.exe ^
+bin\windows-%arch%\qemu-system-i386.exe ^
  -name "SCO XENIX 386 2.3.4 486 PC" ^
  -M isapc,fd-bootchk=off -cpu 486 -m 16 ^
  -rtc base=localtime ^

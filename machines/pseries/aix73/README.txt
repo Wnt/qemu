@@ -1,6 +1,6 @@
 AIX 7.3 (7300-03-00) on QEMU's pSeries (POWER9 logical partition, 4 CPUs in 2 NUMA nodes, virtual SCSI disk)
 
-Run ./run.sh (macOS 26+ arm64, Linux x86_64/aarch64 with glibc 2.34+) or run.cmd (Windows 10+ x64).
+Run ./run.sh (macOS 26+ arm64 or 13+ x86_64, Linux x86_64/aarch64 with glibc 2.34+) or run.cmd (Windows 10+ x64 or arm64).
 AIX runs on the serial console in the terminal, which also holds the QEMU monitor: Ctrl-A c switches between them, Ctrl-A x quits.
 Log in as root (no password) at the console login prompt, telnet localhost 7323 or rsh localhost port 7314. ssh localhost -p 7322 works once root has a password.
 The VM has 8 GB of memory. AIX takes about 3 minutes to boot.
@@ -15,5 +15,5 @@ The time zone is US Pacific (PST8PDT). Change it with chtz, then reboot.
 Run shutdown -F: QEMU quits when AIX has halted.
 macOS: if the binary is blocked, run xattr -cr . in this folder.
 
-AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-ppc64" -mcp-bridge (on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
+AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-ppc64" -mcp-bridge (on an Intel Mac bin/macos-x86_64, on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
 QEMU source: https://github.com/tenox7/lemu branch master (GPLv2, see bin/COPYING). qemu-system-ppc64 --version names the commit.

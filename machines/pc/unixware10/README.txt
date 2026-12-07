@@ -1,6 +1,6 @@
 UnixWare 1.0 Personal Edition (Univel, 1992: UNIX System V Release 4.2) on QEMU's PC (Pentium, 32 MB, i440FX, IDE disk, VGA (Bochs VBE), PS/2 mouse, WD8003E Ethernet)
 
-Run ./run.sh (macOS 26+ arm64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64).
+Run ./run.sh (macOS 26+ arm64 or 13+ x86_64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64 or arm64).
 UnixWare boots to the graphical login of the UnixWare Desktop. Log in as root, password root, or as user, password user: type the Login ID, press Enter, type the password, press Enter.
 X: 1280x1024 with 256 colours. UnixWare 1.0 has no driver for QEMU's VGA: the one in this disk was made from UnixWare's ET4000 driver, with code for the Bochs VBE registers. The files are /usr/X/lib/libv256i.so.1 and /usr/X/lib/libvga256.so (the originals are *.orig), set in /usr/X/defaults/Xwinconfig.
 The disk is the 86Box install of 2020 (UnixWare10-86Box.rar: PE with TCP/IP, bash and gzip), with more added in 2026:
@@ -19,5 +19,5 @@ QEMU halts the CPU while UnixWare is idle, so an idle VM uses about 1% of a host
 Shut down as root (in a Terminal, or telnet then su -) with cd /; shutdown -y -g0 -i0. Quit QEMU when the screen says "The system is down", or, if the desktop stays on the screen, when it stops changing. The Shutdown icon on the desktop only ends the desktop session: the system stays up, without the graphical login.
 macOS: if the binary is blocked, run xattr -cr . in this folder.
 
-AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-i386" -mcp-bridge (on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
+AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-i386" -mcp-bridge (on an Intel Mac bin/macos-x86_64, on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
 QEMU source: https://github.com/tenox7/lemu branch master (GPLv2, see bin/COPYING). qemu-system-i386 --version names the commit. LEMU changed for this kit: cmd-during-drq on the IDE disk. The UnixWare 1.0 IDE driver sends IDENTIFY, never reads its data, then sends the next command; QEMU ignored that command, and the boot stopped with "Disk Driver Request Timed Out". LEMU also has the WD8003E card.

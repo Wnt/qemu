@@ -3,7 +3,8 @@
 <!-- Copyright (c) 2026 Natalia Portillo <claunia@claunia.com> -->
 
 These scripts build QEMU once for all the kits: the eleven binaries the
-kits use, for macOS, Linux and Windows. Each machine's own `release/`
+kits use, for macOS, Linux and Windows, each on x86-64 and on ARM64.
+Each machine's own `release/`
 folder then packs its kits from that one build. Without them, each of
 the five release folders builds its own QEMU, so a full set of kits
 compiles the same code 15 times, with slightly different features.
@@ -28,8 +29,9 @@ compiles the same code 15 times, with slightly different features.
 | qemu-system-ia64 | hpux11v3rx2660, vms84rx2660, w2k3ia64, w2k8ia64, aix51i2000 | `../ia64/release/mkrelease.sh` |
 | qemu-system-arm | ar120a420, ro200a3000, riscix121r140, riscix121a540, ro310a5000, ro350rpc600, ro360rpc700, ro371rpcsa | `../acorn/release/mkrelease.sh` |
 
-Run them on an Apple Silicon Mac with Homebrew and Docker. The Linux and
-Windows builds run in Docker.
+Run them on an Apple Silicon Mac with Homebrew, Rosetta and Docker. The
+Linux and Windows builds run in Docker. The Intel Mac build is
+cross-built on the Mac itself.
 
 ## Build
 
@@ -39,28 +41,42 @@ commit.
 
     sh buildall.sh ../.. OUT
 
-- It runs four builds at once: `build-mac.sh`, `build-linux.sh amd64`,
-  `build-linux.sh arm64` and `build-windows.sh`. Each can also run alone.
+- It runs six builds at once: `build-mac.sh`, `build-linux.sh` and
+  `build-windows.sh`, each with `arm64` and with `amd64`. Each can also
+  run alone, e.g. `sh build-windows.sh arm64 ../.. OUT`.
 - Each first runs `get-libaaruformat.sh`, which fetches libaaruformat
   (AaruFormat images) into `subprojects/libaaruformat` at the commit
   `subprojects/libaaruformat.wrap` pins, with its submodules. The Docker
   builds fetch nothing. A checkout already there must be at that commit,
   or the build stops: remove it and run again.
-- The binaries and their libraries land in `OUT/macos-arm64`,
-  `OUT/linux-x86_64`, `OUT/linux-aarch64` and `OUT/windows-x86_64`.
-- `OUT/rc` must show exit code 0 for all four. The logs are in
-  `OUT/*.log`.
+- The binaries and their libraries land in the platform folders
+  `OUT/macos-arm64`, `OUT/macos-x86_64`, `OUT/linux-x86_64`,
+  `OUT/linux-aarch64`, `OUT/windows-x86_64` and `OUT/windows-arm64`.
+- `OUT/rc` must show exit code 0 for all six. Each build's log is
+  `OUT/<platform>.log`.
+- macOS arm64 links Homebrew's libraries. Homebrew on Apple Silicon has
+  no x86_64 ones, so for macOS x86_64 `build-deps-mac.sh` builds glib,
+  pixman, libslirp, SDL3 and sdl2-compat from source (Homebrew's
+  versions, checked by sha256) for macOS 13 and up. It keeps them in
+  `~/Library/Caches/lemu-release/macos-x86_64` (or `$LEMU_DEPS`) and
+  builds them again only when the script changes (about 5 min).
+- Windows arm64 is built with the llvm-mingw toolchain (pinned by
+  sha256) and the libraries of MSYS2's CLANGARM64 environment: the
+  newest packages, checked against the sha256 in MSYS2's package list.
+  `OUT/windows-arm64-packages.log` names them. Windows x64 uses
+  Fedora's MinGW packages.
 - Each binary has every feature that any of the five machine builds had,
   and the RDP server (`-rdp`, see `ui/rdp/README.md`).
   qemu-system-hppa, qemu-system-i386, qemu-system-sparc,
   qemu-system-m68k, qemu-system-ia64 and qemu-system-arm get the same set.
 - `build-mac.sh` prints the oldest macOS the binaries run on
-  (`needs macOS ...`). The kit READMEs must say the same.
+  (`needs macOS ... (arm64)`, `needs macOS ... (x86_64)`). The kit
+  READMEs must say the same.
 
 ## Sign (macOS)
 
-`build-mac.sh` signs the binaries and libraries in `OUT/macos-arm64` with
-the Developer ID and has Apple notarize them (`sign-mac.sh`), so macOS
+`build-mac.sh` signs the binaries and libraries in `OUT/macos-arm64` and
+`OUT/macos-x86_64` with the Developer ID and has Apple notarize them (`sign-mac.sh`), so macOS
 runs a downloaded kit without asking. It needs the network, and Apple
 takes a few minutes.
 
@@ -68,12 +84,14 @@ takes a few minutes.
   it in. Git ignores `.env`, and the Linux and Windows builds leave it
   out of their copy of the tree. The key and the notary password stay in
   the keychain.
-- `OUT/mac.log` must show `notarize: Accepted` and `check mac: OK`.
-- The pack scripts run `sign-mac.sh -c` on the macOS binaries first, and
+- `OUT/macos-arm64.log` and `OUT/macos-x86_64.log` must each show
+  `notarize: Accepted` and `check mac: OK`.
+- The pack scripts run `sign-mac.sh -c` on both macOS folders first, and
   stop if they are not signed and notarized.
 - To sign binaries from an older build or an unpacked kit (no rebuild):
-  `sh sign-mac.sh DIR`, where DIR is `OUT/macos-arm64` or the kit's
-  `bin/macos-arm64` (the MIPS kits: `qemu/macos-arm64`). Then pack.
+  `sh sign-mac.sh DIR`, where DIR is `OUT/macos-arm64`, `OUT/macos-x86_64`
+  or the same folder in a kit's `bin/` (the MIPS kits: `qemu/`). Then
+  pack.
 - `SIGN=adhoc` signs ad hoc, as before, for a build that never goes into
   a kit. The pack scripts refuse those binaries.
 - A downloaded kit's binaries cannot carry their ticket (only apps,
@@ -84,28 +102,31 @@ takes a few minutes.
 ## Feature check
 
 `features.sh`, the same as in `rm200/release` and `jensen/release`, lists
-what each binary has in `OUT/macos-*.features` and
-`OUT/linux-*.features`.
+what each binary has in `OUT/<platform>-<binary>.features`, e.g.
+`OUT/macos-x86_64-qemu-system-ppc.features`. The macOS x86_64 lists come
+from Rosetta. Check both macOS lists against the macOS baseline.
 
 - MIPS and Alpha: run the machine's `check.sh` on each list, for example
-  `sh ../rm200/release/check.sh macos qemu-system-mips64el OUT/macos-qemu-system-mips64el.features`.
-- NeXT: `sh ../next/release/check.sh macos OUT/macos-qemu-system-m68k.features`
+  `sh ../rm200/release/check.sh macos qemu-system-mips64el OUT/macos-arm64-qemu-system-mips64el.features`.
+- NeXT: `sh ../next/release/check.sh macos OUT/macos-arm64-qemu-system-m68k.features`
   (and `linux` with the Linux lists) checks what the NeXT kits need.
-- BeBox: `sh ../bebox/release/check.sh macos OUT/macos-qemu-system-ppc.features`
+- BeBox: `sh ../bebox/release/check.sh macos OUT/macos-arm64-qemu-system-ppc.features`
   (and `linux` with the Linux lists) checks what the BeBox kits need.
 - The other PowerPC kits have no saved lists yet. Run `features.sh` on
   the binaries of the last kits and compare: `comm -23 OLD NEW` must
   print nothing.
-- The Windows build is not run. `build-windows.sh` checks the configure
-  summary and the git id instead.
+- The Windows builds are not run. `build-windows.sh` checks the
+  configure summary, the git id, and that every DLL it leaves out comes
+  with Windows.
 
 ## Stage and pack
 
     sh stage.sh OUT STAGE
 
 `stage.sh` makes `STAGE` new. `STAGE/i386`, `STAGE/ppc`, `STAGE/ppc64`, `STAGE/alpha`,
-`STAGE/hppa`, `STAGE/sparc`, `STAGE/m68k`, `STAGE/ia64` and `STAGE/arm` each hold only their own binary. `STAGE/mips` has the
-folder names that `rm200/release/pack.sh` wants. Give the pack scripts
+`STAGE/hppa`, `STAGE/sparc`, `STAGE/m68k`, `STAGE/ia64` and `STAGE/arm` each hold only their own binary, in the six
+platform folders. `STAGE/mips` links to the six platform folders of
+`OUT`. Give the pack scripts
 these folders in place of their own build, for example:
 
     sh ../40p/release/mkrelease.sh nt VMDIR STAGE/ppc nt40powerpc-lemu.tar.lz
@@ -139,7 +160,6 @@ these folders in place of their own build, for example:
     sh ../q800/release/mkrelease.sh aux311 VMDIR STAGE/m68k aux311q800-lemu.tar.lz
     sh ../next/release/mkrelease.sh ns33station VMDIR STAGE/m68k ns33station-lemu.tar.lz
     sh ../ia64/release/mkrelease.sh hpux1131 VMDIR STAGE/ia64 hpux11v3rx2660-lemu.tar.lz
-    sh ../acorn/release/mkrelease.sh ro200a3000 MEDIADIR STAGE/arm ro200a3000-lemu.tar.lz
 
 - `VMDIR`, `SRCDIR` and `KITDIR` hold the guest files: disk, NVRAM and
   firmware. See each machine's notes.
@@ -151,8 +171,11 @@ these folders in place of their own build, for example:
 
 - Boot each kit on the Mac. Move the mouse, click something, check that
   the monitor answers, and look at every screen, not only the main one.
-- Linux: `../rm200/release/ltest.sh`, `../jensen/release/ltest.sh` and,
-  for the PowerPC, HP-UX, SunOS and A/UX kits,
-  `ltest-ppc.sh amd64|arm64 KITCOPY BINARY`. Use
+- macOS x86_64: Rosetta runs it on the same Mac. `arch -x86_64 /bin/sh
+  run.sh` makes run.sh pick `bin/macos-x86_64`. A boot to the login is
+  enough.
+- Linux: `../rm200/release/ltest.sh amd64|arm64 IMAGE KITCOPY`,
+  `../jensen/release/ltest.sh` and, for the PowerPC, HP-UX, SunOS and
+  A/UX kits, `ltest-ppc.sh amd64|arm64 KITCOPY BINARY`. Use
   copies of the unpacked kits: a boot writes to the disk.
-- The Windows build is not run.
+- The Windows builds are not run.

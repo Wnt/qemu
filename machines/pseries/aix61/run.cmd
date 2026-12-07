@@ -1,9 +1,13 @@
 @echo off
 cd /d "%~dp0"
+rem the QEMU for x64 or ARM64 Windows
+set arch=x86_64
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set arch=arm64
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" set arch=arm64
 rem SLOF runs nvramrc at every boot; it evaluates the device-tree fixes for AIX
 rem in aixrc1, the PCI graphics and USB fixes in aixrc2 and the ES1000 display
 rem driver for the firmware in aixrc3 and aixrc4 (see run.sh).
-bin\windows-x86_64\qemu-system-ppc64.exe ^
+bin\windows-%arch%\qemu-system-ppc64.exe ^
  -name "AIX 6.1 POWER PSERIES" ^
  -M pseries,panel=on,ic-mode=xics,usb=off,max-cpu-compat=power6,cap-hpt-max-page-size=16M ^
  -cpu power7_v2.3 -smp 1 -m 2G ^

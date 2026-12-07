@@ -1,6 +1,10 @@
 @echo off
 cd /d "%~dp0"
-bin\windows-x86_64\qemu-system-i386.exe ^
+rem the QEMU for x64 or ARM64 Windows
+set arch=x86_64
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set arch=arm64
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" set arch=arm64
+bin\windows-%arch%\qemu-system-i386.exe ^
  -name "Windows NT 4.0 X86 PC" ^
  -M pc-i440fx-11.1 -cpu pentium2 -m 256 ^
  -rtc base=localtime ^

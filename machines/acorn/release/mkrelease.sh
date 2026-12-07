@@ -81,7 +81,7 @@ esac
 for f in $rom $extra $disc cmos.bin $floppies; do
     [ -f "$media/$f" ] || { echo "$0: no $media/$f" >&2; exit 1; }
 done
-plats="macos-arm64 linux-x86_64 linux-aarch64 windows-x86_64"
+plats="macos-arm64 macos-x86_64 linux-x86_64 linux-aarch64 windows-x86_64 windows-arm64"
 for p in $plats; do
     [ -d "$bin/$p" ] || { echo "$0: no $bin/$p" >&2; exit 1; }
 done
@@ -92,6 +92,7 @@ esac
 out=$(cd "$(dirname "$4")" && pwd)/$(basename "$4")
 # the macOS binaries must be signed with the Developer ID and notarized
 sh "$here/../../release/sign-mac.sh" -c "$bin/macos-arm64"
+sh "$here/../../release/sign-mac.sh" -c "$bin/macos-x86_64"
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 r=$t/$name

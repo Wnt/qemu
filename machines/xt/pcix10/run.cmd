@@ -1,7 +1,11 @@
 @echo off
 cd /d "%~dp0"
+rem the QEMU for x64 or ARM64 Windows
+set arch=x86_64
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set arch=arm64
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" set arch=arm64
 rem An IBM PC XT (5160): see run.sh and README.txt.
-bin\windows-x86_64\qemu-system-i386.exe ^
+bin\windows-%arch%\qemu-system-i386.exe ^
  -name "PC/IX 1.0 8088 IBM PC XT" ^
  -M isapc,fd-bootchk=off -cpu 486 -m 1 ^
  -global isa-pcspk.xt-switches=0x6d ^

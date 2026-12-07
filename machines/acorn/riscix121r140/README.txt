@@ -1,6 +1,6 @@
 RISC iX 1.21 on an Acorn R140 (ARM2, 4 MB, VIDC1a video and sound, the internal ST506 controller with two 64 MB discs, AKA25 Ethernet card)
 
-Run ./run.sh (macOS 26+ arm64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64).
+Run ./run.sh (macOS 26+ arm64 or 13+ x86_64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64 or arm64).
 The R140 starts RISC OS 3.10 from its ROM (riscos310.rom), which runs the boot file on the first ST506 disc (st0.qcow2); that loads RISCiXFS from $.!RISCiX and boots the RISC iX kernel. Multi-user RISC iX is up at the "riscix login:" prompt in about a minute and a half. Hold Shift while it starts to stay in RISC OS instead.
 The discs: st0 holds RISC OS (ADFS, the first 4 MB), RISC iX's partition table, the root file system (st0a, with /usr/lib as /usr.lib) and swap (st0b); st1 holds /usr (st1a). Each is 1024 cylinders, 8 heads, 32 sectors of 256 bytes, as the HD63463 takes at most 8 heads.
 Log in as root, password "password" (on the console; root is not allowed over telnet).
