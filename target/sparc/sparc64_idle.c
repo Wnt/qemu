@@ -1,6 +1,8 @@
 /*
  * sun4u: halt the CPU in the idle loop of the guest kernel
  *
+ * Copyright (c) 2026 Hans Christian Winther-Sorensen <hc@wsh.no>
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
