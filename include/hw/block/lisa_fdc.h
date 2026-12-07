@@ -10,6 +10,7 @@
 #define HW_BLOCK_LISA_FDC_H
 
 #include "hw/core/sysbus.h"
+#include "qemu/timer.h"
 #include "hw/misc/m6502.h"
 #include "system/block-backend.h"
 #include "qom/object.h"
@@ -22,6 +23,13 @@ enum {
     LISA_DRIVE_TWIGGY = 1,
     LISA_DRIVE_SONY = 2,    /* 400K, single sided */
 };
+
+/*
+ * A device that never answers leaves the 68000 waiting until the board's
+ * bus timeout gives it a bus error: 30-300 us, the hardware manual says,
+ * and LisaTest's CPUERR measures it in that range.
+ */
+#define LISA_BUS_TIMEOUT_NS (250 * SCALE_US)
 
 #define LISA_FDC_DRIVES 2
 #define LISA_FDC_RAM    1024
@@ -78,6 +86,7 @@ struct LisaFDCState {
     MemoryRegion ram_io;    /* the shared RAM as the 68000 sees it */
     qemu_irq fdir;          /* the interrupt to the 68000 */
     qemu_irq diag;          /* DSKDIAG: the self test passed */
+    qemu_irq bus_timeout;   /* the 68000's access timed out */
 
     /* properties */
     char *romfile;

@@ -66,6 +66,7 @@
 #include "system/block-backend.h"
 #include "system/qtest.h"
 #include "system/runstate.h"
+#include "exec/icount.h"
 #include "migration/vmstate.h"
 #include "trace.h"
 
@@ -1391,36 +1392,70 @@ static void fdc_timer(void *opaque)
 
 /* -------- the 68000's side -------- */
 
-static uint64_t fdc_ram_read(void *opaque, hwaddr addr, unsigned size)
+/*
+ * While the 6504 holds DIS (as the I/O ROM does while it runs a command),
+ * the controller gives the 68000 no DTACK: the access waits until DIS
+ * drops, or until the bus timeout gives it a bus error (LisaTest's shared
+ * bus test checks).  The 6504 runs on through the wait.
+ */
+static bool fdc_ram_disabled(LisaFDCState *s, MemTxAttrs attrs)
 {
-    LisaFDCState *s = opaque;
+    uint64_t start, limit;
 
-    if (!(addr & 1)) {
-        return 0xff;
+    if (attrs.debug || !(s->latch & (1 << L_DIS))) {
+        return false;
     }
-    fdc_sync(s);
-    return s->ram[(addr >> 1) & (LISA_FDC_RAM - 1)];
+    start = s->cpu.cycles;
+    limit = start + muldiv64(LISA_BUS_TIMEOUT_NS, FDC_HZ,
+                             NANOSECONDS_PER_SECOND);
+    while ((s->latch & (1 << L_DIS)) && s->cpu.cycles < limit) {
+        m6502_step(&s->cpu);
+    }
+    icount_add_wait(muldiv64(s->cpu.cycles - start, NANOSECONDS_PER_SECOND,
+                             FDC_HZ));
+    if (!(s->latch & (1 << L_DIS))) {
+        return false;
+    }
+    qemu_irq_pulse(s->bus_timeout);
+    return true;
 }
 
-static void fdc_ram_write(void *opaque, hwaddr addr, uint64_t val,
-                          unsigned size)
+static MemTxResult fdc_ram_read(void *opaque, hwaddr addr, uint64_t *val,
+                                unsigned size, MemTxAttrs attrs)
 {
     LisaFDCState *s = opaque;
 
-    if (!(addr & 1)) {
-        return;
-    }
     fdc_sync(s);
+    if (fdc_ram_disabled(s, attrs)) {
+        return MEMTX_ERROR;
+    }
+    *val = (addr & 1) ? s->ram[(addr >> 1) & (LISA_FDC_RAM - 1)] : 0xff;
+    return MEMTX_OK;
+}
+
+static MemTxResult fdc_ram_write(void *opaque, hwaddr addr, uint64_t val,
+                                 unsigned size, MemTxAttrs attrs)
+{
+    LisaFDCState *s = opaque;
+
+    fdc_sync(s);
+    if (fdc_ram_disabled(s, attrs)) {
+        return MEMTX_ERROR;
+    }
+    if (!(addr & 1)) {
+        return MEMTX_OK;
+    }
     ram_store(s, (addr >> 1) & (LISA_FDC_RAM - 1), val);
     if ((addr >> 1) == 0 && val) {
         trace_lisa_fdc_command(val, s->ram[1], s->ram[2], s->ram[3],
                                s->ram[4], s->ram[5]);
     }
+    return MEMTX_OK;
 }
 
 static const MemoryRegionOps fdc_ram_ops = {
-    .read = fdc_ram_read,
-    .write = fdc_ram_write,
+    .read_with_attrs = fdc_ram_read,
+    .write_with_attrs = fdc_ram_write,
     .endianness = DEVICE_BIG_ENDIAN,
     .valid = {
         .min_access_size = 1,
@@ -1602,6 +1637,7 @@ static void lisa_fdc_init(Object *obj)
 
     qdev_init_gpio_out_named(DEVICE(obj), &s->fdir, "fdir", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->diag, "diag", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->bus_timeout, "bus-timeout", 1);
 }
 
 static void lisa_fdc_unrealize(DeviceState *dev)
