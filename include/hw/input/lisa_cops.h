@@ -48,8 +48,18 @@ struct LisaCopsState {
     uint8_t nmi_key;
     bool nmi_key_set;
 
-    /* the clock: an offset from the virtual clock, in tenths */
-    int64_t clock_offset;
+    /*
+     * The clock: its digits (y ddd hh mm ss t) as they were at clk_base
+     * on the virtual clock, counting while it runs; and the timer, whole
+     * seconds that count down while the timer is on.
+     */
+    uint8_t clk[11];
+    int64_t clk_base;
+    bool clk_running;
+    uint8_t clk_mode;       /* mm of the last 0010 spmm command */
+    uint32_t timer_secs;    /* the timer as set */
+    int64_t timer_due;      /* when it runs out, or -1 */
+    QEMUTimer *alarm_timer;
     bool clock_set_mode;
     uint8_t clock_nibbles[16];
     int clock_count;

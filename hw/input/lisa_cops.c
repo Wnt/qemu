@@ -45,6 +45,7 @@
 
 #define CODE_RESET          0x80
 #define CODE_POWER          0xfb
+#define CODE_CLOCK_TIMER    0xfc    /* the clock's timer ran out */
 #define CODE_MOUSE_BUTTON   0x06    /* | $80 when down */
 
 /* Lisa key codes of the US keyboard (drrr nnnn without d), 0 for none */
@@ -219,70 +220,162 @@ void lisa_cops_kbd_reset(LisaCopsState *s, bool reset)
 
 /* -------- clock -------- */
 
-static int64_t cops_clock_tenths(LisaCopsState *s)
+/*
+ * The clock keeps its digits as the CPU set them: year (binary, 0-15),
+ * day (1-366), hours, minutes, seconds and tenths.  While it runs they
+ * count; with the clock disabled (mode 00) they stay as they are, so a
+ * clock set and read back gives the same digits, day 000 included.
+ */
+enum { CLK_YEAR, CLK_DAY = 1, CLK_HOUR = 4, CLK_MIN = 6, CLK_SEC = 8,
+       CLK_TENTHS = 10 };
+
+#define TENTH_NS    (100 * SCALE_MS)
+#define DAY_TENTHS  (24 * 60 * 60 * 10)
+
+static int clk_get(const uint8_t *c, int i, int n)
 {
-    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / (100 * SCALE_MS) +
-           s->clock_offset;
+    int v = 0;
+
+    while (n--) {
+        v = v * 10 + c[i++];
+    }
+    return v;
 }
 
-/* Tenths since the start of 1980's day 1, from a struct tm */
-static int64_t cops_tm_to_tenths(struct tm *tm)
+static void clk_put(uint8_t *c, int i, int n, int v)
 {
-    int64_t year = (tm->tm_year + 1900 - 1980) & 15;
-    int64_t days = tm->tm_yday;
+    while (n--) {
+        c[i + n] = v % 10;
+        v /= 10;
+    }
+}
 
-    return ((((year * 366 + days) * 24 + tm->tm_hour) * 60 + tm->tm_min) *
-            60 + tm->tm_sec) * 10;
+/* days in a year: the COPS counts years from 1980, a leap year */
+static int clk_year_days(int year)
+{
+    return year % 4 ? 365 : 366;
+}
+
+/* Move the digits on by some tenths */
+static void clk_advance(uint8_t *c, int64_t tenths)
+{
+    int year = c[CLK_YEAR];
+    int day = clk_get(c, CLK_DAY, 3);
+    int64_t t = ((clk_get(c, CLK_HOUR, 2) * 60 + clk_get(c, CLK_MIN, 2)) *
+                 60 + clk_get(c, CLK_SEC, 2)) * 10LL + c[CLK_TENTHS] + tenths;
+    int64_t days = t / DAY_TENTHS;
+
+    t %= DAY_TENTHS;
+    while (days > 0) {
+        int left = clk_year_days(year) - day;
+
+        if (days <= left) {
+            day += days;
+            break;
+        }
+        /* past the last day of the year: day 1 of the next */
+        days -= MAX(left, 0) + 1;
+        day = 1;
+        year = (year + 1) & 15;
+    }
+    c[CLK_YEAR] = year;
+    clk_put(c, CLK_DAY, 3, day);
+    clk_put(c, CLK_HOUR, 2, t / 36000);
+    clk_put(c, CLK_MIN, 2, t / 600 % 60);
+    clk_put(c, CLK_SEC, 2, t / 10 % 60);
+    c[CLK_TENTHS] = t % 10;
+}
+
+/* Bring the digits up to the present */
+static void cops_clock_sync(LisaCopsState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t tenths;
+
+    if (!s->clk_running) {
+        s->clk_base = now;
+        return;
+    }
+    tenths = (now - s->clk_base) / TENTH_NS;
+    if (tenths > 0) {
+        clk_advance(s->clk, tenths);
+        s->clk_base += tenths * TENTH_NS;
+    }
 }
 
 static void cops_send_clock(LisaCopsState *s)
 {
-    int64_t t = cops_clock_tenths(s);
-    int tenths = t % 10;
-    int sec = (t / 10) % 60;
-    int min = (t / 600) % 60;
-    int hour = (t / 36000) % 24;
-    int day = (t / 864000) % 366 + 1;
-    int year = (t / (864000LL * 366)) & 15;
+    const uint8_t *c = s->clk;
 
+    cops_clock_sync(s);
     cops_queue(s, CODE_RESET);
-    cops_queue(s, 0xe0 | year);
-    cops_queue(s, ((day / 100) << 4) | ((day / 10) % 10));
-    cops_queue(s, ((day % 10) << 4) | (hour / 10));
-    cops_queue(s, ((hour % 10) << 4) | (min / 10));
-    cops_queue(s, ((min % 10) << 4) | (sec / 10));
-    cops_queue(s, ((sec % 10) << 4) | tenths);
-}
-
-static int bcd2(const uint8_t *n)
-{
-    return n[0] * 10 + n[1];
+    cops_queue(s, 0xe0 | c[CLK_YEAR]);
+    cops_queue(s, (c[1] << 4) | c[2]);
+    cops_queue(s, (c[3] << 4) | c[4]);
+    cops_queue(s, (c[5] << 4) | c[6]);
+    cops_queue(s, (c[7] << 4) | c[8]);
+    cops_queue(s, (c[9] << 4) | c[10]);
 }
 
 /*
- * The CPU wrote 16 nibbles: five of alarm, the year, three of day, then
- * hours, minutes, seconds and tenths.
+ * The timer counts whole seconds down while the clock runs and its mode
+ * is 10 or 11.  When it runs out, mode 10 sends $80 $FC; mode 11 turns
+ * the power on, and the Lisa is on already.
+ */
+static void cops_timer_update(LisaCopsState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    bool on = s->clk_running && s->clk_mode >= 2;
+
+    if (on && s->timer_due < 0 && s->timer_secs) {
+        s->timer_due = now + s->timer_secs * NANOSECONDS_PER_SECOND;
+        timer_mod(s->alarm_timer, s->timer_due);
+    } else if (!on && s->timer_due >= 0) {
+        /* stopped: it keeps the seconds it had left */
+        s->timer_secs = DIV_ROUND_UP(MAX(s->timer_due - now, 0),
+                                     NANOSECONDS_PER_SECOND);
+        s->timer_due = -1;
+        timer_del(s->alarm_timer);
+    }
+}
+
+static void cops_alarm(void *opaque)
+{
+    LisaCopsState *s = opaque;
+
+    s->timer_due = -1;
+    s->timer_secs = 0;
+    if (s->clk_mode == 2) {
+        cops_queue(s, CODE_RESET);
+        cops_queue(s, CODE_CLOCK_TIMER);
+    }
+}
+
+/*
+ * The CPU left clock set mode after some nibbles of aaaaa y ddd hh mm ss t:
+ * only as many as it wrote change.  The a nibbles set the timer, in
+ * seconds, most significant first.
  */
 static void cops_set_clock(LisaCopsState *s)
 {
     const uint8_t *n = s->clock_nibbles;
-    int year, day, hour, min, sec, tenths;
-    int64_t t;
 
-    if (s->clock_count < 16) {
-        return;
+    cops_clock_sync(s);
+    for (int i = 0; i < s->clock_count && i < 5; i++) {
+        int shift = (4 - i) * 4;
+
+        s->timer_secs = (s->timer_secs & ~(0xfu << shift)) |
+                        ((uint32_t)n[i] << shift);
     }
-    year = n[5];
-    day = n[6] * 100 + n[7] * 10 + n[8];
-    hour = bcd2(n + 9);
-    min = bcd2(n + 11);
-    sec = bcd2(n + 13);
-    tenths = n[15];
-    t = ((((int64_t)year * 366 + (day ? day - 1 : 0)) * 24 + hour) * 60 +
-         min) * 60 + sec;
-    t = t * 10 + tenths;
-    s->clock_offset = t - qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) /
-                      (100 * SCALE_MS);
+    for (int i = 5; i < s->clock_count; i++) {
+        s->clk[i - 5] = n[i];
+    }
+    s->clk_base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (s->clock_count) {
+        /* a timer set anew starts from its new value */
+        s->timer_due = -1;
+        timer_del(s->alarm_timer);
+    }
 }
 
 /* -------- commands -------- */
@@ -331,6 +424,11 @@ static void cops_command(LisaCopsState *s, uint8_t cmd)
             s->clock_set_mode = false;
             cops_set_clock(s);
         }
+        /* mm: 00 clock and timer off, 01 timer off, 1x timer on */
+        cops_clock_sync(s);
+        s->clk_mode = cmd & 3;
+        s->clk_running = s->clk_mode != 0;
+        cops_timer_update(s);
         if (!(cmd & 0x04)) {
             /* the power goes off; with mode 3 it comes back on its timer */
             if ((cmd & 3) == 3) {
@@ -485,11 +583,20 @@ static void lisa_cops_realize(DeviceState *dev, Error **errp)
     s->powerdown.notify = cops_powerdown;
     qemu_register_powerdown_notifier(&s->powerdown);
 
-    /* the battery-backed clock starts at the -rtc time */
+    s->alarm_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cops_alarm, s);
+
+    /* the battery-backed clock starts at the -rtc time, running */
     qemu_get_timedate(&tm, 0);
-    s->clock_offset = cops_tm_to_tenths(&tm) -
-                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) /
-                      (100 * SCALE_MS);
+    s->clk[CLK_YEAR] = (tm.tm_year + 1900 - 1980) & 15;
+    clk_put(s->clk, CLK_DAY, 3, tm.tm_yday + 1);
+    clk_put(s->clk, CLK_HOUR, 2, tm.tm_hour);
+    clk_put(s->clk, CLK_MIN, 2, tm.tm_min);
+    clk_put(s->clk, CLK_SEC, 2, MIN(tm.tm_sec, 59));
+    s->clk[CLK_TENTHS] = 0;
+    s->clk_base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    s->clk_running = true;
+    s->clk_mode = 1;
+    s->timer_due = -1;
 }
 
 static void lisa_cops_init(Object *obj)
@@ -505,16 +612,21 @@ static int lisa_cops_post_load(void *opaque, int version_id)
 
     if (s->qhead < 0 || s->qhead >= LISA_COPS_QUEUE ||
         s->qcount < 0 || s->qcount > LISA_COPS_QUEUE ||
-        s->clock_count < 0 || s->clock_count > 16) {
+        s->clock_count < 0 || s->clock_count > 16 || s->clk_mode > 3) {
         return -EINVAL;
+    }
+    for (int i = 0; i < ARRAY_SIZE(s->clk); i++) {
+        if (s->clk[i] > 15) {
+            return -EINVAL;
+        }
     }
     return 0;
 }
 
 static const VMStateDescription vmstate_lisa_cops = {
     .name = "lisa-cops",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .post_load = lisa_cops_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8_ARRAY(queue, LisaCopsState, LISA_COPS_QUEUE),
@@ -535,7 +647,13 @@ static const VMStateDescription vmstate_lisa_cops = {
         VMSTATE_TIMER_PTR(mouse_timer, LisaCopsState),
         VMSTATE_UINT8(nmi_key, LisaCopsState),
         VMSTATE_BOOL(nmi_key_set, LisaCopsState),
-        VMSTATE_INT64(clock_offset, LisaCopsState),
+        VMSTATE_UINT8_ARRAY(clk, LisaCopsState, 11),
+        VMSTATE_INT64(clk_base, LisaCopsState),
+        VMSTATE_BOOL(clk_running, LisaCopsState),
+        VMSTATE_UINT8(clk_mode, LisaCopsState),
+        VMSTATE_UINT32(timer_secs, LisaCopsState),
+        VMSTATE_INT64(timer_due, LisaCopsState),
+        VMSTATE_TIMER_PTR(alarm_timer, LisaCopsState),
         VMSTATE_BOOL(clock_set_mode, LisaCopsState),
         VMSTATE_UINT8_ARRAY(clock_nibbles, LisaCopsState, 16),
         VMSTATE_INT32(clock_count, LisaCopsState),
