@@ -53,9 +53,21 @@
  * what lies past the codec's position is dropped, as on the real chip,
  * whose FIFO holds a few samples: Linux stops when its last period has
  * played, with the APC up to 50 ms into the next period of its ring, and
- * those old samples must not be heard. A pause or PEN off drops nothing:
- * SunOS pauses and turns PEN off as soon as the pipe shows empty, which
- * is when the APC has taken the last buffer, not when it has been played.
+ * those old samples must not be heard. A pause or PEN off alone drops
+ * nothing: SunOS pauses and turns PEN off as soon as the pipe shows empty,
+ * which is when the APC has taken the last buffer, not when it has been
+ * played, and a pause with PEN on goes on where it stopped.
+ *
+ * SunOS 4.1.4 aborts a play (a signal, or AUDIO_FLUSH) the same way but
+ * with buffers still loaded: it pauses the APC, which then reads as empty
+ * (PM), reads the counts, turns PEN off and frees the buffers' IOMMU
+ * mappings. It never turns PDMA_GO off. At the next open it only unpauses
+ * and loads a next buffer. So PEN going off while the APC is paused with a
+ * current or next buffer loaded is a stop, as PDMA_GO off is: the buffers
+ * and what lies past the codec's position are dropped. Kept, the old
+ * current buffer was played at the next open from its unmapped DVMA
+ * address, and the IOMMU's level 15 interrupt, which SunOS never clears,
+ * froze the machine.
  *
  * The interrupts are not raised when the samples are taken but when the
  * codec clock gets to that point, as on the real chip: PI when the
@@ -583,6 +595,16 @@ static void cs_play_drop(CSState *s, int64_t now)
     s->play_end = MIN(s->play_end, now);
 }
 
+/* The driver stopped playback: drop the buffers and what was taken ahead */
+static void cs_play_abort(CSState *s)
+{
+    s->regs[CS_PC] = 0;
+    s->play_next = false;
+    s->pi_at = -1;
+    s->pmi_at = -1;
+    cs_play_drop(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+}
+
 /*
  * Bytes of the current buffer that the APC has taken but the codec has
  * not got to: the address and count registers read as the codec's
@@ -761,7 +783,15 @@ static void cs_mem_write(void *opaque, hwaddr addr,
             cs_play_update(s);
             break;
         case CS_ICONF:
+            was_on = s->dregs[CS_ICONF] & CS_PEN;
             s->dregs[CS_RAP(s)] = val;
+            if (was_on && !(val & CS_PEN) &&
+                (s->regs[CS_CSR] & APC_PPAUSE) &&
+                (s->regs[CS_PC] != 0 || s->play_next)) {
+                /* SunOS's abort of a play; see the top */
+                cs_play_abort(s);
+                cs_play_irqs(s);
+            }
             cs_play_update(s);
             break;
         case CS_IRQSTAT:
@@ -797,11 +827,7 @@ static void cs_mem_write(void *opaque, hwaddr addr,
         s->regs[CS_CSR] = csr;
         if (was_go && !(csr & APC_PDMA_GO)) {
             /* playback DMA off: drop what it still had */
-            s->regs[CS_PC] = 0;
-            s->play_next = false;
-            s->pi_at = -1;
-            s->pmi_at = -1;
-            cs_play_drop(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            cs_play_abort(s);
         }
         cs_play_update(s);
         /* a PMI may have waited for this PI to be cleared */
