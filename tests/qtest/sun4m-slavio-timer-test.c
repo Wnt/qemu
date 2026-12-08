@@ -105,6 +105,28 @@ static void test_user_limit(const void *data)
     qtest_quit(qts);
 }
 
+/*
+ * The switch to user timer mode starts the counter at 0, whatever the
+ * processor counter had counted, and so does the wrap at the limit.
+ */
+static void test_user_switch(const void *data)
+{
+    const char *machine = data;
+    QTestState *qts = qtest_initf("-machine %s", machine);
+
+    qtest_clock_step(qts, 100 * TICK_NS);
+    qtest_writel(qts, TIMER_CONFIG, 1);         /* CPU 0: user timer */
+    g_assert_cmphex(user_count(qts), ==, 0);
+    qtest_clock_step(qts, 4 * TICK_NS);
+    g_assert_cmphex(user_count(qts), ==, 4 * TICK);
+
+    /* one tick below the limit: two ticks later it has wrapped to 0 */
+    user_set(qts, 0x7ffffffffffffc00ULL);
+    qtest_clock_step(qts, 2 * TICK_NS);
+    g_assert_cmphex(user_count(qts), ==, (uint64_t)LIMIT_BIT << 32 | TICK);
+    qtest_quit(qts);
+}
+
 /* The system counter in counter mode is unchanged: limit, reached bit */
 static void test_system_limit(const void *data)
 {
@@ -259,11 +281,14 @@ int main(int argc, char **argv)
             g_strdup_printf("sun4m-slavio-timer/%s/config-bits", machines[i]);
         g_autofree char *user =
             g_strdup_printf("sun4m-slavio-timer/%s/user-limit", machines[i]);
+        g_autofree char *mode =
+            g_strdup_printf("sun4m-slavio-timer/%s/user-switch", machines[i]);
         g_autofree char *sys =
             g_strdup_printf("sun4m-slavio-timer/%s/system-limit", machines[i]);
 
         qtest_add_data_func(config, machines[i], test_config_bits);
         qtest_add_data_func(user, machines[i], test_user_limit);
+        qtest_add_data_func(mode, machines[i], test_user_switch);
         qtest_add_data_func(sys, machines[i], test_system_limit);
     }
 
