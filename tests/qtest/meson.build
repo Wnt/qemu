@@ -16,6 +16,7 @@ slow_qtests = {
   'pxe-test': 610,
   'prom-env-test': 360,
   'boot-serial-test': 360,
+  'sun4u-idle-test': 240,
   'qos-test': 120,
   'vmgenid-test': 610,
 }
@@ -285,7 +286,9 @@ qtests_sparc64 = \
   (config_all_devices.has_key('CONFIG_ISA_TESTDEV') ? ['endianness-test'] : []) +            \
   qtests_filter + \
   ['prom-env-test', 'boot-serial-test', 'sun4u-cmd646-test',
-   'sun4u-idprom-test', 'sun4u-softint-test']
+   'sun4u-idprom-test', 'sun4u-softint-test', 'sun4u-idle-test',
+   'sun4u-sabre-irq-test', 'sun4u-sabre-reset-test',
+   'sun4u-migration-test'] +   (host_os != 'windows' ? ['sun4u-sunhme-reset-test'] : [])
 
 qtests_npcm7xx = \
   ['npcm7xx_adc-test',

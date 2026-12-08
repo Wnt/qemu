@@ -67,6 +67,7 @@
 #define HME_ERX_REG_SIZE               0x2000
 
 #define HME_ERXI_CFG                   0x0
+#define HME_ERX_CFG_DMAENABLE          0x1
 #define HME_ERX_CFG_RINGSIZE           0x600
 #define HME_ERX_CFG_RINGSIZE_SHIFT     9
 #define HME_ERX_CFG_BYTEOFFSET         0x38
@@ -181,14 +182,33 @@ static const Property sunhme_properties[] = {
     DEFINE_NIC_PROPERTIES(SunHMEState, conf),
 };
 
+static void sunhme_update_irq(SunHMEState *s);
+
+/*
+ * The guest resets the transmitter and the receiver (Linux when it takes
+ * the interface down and frees its interrupt, and before it sets the rings
+ * up). The reset engine's interrupt status goes, and the receiver puts no
+ * more frames into the ring until the guest enables its DMA again: a frame
+ * that arrived after the reset went into the ring the guest had released
+ * and raised an interrupt nobody handled.
+ */
 static void sunhme_reset_tx(SunHMEState *s)
 {
+    s->sebregs[HME_SEBI_STAT >> 2] &= ~(HME_SEB_STAT_HOSTTOTX |
+                                        HME_SEB_STAT_TXALL);
+    sunhme_update_irq(s);
+
     /* Indicate TX reset complete */
     s->sebregs[HME_SEBI_RESET] &= ~HME_SEB_RESET_ETX;
 }
 
 static void sunhme_reset_rx(SunHMEState *s)
 {
+    s->erxregs[HME_ERXI_CFG >> 2] &= ~HME_ERX_CFG_DMAENABLE;
+    s->sebregs[HME_SEBI_STAT >> 2] &= ~(HME_SEB_STAT_RXTOHOST |
+                                        HME_SEB_STAT_NORXD);
+    sunhme_update_irq(s);
+
     /* Indicate RX reset complete */
     s->sebregs[HME_SEBI_RESET] &= ~HME_SEB_RESET_ERX;
 }
@@ -728,6 +748,12 @@ static ssize_t sunhme_receive(NetClientState *nc, const uint8_t *buf,
     /* Do nothing if MAC RX disabled */
     if (!(s->macregs[HME_MACI_RXCFG >> 2] & HME_MAC_RXCFG_ENABLE)) {
         return 0;
+    }
+
+    /* Drop the frame while the receiver's DMA is off (after a reset) */
+    if (!(s->erxregs[HME_ERXI_CFG >> 2] & HME_ERX_CFG_DMAENABLE)) {
+        trace_sunhme_rx_filter_reject();
+        return -1;
     }
 
     trace_sunhme_rx_filter_destmac(buf[0], buf[1], buf[2],
