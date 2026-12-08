@@ -8,7 +8,7 @@ Network: the WD8003E is on QEMU's user network, the guest is 10.0.2.15. telnet l
 Installed: the core system with its Maintenance Update, Software Development System 4.0 (cc, as, ld, sdb, lex, yacc, make), LPI-C 2.0 (ANSI C), CodeWatch 5.1.11, Kernel Configuration (kconfig, idbuild), STREAMS, TCP/IP 1.4, NFS 2.2.1, SNMP 1.1, Basic Networking (UUCP), X11 2.0 (X11R4) with the Motif window manager, Easy Windows and the development system, Looking Glass 2.1.2, VP/ix 1.2.1, TEN/PLUS 2.2.5, File Management, Help, Spell, Terminal Utilities, the High Sierra (CD-ROM), XENIX and Very Fast file systems, and the manuals.
 X11: type startx on the console. X runs at 1664x1200 in black and white on the LaserView, and the QEMU window shows it while X runs. The session is INTERACTIVE's Easy Windows: mwm, the Looking Glass desktop with its Desktop Panel, xpcterm and xclock (as icons, bottom left). To quit X, press and hold the left button on the background, choose Quit Easy Windows..., then OK.
 16 colours: cp /usr/lib/X11/Xconfig.et3000 /usr/lib/X11/Xconfig, then startx gives 1024x768 in 16 colours (Xvga, Orchid ProDesigner, ET3000). Xconfig.lvp puts the LaserView back.
-Looking Glass 2.1.2 (Visix's desktop) has its licence keys; its licence server (vls) starts at boot.
+Looking Glass 2.1.2 (Visix's desktop) has its licence keys; its licence server (vls) starts at boot. If Looking Glass is gone from the screen, type lg & in an xpcterm.
 Archaic, a web browser through WRP (https://github.com/tenox7/wrp): run WRP on the host, then archaic 10.0.2.2:8080 & in an xpcterm.
 VP/ix runs MS-DOS 3.30 under UNIX: type vpix on the console. Z: is the UNIX file system. Type quit to go back to UNIX.
 The disk: / 30 MB, /usr 227 MB, /usr2 225 MB, about 400 MB free.
