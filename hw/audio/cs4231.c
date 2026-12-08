@@ -88,6 +88,11 @@
  * clear them, so they do not drive the interrupt line, which follows
  * the APC CSR only.
  *
+ * A playback buffer the APC cannot read (no IOMMU mapping: an SBus error)
+ * stops the playback DMA with EI, the error interrupt: the buffers are
+ * dropped, and nothing of the failed read is played. The APC does not
+ * read the same address again on every audio callback.
+ *
  * Capture is not done: its registers keep what is written, and the
  * capture pipe always reads as empty.
  */
@@ -486,6 +491,21 @@ static void cs_convert(CSState *s, const uint8_t *in, int16_t *out,
     }
 }
 
+/*
+ * A playback buffer could not be read: the APC stops taking samples, drops
+ * the buffers and raises EI. What it took before still plays.
+ */
+static void cs_play_dma_error(CSState *s)
+{
+    trace_cs4231_play_dma_error(s->regs[CS_PVA], s->regs[CS_PC]);
+    s->regs[CS_CSR] |= APC_EI;
+    s->regs[CS_PC] = 0;
+    s->play_next = false;
+    s->pi_at = -1;
+    s->pmi_at = -1;
+    cs_update_irq(s);
+}
+
 /* Take samples from the DMA buffers into the FIFO */
 static void cs_play_feed(CSState *s, int64_t now)
 {
@@ -530,8 +550,12 @@ static void cs_play_feed(CSState *s, int64_t now)
             if (units == 0) {
                 break;
             }
-            dma_memory_read(cs_dma_as(s), s->regs[CS_PVA], in,
-                            units * unit_in, MEMTXATTRS_UNSPECIFIED);
+            if (dma_memory_read(cs_dma_as(s), s->regs[CS_PVA], in,
+                                units * unit_in,
+                                MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                cs_play_dma_error(s);
+                break;
+            }
             cs_convert(s, in, s->fifo + s->fifo_len / 2, units);
             s->fifo_len += units * unit_out;
             s->regs[CS_PVA] += units * unit_in;
