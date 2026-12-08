@@ -16,12 +16,12 @@ set -e
 here=$(cd "$(dirname "$0")" && pwd)
 os=$1 vm=$2 bin=$3 out=$4
 # LEMU's own EFI firmware, built from roms/ia64-firmware (no HP or Intel code);
-# the rx2660 with its ES1000 (HP-UX) loads the ATI VGA ROM; itanium2-vpc
+# the rx2660 with its ES1000 (HP-UX, VMS) loads the ATI VGA ROM; itanium2-vpc
 # loads it and the e1000 ROM
 fw=ia64-firmware.bin
 case $os in
 hpux1131) name=hpux11v3rx2660-lemu fw="ia64-firmware.bin vgabios-ati.bin" ;;
-vms84) name=vms84rx2660-lemu ;;
+vms84) name=openvms84rx2660-lemu fw="ia64-firmware.bin vgabios-ati.bin" ;;
 w2k3) name=w2k3ia64-lemu fw="ia64-firmware.bin vgabios-ati.bin efi-e1000.rom" ;;
 w2k8) name=w2k8ia64-lemu fw="ia64-firmware.bin vgabios-ati.bin efi-e1000.rom" ;;
 aix51) name=aix51i2000-lemu ;;

@@ -26,7 +26,7 @@ compiles the same code 15 times, with slightly different features.
 | qemu-system-sparc | sunos414 | `../sun4m/release/mkrelease.sh` |
 | qemu-system-m68k | aux311q800 | `../q800/release/mkrelease.sh` |
 | qemu-system-m68k | ns08computer, ns09computer, ns10computer, ns10acomputer, ns20cube, ns21color, ns22computer, ns30station, ns31turbo, ns32cube, ns33station, ns33turbocolor, os40cubeturbo, os42color | `../next/release/mkrelease.sh` |
-| qemu-system-ia64 | hpux11v3rx2660, vms84rx2660, w2k3ia64, w2k8ia64, aix51i2000 | `../ia64/release/mkrelease.sh` |
+| qemu-system-ia64 | hpux11v3rx2660, openvms84rx2660, w2k3ia64, w2k8ia64, aix51i2000 | `../ia64/release/mkrelease.sh` |
 | qemu-system-arm | ar120a420, ro200a3000, riscix121r140, riscix121a540, ro310a5000, ro350rpc600, ro360rpc700, ro371rpcsa | `../acorn/release/mkrelease.sh` |
 
 Run them on an Apple Silicon Mac with Homebrew, Rosetta and Docker. The
