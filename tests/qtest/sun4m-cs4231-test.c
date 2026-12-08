@@ -816,6 +816,53 @@ static void test_migrate_fifo(void)
     unlink(path);
 }
 
+/*
+ * Registers read back what was written, I3 (right auxiliary #2 input)
+ * too: Solaris 8 and 9 write 0x88 to it and check. Its neighbours and the
+ * read only registers come first, as they were before I3 could be read.
+ */
+#define CS_AUX2_L       2
+#define CS_AUX2_R       3
+#define CS_AUX1_L       4
+#define CS_AUX1_R       5
+#define CS_ESI          11
+#define CS_VERSION      25
+
+static void test_registers(void)
+{
+    QTestState *qts = qtest_init("-machine SS-5,audiodev=snd0 "
+                                 "-audiodev none,id=snd0");
+    uint8_t ver = codec_read(qts, CS_VERSION);
+
+    /* The other auxiliary inputs read back, each its own value */
+    codec_write(qts, CS_AUX2_L, 0x9f);
+    codec_write(qts, CS_AUX1_L, 0x84);
+    codec_write(qts, CS_AUX1_R, 0x85);
+    g_assert_cmphex(codec_read(qts, CS_AUX2_L), ==, 0x9f);
+    g_assert_cmphex(codec_read(qts, CS_AUX1_L), ==, 0x84);
+    g_assert_cmphex(codec_read(qts, CS_AUX1_R), ==, 0x85);
+
+    /* I11 and I25 ignore writes */
+    codec_write(qts, CS_ESI, 0xff);
+    g_assert_cmphex(codec_read(qts, CS_ESI), ==, 0);
+    codec_write(qts, CS_VERSION, ver ^ 0xff);
+    g_assert_cmphex(codec_read(qts, CS_VERSION), ==, ver);
+
+    /* I3: what was written, and its neighbours keep theirs */
+    codec_write(qts, CS_AUX2_R, 0x88);
+    g_assert_cmphex(codec_read(qts, CS_AUX2_R), ==, 0x88);
+    codec_write(qts, CS_AUX2_R, 0x1f);
+    g_assert_cmphex(codec_read(qts, CS_AUX2_R), ==, 0x1f);
+    g_assert_cmphex(codec_read(qts, CS_AUX2_L), ==, 0x9f);
+    g_assert_cmphex(codec_read(qts, CS_AUX1_L), ==, 0x84);
+
+    /* A reset clears it, as it does the others */
+    qtest_writel(qts, APC_CSR, 0x1);
+    g_assert_cmphex(codec_read(qts, CS_AUX2_L), ==, 0);
+    g_assert_cmphex(codec_read(qts, CS_AUX2_R), ==, 0);
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -830,6 +877,7 @@ int main(int argc, char **argv)
     qtest_add_func("sun4m-cs4231/codec-int", test_codec_int);
     qtest_add_func("sun4m-cs4231/mid-stop", test_mid_stop);
     qtest_add_func("sun4m-cs4231/migrate-fifo", test_migrate_fifo);
+    qtest_add_func("sun4m-cs4231/registers", test_registers);
 
     return g_test_run();
 }
