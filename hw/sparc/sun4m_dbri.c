@@ -21,7 +21,7 @@
  * node "isdn-disabled", those pipes were never set up and the routine
  * dereferenced a null pointer (BAD TRAP in module dbri, panic).
  *
- * Copyright (c) 2026 Hans Christian Winther-Sorensen
+ * Copyright (c) 2026 Hans Christian Winther-Sorensen <hc@wsh.no>
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
