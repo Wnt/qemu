@@ -1,6 +1,6 @@
 IBM AIX PS/2 1.3 (PTF 0024) for x86 on QEMU's PC (486, 16 MB, i440FX, S3 86C928 with 1 MB)
 
-Run ./run.sh (macOS 26+ arm64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64).
+Run ./run.sh (macOS 26+ arm64 or 13+ x86_64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64 or arm64).
 AIX boots to an X11 login box (xdm). Log in as root, no password: type root, then press Enter at Password:. telnet localhost 1323 works too.
 rsh to localhost port 13514 runs commands as root (no .rhosts needed).
 X11: after the login you get the Motif window manager and an "AIX Shell" window; click a window to type in it. In the AIX Shell, xdt & starts the AIXwindows Desktop, and exit logs out. F1 instead of Enter at Password: gives a failsafe session (one aixterm). Ctrl-Alt-Backspace restarts X.
@@ -22,5 +22,5 @@ QEMU halts the CPU while AIX is idle, so an idle VM uses about 2% of a host core
 Run shutdown -h now and wait for "910-772 System halted" before quitting QEMU.
 macOS: if the binary is blocked, run xattr -cr . in this folder.
 
-AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-i386" -mcp-bridge (on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
+AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-i386" -mcp-bridge (on an Intel Mac bin/macos-x86_64, on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
 QEMU source: https://github.com/tenox7/lemu branch master (GPLv2, see bin/COPYING). qemu-system-i386 --version names the commit.

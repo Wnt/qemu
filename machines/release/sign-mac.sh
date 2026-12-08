@@ -3,8 +3,8 @@
 # Sign the kits' macOS binaries and libraries with the Developer ID and have
 # Apple notarize them, so that macOS runs a downloaded kit without asking.
 # They get the hardened runtime and entitlements.plist: TCG needs allow-jit.
-# DIR is OUT/macos-arm64 of build-mac.sh, or bin/macos-arm64 of an unpacked
-# kit. Signing changes the files in place.
+# DIR is OUT/macos-arm64 or OUT/macos-x86_64 of build-mac.sh, or that folder
+# in bin/ of an unpacked kit. Signing changes the files in place.
 # -c only checks DIR: each Mach-O file is signed with a Developer ID, with
 # the hardened runtime and a timestamp, and notarized (this asks Apple).
 # The identity comes from DEV_ID and NOTARY_PROFILE, else from .env next to

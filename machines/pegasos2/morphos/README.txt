@@ -1,6 +1,6 @@
 MorphOS 3.21 on QEMU's Genesi/bPlan Pegasos II (MPC7457 G4, 1 GB, 64 MB Radeon 9250 in the AGP slot, IDE disk, VIA Rhine-II Ethernet, VIA AC97 sound)
 
-Run ./run.sh (macOS 26+ arm64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64).
+Run ./run.sh (macOS 26+ arm64 or 13+ x86_64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64 or arm64).
 There is no Pegasos II firmware here: QEMU's Virtual Open Firmware starts boot.img, MorphOS's boot image, which boots MorphOS from the disk. The Ambient desktop comes up in under a minute at 1920x1080; Prefs/Screens changes the mode.
 Click in the QEMU window to grab the mouse; Ctrl-Alt-G (Ctrl-Option-G on a Mac) lets it go.
 Extra QEMU options are passed through, e.g. ./run.sh -display vnc=127.0.0.1:1.
@@ -14,6 +14,6 @@ Shut down: Ambient menu, Shut Down, Shutdown. The window closes when MorphOS is 
 MorphOS is not free software: see morphos-team.net for its license and registration.
 macOS: if the binary is blocked, run xattr -cr . in this folder.
 
-AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-ppc" -mcp-bridge (on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
+AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-ppc" -mcp-bridge (on an Intel Mac bin/macos-x86_64, on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
 Copyright (c) 2026 Natalia Portillo <claunia@claunia.com> for this kit.
 QEMU source: https://github.com/tenox7/lemu branch master (GPLv2, see bin/COPYING). qemu-system-ppc --version names the commit.

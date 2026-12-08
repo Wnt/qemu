@@ -1,6 +1,6 @@
 AmigaOS 4.1 Final Edition Update 1 on QEMU's Genesi/bPlan Pegasos II (MPC7457 G4, 1 GB, 64 MB Radeon 9250 in the AGP slot, IDE disk, VIA Rhine-II Ethernet, VIA AC97 sound)
 
-Run ./run.sh (macOS 26+ arm64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64).
+Run ./run.sh (macOS 26+ arm64 or 13+ x86_64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64 or arm64).
 The firmware is bPlan's SmartFirmware in flash.bin, the board's flash, which also holds its NVRAM. After a second it boots amigaboot.of from the BOOT partition (hd:0), and AmigaOS comes up in about a minute at 1024x768. The firmware's console is the serial port.
 Click in the QEMU window to grab the mouse; Ctrl-Alt-G (Ctrl-Option-G on a Mac) lets it go.
 Extra QEMU options are passed through, e.g. ./run.sh -display vnc=127.0.0.1:1.
@@ -16,6 +16,6 @@ Clock: the VT8231's battery-backed clock starts at the host's local time. The ki
 AmigaOS 4.1 Final Edition Update 1 is not free software: see hyperion-entertainment.com for its license. SmartFirmware is (c) CodeGen and bPlan, from bPlan's Pegasos II firmware update.
 macOS: if the binary is blocked, run xattr -cr . in this folder.
 
-AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-ppc" -mcp-bridge (on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
+AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-ppc" -mcp-bridge (on an Intel Mac bin/macos-x86_64, on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
 QEMU source: https://github.com/tenox7/lemu branch master (GPLv2, see bin/COPYING). qemu-system-ppc --version names the commit.
 Copyright (c) 2026 Natalia Portillo <claunia@claunia.com> for this kit.

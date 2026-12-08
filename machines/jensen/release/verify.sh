@@ -12,7 +12,7 @@ for t in "$@"; do
     echo "== $n ($(ls -l "$t" | awk '{print $5}') bytes)"
     lzip -t "$t" || { fail=1; continue; }
     plzip -dc "$t" | tar -tf - > "$w/$n.list"
-    for p in macos-arm64 linux-x86_64 linux-aarch64 windows-x86_64; do
+    for p in macos-arm64 macos-x86_64 linux-x86_64 linux-aarch64 windows-x86_64 windows-arm64; do
         printf '  %s: %s files\n' "$p" "$(grep -c "/bin/$p/." "$w/$n.list")"
     done
     rm -rf "$w/$n"

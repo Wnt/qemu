@@ -806,14 +806,27 @@ static void nabm_writeb(void *opaque, uint32_t addr, uint32_t val)
         if (val & CR_RR) {
             reset_bm_regs(s, r);
         } else {
+            uint8_t old_cr = r->cr;
+
             r->cr = val & CR_VALID_MASK;
             if (!(r->cr & CR_RPBM)) {
                 voice_set_active(s, r - s->bm_regs, 0);
                 r->sr |= SR_DCH;
-            } else {
-                r->civ = r->piv;
-                r->piv = (r->piv + 1) % 32;
-                fetch_bd(s, r);
+            } else if (!(old_cr & CR_RPBM)) {
+                /*
+                 * RPBM going from 0 to 1 starts the engine. Writing it
+                 * while it is already 1 (a driver that rewrites CR with
+                 * the interrupt enables after each new LVI) changes
+                 * nothing on the ICH, and after a pause (RPBM cleared
+                 * without a reset) the engine resumes in the current
+                 * buffer. Only a start after a reset fetches the first
+                 * descriptor.
+                 */
+                if (!r->bd_valid) {
+                    r->civ = r->piv;
+                    r->piv = (r->piv + 1) % 32;
+                    fetch_bd(s, r);
+                }
                 r->sr &= ~SR_DCH;
                 voice_set_active(s, r - s->bm_regs, 1);
             }

@@ -1476,6 +1476,7 @@ static void ide_reset(IDEState *s, IDEResetKind kind)
     trace_ide_reset(s);
 
     timer_del(s->atapi_complete_timer);
+    timer_del(s->cmd_delay_timer);
 
     if (s->pio_aiocb) {
         blk_aio_cancel(s->pio_aiocb);
@@ -2294,6 +2295,20 @@ static bool ide_cmd_permitted(IDEState *s, uint32_t cmd)
         && (ide_cmd_table[cmd].flags & (1u << s->drive_kind));
 }
 
+/* A command without a data phase is done: drop BSY, interrupt. */
+static void ide_cmd_end(IDEState *s, uint8_t cmd)
+{
+    s->status &= ~BUSY_STAT;
+    assert(!!s->error == !!(s->status & ERR_STAT));
+
+    if ((ide_cmd_table[cmd].flags & SET_DSC) && !s->error) {
+        s->status |= SEEK_STAT;
+    }
+
+    ide_cmd_done(s);
+    ide_bus_set_irq(s->bus);
+}
+
 void ide_bus_exec_cmd(IDEBus *bus, uint32_t val)
 {
     IDEState *s;
@@ -2327,17 +2342,25 @@ void ide_bus_exec_cmd(IDEBus *bus, uint32_t val)
     s->io_buffer_offset = 0;
 
     complete = ide_cmd_table[val].handler(s, val);
-    if (complete) {
-        s->status &= ~BUSY_STAT;
-        assert(!!s->error == !!(s->status & ERR_STAT));
-
-        if ((ide_cmd_table[val].flags & SET_DSC) && !s->error) {
-            s->status |= SEEK_STAT;
-        }
-
-        ide_cmd_done(s);
-        ide_bus_set_irq(s->bus);
+    if (!complete) {
+        return;
     }
+    if (s->cmd_delay_us) {
+        /* cmd-delay-us: busy for a while, as a real drive is */
+        s->status |= BUSY_STAT;
+        s->delayed_cmd = val;
+        timer_mod(s->cmd_delay_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  (int64_t)s->cmd_delay_us * SCALE_US);
+        return;
+    }
+    ide_cmd_end(s, val);
+}
+
+static void ide_cmd_delay_cb(void *opaque)
+{
+    IDEState *s = opaque;
+
+    ide_cmd_end(s, s->delayed_cmd);
 }
 
 /* IOport [R]ead [R]egisters */
@@ -2768,6 +2791,7 @@ int ide_init_drive(IDEState *s, IDEDevice *dev, IDEDriveKind kind, Error **errp)
     blk_get_geometry(s->blk, &nb_sectors);
     s->win2k_install_hack = dev->win2k_install_hack;
     s->cmd_during_drq = dev->cmd_during_drq;
+    s->cmd_delay_us = dev->cmd_delay_us;
     s->no_udma = (kind == IDE_HD || kind == IDE_CD) && !dev->udma;
     if (kind == IDE_CD && dev->tracks &&
         !cdrom_parse_tracks(dev->tracks, &s->track_starts, &s->ntracks,
@@ -2852,6 +2876,7 @@ static void ide_init1(IDEBus *bus, int unit)
                                            ide_sector_write_timer_cb, s);
     s->atapi_complete_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                          ide_atapi_cmd_complete_timer, s);
+    s->cmd_delay_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ide_cmd_delay_cb, s);
 }
 
 static int ide_nop_int(const IDEDMA *dma, bool is_write)
@@ -2983,6 +3008,7 @@ void ide_bus_set_irq(IDEBus *bus)
 void ide_exit(IDEState *s)
 {
     timer_free(s->atapi_complete_timer);
+    timer_free(s->cmd_delay_timer);
     timer_free(s->sector_write_timer);
     qemu_vfree(s->smart_selftest_data);
     qemu_vfree(s->io_buffer);
@@ -3200,6 +3226,43 @@ static const VMStateDescription vmstate_ide_drive_pio_state = {
     }
 };
 
+static bool ide_cmd_delay_needed(void *opaque)
+{
+    IDEState *s = opaque;
+
+    return timer_pending(s->cmd_delay_timer);
+}
+
+static int ide_cmd_delay_pre_save(void *opaque)
+{
+    IDEState *s = opaque;
+
+    s->cmd_delay_expire = timer_expire_time_ns(s->cmd_delay_timer);
+    return 0;
+}
+
+static int ide_cmd_delay_post_load(void *opaque, int version_id)
+{
+    IDEState *s = opaque;
+
+    timer_mod(s->cmd_delay_timer, s->cmd_delay_expire);
+    return 0;
+}
+
+static const VMStateDescription vmstate_ide_drive_cmd_delay = {
+    .name = "ide_drive/cmd_delay",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ide_cmd_delay_needed,
+    .pre_save = ide_cmd_delay_pre_save,
+    .post_load = ide_cmd_delay_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(delayed_cmd, IDEState),
+        VMSTATE_INT64(cmd_delay_expire, IDEState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_ide_drive = {
     .name = "ide_drive",
     .version_id = 3,
@@ -3235,6 +3298,7 @@ const VMStateDescription vmstate_ide_drive = {
         &vmstate_ide_drive_reset_reverts,
         &vmstate_ide_tray_state,
         &vmstate_ide_atapi_gesn_state,
+        &vmstate_ide_drive_cmd_delay,
         NULL
     }
 };

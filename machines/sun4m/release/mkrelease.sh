@@ -22,6 +22,7 @@ case $out in
 esac
 # the macOS binaries must be signed with the Developer ID and notarized
 sh "$here/../../release/sign-mac.sh" -c "$bin/macos-arm64"
+sh "$here/../../release/sign-mac.sh" -c "$bin/macos-x86_64"
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 r=$t/$name
@@ -33,13 +34,14 @@ sed 's/$/\r/' "$here/../$os/run.cmd" > "$r/run.cmd"
 cp "$here/../../../COPYING" "$here/../../../COPYING.LIB" "$r/bin/"
 find "$here/../../../pc-bios/keymaps" -type f ! -name meson.build \
     -exec cp {} "$r/bin/share/qemu/keymaps/" \;
-for p in macos-arm64 linux-x86_64 linux-aarch64 windows-x86_64; do
+for p in macos-arm64 macos-x86_64 linux-x86_64 linux-aarch64 windows-x86_64 windows-arm64; do
     cp -a "$bin/$p" "$r/bin/"
 done
 # the SPARCstation 5 boots OpenBIOS, which runs the frame buffer's FCode ROM
 for f in openbios-sparc32 QEMU,cgthree.bin QEMU,tcx.bin; do
     cp "$here/../../../pc-bios/$f" "$r/bin/share/qemu/"
     cp "$here/../../../pc-bios/$f" "$r/bin/windows-x86_64/share/"
+    cp "$here/../../../pc-bios/$f" "$r/bin/windows-arm64/share/"
 done
 chmod 644 "$r/$os.qcow2"
 

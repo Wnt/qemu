@@ -1,7 +1,11 @@
 @echo off
 cd /d "%~dp0"
+rem the QEMU for x64 or ARM64 Windows
+set arch=x86_64
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set arch=arm64
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" set arch=arm64
 rem A 486 PC AT: see run.sh and README.txt.
-bin\windows-x86_64\qemu-system-i386.exe ^
+bin\windows-%arch%\qemu-system-i386.exe ^
  -name "386/ix 2.0 486 PC AT" ^
  -M isapc,fd-bootchk=off -cpu 486 -m 8 ^
  -rtc base=localtime ^

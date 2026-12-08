@@ -1,7 +1,11 @@
 @echo off
 cd /d "%~dp0"
+rem the QEMU for x64 or ARM64 Windows
+set arch=x86_64
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set arch=arm64
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" set arch=arm64
 rem HP-UX 10.20 on an HP B160L (PA-7300LC): four CPUs, 512 MB RAM. See run.sh.
-bin\windows-x86_64\qemu-system-hppa.exe ^
+bin\windows-%arch%\qemu-system-hppa.exe ^
  -name "HP-UX 10.20 PA-RISC B160L" ^
  -M B160L -smp 4 -m 512 ^
  -accel tcg,thread=multi,tb-size=512 ^

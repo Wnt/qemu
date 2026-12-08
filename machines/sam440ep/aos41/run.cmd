@@ -1,8 +1,12 @@
 @echo off
 cd /d "%~dp0"
+rem the QEMU for x64 or ARM64 Windows
+set arch=x86_64
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set arch=arm64
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" set arch=arm64
 rem Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
 rem AmigaOS 4.1 on an ACube Sam440ep (sam440ep): PowerPC 440EP, 512 MB RAM. See run.sh.
-bin\windows-x86_64\qemu-system-ppc.exe ^
+bin\windows-%arch%\qemu-system-ppc.exe ^
  -name "AmigaOS 4.1 440EP SAM440EP" ^
  -M sam440ep -m 512 ^
  -bios fw/u-boot-sam440ep.bin ^

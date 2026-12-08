@@ -14,6 +14,7 @@ aix73) name=aix73pseries-lemu img=$vm/aix73.qcow2 ;;
 esac
 # the macOS binaries must be signed with the Developer ID and notarized
 sh "$here/../../release/sign-mac.sh" -c "$bin/macos-arm64"
+sh "$here/../../release/sign-mac.sh" -c "$bin/macos-x86_64"
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 r=$t/$name
@@ -25,12 +26,13 @@ sed 's/$/\r/' "$here/../$os/run.cmd" > "$r/run.cmd"
 cp "$here/../../../COPYING" "$here/../../../COPYING.LIB" "$r/bin/"
 find "$here/../../../pc-bios/keymaps" -type f ! -name meson.build \
     -exec cp {} "$r/bin/share/qemu/keymaps/" \;
-for p in macos-arm64 linux-x86_64 linux-aarch64 windows-x86_64; do
+for p in macos-arm64 macos-x86_64 linux-x86_64 linux-aarch64 windows-x86_64 windows-arm64; do
     cp -a "$bin/$p" "$r/bin/"
 done
 # the pseries machine boots the SLOF firmware
 cp "$here/../../../pc-bios/slof.bin" "$r/bin/share/qemu/"
 cp "$here/../../../pc-bios/slof.bin" "$r/bin/windows-x86_64/share/"
+cp "$here/../../../pc-bios/slof.bin" "$r/bin/windows-arm64/share/"
 chmod 644 "$r/$os.qcow2"
 
 COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs --uid 0 --gid 0 \

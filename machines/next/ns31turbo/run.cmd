@@ -1,7 +1,11 @@
 @echo off
 cd /d "%~dp0"
+rem the QEMU for x64 or ARM64 Windows
+set arch=x86_64
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set arch=arm64
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" set arch=arm64
 rem NeXTSTEP 3.1 on a NeXTstation Turbo (next-station-turbo): 68040, 32 MB RAM, 1120x832 screen with 4 greys. See run.sh.
-bin\windows-x86_64\qemu-system-m68k.exe ^
+bin\windows-%arch%\qemu-system-m68k.exe ^
  -name "NeXTSTEP 3.1 68040 NeXTstation Turbo" ^
  -M next-station-turbo -bios Rev_3.3_v74.bin ^
  -drive file=nvram.bin,format=raw,if=mtd ^

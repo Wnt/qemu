@@ -1,6 +1,6 @@
 AmigaOS 4.0 on QEMU's AmigaOne (MPC7457 G4, 512 MB, 64 MB Radeon 7000, IDE disk, 3Com 3C920 Ethernet, VIA AC97 sound)
 
-Run ./run.sh (macOS 26+ arm64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64).
+Run ./run.sh (macOS 26+ arm64 or 13+ x86_64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64 or arm64).
 The AmigaOne starts U-Boot (fw/u-boot-amigaone.bin, built from source), which counts down 5 seconds and runs the second level booter from the disk. It counts down again, and in under a minute the Workbench comes up at 800x600.
 Press a key other than Space during the first count to stop at the U-Boot prompt (]); boota boots from there.
 Click in the QEMU window to grab the mouse; Ctrl-Alt-G (Ctrl-Option-G on a Mac) lets it go.
@@ -16,6 +16,6 @@ Shut down: AmigaOS 4.0 has no power off, so close the window or type quit in the
 AmigaOS 4.0 is not free software: see hyperion-entertainment.com for its license.
 macOS: if the binary is blocked, run xattr -cr . in this folder.
 
-AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-ppc" -mcp-bridge (on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
+AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-ppc" -mcp-bridge (on an Intel Mac bin/macos-x86_64, on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
 QEMU source: https://github.com/tenox7/lemu branch master (GPLv2, see bin/COPYING). qemu-system-ppc --version names the commit. The U-Boot source is the patch in machines/amigaone/firmware there (GPLv2).
 Copyright (c) 2026 Natalia Portillo <claunia@claunia.com> for this kit.

@@ -59,6 +59,7 @@ static int guest_x, guest_y;
 static SDL_Cursor *guest_sprite;
 static Notifier mouse_mode_notifier;
 static QEMUBH *sdl_cursor_bh;
+static QEMUBH *sdl_mouse_mode_bh;
 
 #define SDL2_REFRESH_INTERVAL_BUSY 10
 #define SDL2_MAX_IDLE_COUNT (2 * GUI_REFRESH_INTERVAL_DEFAULT \
@@ -337,7 +338,7 @@ static void absolute_mouse_grab(struct sdl2_console *scon)
     }
 }
 
-static void sdl_mouse_mode_change(Notifier *notify, void *data)
+static void sdl_mouse_mode_update(void *opaque)
 {
     if (qemu_input_is_absolute(sdl2_console[0].dcl.con)) {
         if (!absolute_enabled) {
@@ -351,6 +352,17 @@ static void sdl_mouse_mode_change(Notifier *notify, void *data)
         }
         absolute_enabled = 0;
     }
+}
+
+/*
+ * A device can add or remove its input handler from a vCPU thread, as the
+ * vmmouse does when the guest turns it on or off. On macOS, AppKit throws
+ * when SDL sets the grab or the window title there, and QEMU aborts. Do it
+ * in the main loop.
+ */
+static void sdl_mouse_mode_change(Notifier *notify, void *data)
+{
+    qemu_bh_schedule(sdl_mouse_mode_bh);
 }
 
 static void sdl_send_mouse_event(struct sdl2_console *scon, int dx, int dy,
@@ -961,6 +973,7 @@ static void sdl_cleanup(void)
 
     qemu_remove_mouse_mode_change_notifier(&mouse_mode_notifier);
     g_clear_pointer(&sdl_cursor_bh, qemu_bh_delete);
+    g_clear_pointer(&sdl_mouse_mode_bh, qemu_bh_delete);
 
     for (i = 0; i < sdl2_num_outputs; i++) {
         qemu_console_unregister_listener(&sdl2_console[i].dcl);
@@ -1116,6 +1129,7 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
     }
     sdl2_console = g_new0(struct sdl2_console, sdl2_num_outputs);
     sdl_cursor_bh = qemu_bh_new(sdl_cursor_update, NULL);
+    sdl_mouse_mode_bh = qemu_bh_new(sdl_mouse_mode_update, NULL);
     sdl2_input_timer = timer_new_ms(QEMU_CLOCK_REALTIME, sdl2_input_poll, NULL);
     for (i = 0; i < sdl2_num_outputs; i++) {
         QemuConsole *con = qemu_console_lookup_by_index(i);

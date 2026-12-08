@@ -2,7 +2,11 @@
 rem Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
 rem SPDX-License-Identifier: GPL-2.0-or-later
 cd /d "%~dp0"
-bin\windows-x86_64\qemu-system-ppc.exe ^
+rem the QEMU for x64 or ARM64 Windows
+set arch=x86_64
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set arch=arm64
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" set arch=arm64
+bin\windows-%arch%\qemu-system-ppc.exe ^
  -name "BeOS 1.1d7.1 POWERPC BEBOX" ^
  -M bebox -m 32 ^
  -drive if=pflash,file=flash.bin,format=raw ^
