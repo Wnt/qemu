@@ -194,10 +194,28 @@ static uint8_t kbd_pending(KBDState *s)
     }
 }
 
+/*
+ * The bytes that can go to the output buffer now. While the keyboard's
+ * reply is held (kbd-reply-us), only the keyboard's bytes wait: the mouse
+ * answers on its own line. Otherwise a mouse command sent just after a
+ * keyboard command gets the keyboard's ACK first, and drivers that poll
+ * for the mouse's ACK without looking at KBD_STAT_MOUSE_OBF take it
+ * (INTERACTIVE UNIX 3.0 and 4.0: "Unable to open mouse device").
+ */
+static uint8_t kbd_ready(KBDState *s)
+{
+    uint8_t pending = kbd_pending(s);
+
+    if (s->reply_timer && timer_pending(s->reply_timer)) {
+        pending &= ~KBD_PENDING_KBD;
+    }
+    return pending;
+}
+
 /* update irq and KBD_STAT_[MOUSE_]OBF */
 static void kbd_update_irq(KBDState *s)
 {
-    uint8_t pending = kbd_pending(s);
+    uint8_t pending = kbd_ready(s);
 
     s->status &= ~(KBD_STAT_OBF | KBD_STAT_MOUSE_OBF);
     s->outport &= ~(KBD_OUT_OBF | KBD_OUT_MOUSE_OBF);
@@ -234,11 +252,8 @@ static void kbd_safe_update_irq(KBDState *s)
     if (s->throttle_timer && timer_pending(s->throttle_timer)) {
         return;
     }
-    /* the keyboard has not answered yet; the timer calls kbd_update_irq() */
-    if (s->reply_timer && timer_pending(s->reply_timer)) {
-        return;
-    }
-    if (kbd_pending(s)) {
+    /* kbd_ready() leaves out the keyboard's bytes until it has answered */
+    if (kbd_ready(s)) {
         kbd_update_irq(s);
     }
 }
@@ -277,6 +292,15 @@ static void kbd_throttle_timeout(void *opaque)
     if (kbd_pending(s)) {
         kbd_update_irq(s);
     }
+}
+
+/*
+ * The keyboard has answered. Its bytes go out when the output buffer is
+ * empty: a mouse byte the host has not read yet stays in it.
+ */
+static void kbd_reply_timeout(void *opaque)
+{
+    kbd_safe_update_irq(opaque);
 }
 
 static uint64_t kbd_read_status(void *opaque, hwaddr addr,
@@ -993,7 +1017,7 @@ static void i8042_realizefn(DeviceState *dev, Error **errp)
     }
     if (s->reply_us) {
         s->reply_timer = timer_new_us(QEMU_CLOCK_VIRTUAL,
-                                      kbd_throttle_timeout, s);
+                                      kbd_reply_timeout, s);
     }
 }
 
