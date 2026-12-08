@@ -40,8 +40,10 @@
 
 #define APC_IP          0x00800000
 #define APC_PI          0x00400000
+#define APC_EI          0x00100000
 #define APC_IE          0x00080000
 #define APC_PIE         0x00040000
+#define APC_EIE         0x00010000
 #define APC_PMI         0x00008000
 #define APC_PM          0x00004000
 #define APC_PD          0x00002000
@@ -1007,6 +1009,53 @@ static void test_pause_resume(void)
     qtest_quit(qts);
 }
 
+/*
+ * A buffer at a DVMA address without an IOMMU mapping: the APC stops with
+ * EI (EIE enabled, as SunOS has it) at its first read of it, the buffers
+ * are dropped and the pipe is empty, and it does not read the address
+ * again: once the IOMMU's fault is cleared it stays clear. Before, the APC
+ * read it again at every audio callback and played what it got.
+ */
+static void test_dma_error(void)
+{
+    QTestState *qts;
+    uint32_t csr;
+
+    qts = qtest_init("-machine SS-5,audiodev=snd0 "
+                     "-audiodev none,id=snd0");
+    qtest_writel(qts, IOMMU_BASE + 4, IOPTE_TABLE >> 4);
+    qtest_writel(qts, IOMMU_BASE, 0x1);         /* nothing mapped */
+    codec_write(qts, CS_PFMT, CS_PFMT_ULAW_8K);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA);
+    qtest_writel(qts, APC_PNC, BUF_LEN);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES | APC_EIE);
+    codec_write(qts, CS_ICONF, CS_PEN);
+
+    /* EI; the buffer was taken from the next registers first (its PI) */
+    g_assert_cmpint(wait_csr(qts, APC_EI, 100), <=, 20);
+    csr = qtest_readl(qts, APC_CSR);
+    g_assert_cmphex(csr & (APC_IP | APC_EI | APC_PM | APC_PD), ==,
+                    APC_IP | APC_EI | APC_PM | APC_PD);
+    g_assert_cmpuint(qtest_readl(qts, APC_PC), ==, 0);
+    g_assert_true(level_pending(qts, CS_LEVEL));
+
+    /* EI and PI cleared with 1s: the line goes */
+    qtest_writel(qts, APC_CSR, APC_EI | APC_PI | APC_ENABLES | APC_EIE);
+    g_assert_false(qtest_readl(qts, APC_CSR) & (APC_EI | APC_PI | APC_IP));
+    g_assert_false(level_pending(qts, CS_LEVEL));
+
+    /* The fault, once: cleared, it does not come back, and no PMI */
+    g_assert_true(qtest_readl(qts, INTCTL_SYS) & (1u << IOMMU_INTBIT));
+    g_assert_true(qtest_readl(qts, IOMMU_AFSR) & IOMMU_AFSR_ERR);
+    qtest_writel(qts, IOMMU_AFSR, 0);
+    g_assert_false(qtest_readl(qts, INTCTL_SYS) & (1u << IOMMU_INTBIT));
+    qtest_clock_step(qts, 100 * 1000 * 1000);
+    g_assert_false(qtest_readl(qts, INTCTL_SYS) & (1u << IOMMU_INTBIT));
+    g_assert_false(qtest_readl(qts, IOMMU_AFSR) & IOMMU_AFSR_ERR);
+    g_assert_false(qtest_readl(qts, APC_CSR) & (APC_PMI | APC_EI | APC_IP));
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1024,6 +1073,7 @@ int main(int argc, char **argv)
     qtest_add_func("sun4m-cs4231/registers", test_registers);
     qtest_add_func("sun4m-cs4231/pause-abort", test_pause_abort);
     qtest_add_func("sun4m-cs4231/pause-resume", test_pause_resume);
+    qtest_add_func("sun4m-cs4231/dma-error", test_dma_error);
 
     return g_test_run();
 }
