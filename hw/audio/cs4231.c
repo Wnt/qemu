@@ -704,14 +704,7 @@ static uint64_t cs_mem_read(void *opaque, hwaddr addr,
     saddr = addr >> 2;
     switch (saddr) {
     case CS_IDR:
-        switch (CS_RAP(s)) {
-        case 3: // Write only
-            ret = 0;
-            break;
-        default:
-            ret = s->dregs[CS_RAP(s)];
-            break;
-        }
+        ret = s->dregs[CS_RAP(s)];
         trace_cs4231_mem_readl_dreg(CS_RAP(s), ret);
         break;
     case CS_CSR:
