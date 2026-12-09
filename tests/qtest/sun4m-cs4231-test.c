@@ -40,12 +40,15 @@
 
 #define APC_IP          0x00800000
 #define APC_PI          0x00400000
+#define APC_EI          0x00100000
 #define APC_IE          0x00080000
 #define APC_PIE         0x00040000
+#define APC_EIE         0x00010000
 #define APC_PMI         0x00008000
 #define APC_PM          0x00004000
 #define APC_PD          0x00002000
 #define APC_PMIE        0x00001000
+#define APC_PPAUSE      0x00000080
 #define APC_PDMA_GO     0x00000008
 #define APC_ENABLES     (APC_IE | APC_PIE | APC_PMIE | APC_PDMA_GO)
 
@@ -68,6 +71,10 @@
 #define CS_LEVEL        5               /* processor level, the "intr" */
 #define CS_INTBIT       9               /* system bit: SBus level 3 */
 #define OTHER_LEVELS    ((1u << 9) | (1u << 11))    /* not these */
+#define IOMMU_INTBIT    30              /* system bit: the IOMMU, level 15 */
+#define IOMMU_PGFLUSH   (IOMMU_BASE + 0x18)
+#define IOMMU_AFSR      (IOMMU_BASE + 0x1000)
+#define IOMMU_AFSR_ERR  0x80000000
 
 /* Two u-law values and what they decode to (G.711) */
 #define ULAW_POS        0xa0
@@ -816,6 +823,239 @@ static void test_migrate_fifo(void)
     unlink(path);
 }
 
+/*
+ * Registers read back what was written, I3 (right auxiliary #2 input)
+ * too: Solaris 8 and 9 write 0x88 to it and check. Its neighbours and the
+ * read only registers come first, as they were before I3 could be read.
+ */
+#define CS_AUX2_L       2
+#define CS_AUX2_R       3
+#define CS_AUX1_L       4
+#define CS_AUX1_R       5
+#define CS_ESI          11
+#define CS_VERSION      25
+
+static void test_registers(void)
+{
+    QTestState *qts = qtest_init("-machine SS-5,audiodev=snd0 "
+                                 "-audiodev none,id=snd0");
+    uint8_t ver = codec_read(qts, CS_VERSION);
+
+    /* The other auxiliary inputs read back, each its own value */
+    codec_write(qts, CS_AUX2_L, 0x9f);
+    codec_write(qts, CS_AUX1_L, 0x84);
+    codec_write(qts, CS_AUX1_R, 0x85);
+    g_assert_cmphex(codec_read(qts, CS_AUX2_L), ==, 0x9f);
+    g_assert_cmphex(codec_read(qts, CS_AUX1_L), ==, 0x84);
+    g_assert_cmphex(codec_read(qts, CS_AUX1_R), ==, 0x85);
+
+    /* I11 and I25 ignore writes */
+    codec_write(qts, CS_ESI, 0xff);
+    g_assert_cmphex(codec_read(qts, CS_ESI), ==, 0);
+    codec_write(qts, CS_VERSION, ver ^ 0xff);
+    g_assert_cmphex(codec_read(qts, CS_VERSION), ==, ver);
+
+    /* I3: what was written, and its neighbours keep theirs */
+    codec_write(qts, CS_AUX2_R, 0x88);
+    g_assert_cmphex(codec_read(qts, CS_AUX2_R), ==, 0x88);
+    codec_write(qts, CS_AUX2_R, 0x1f);
+    g_assert_cmphex(codec_read(qts, CS_AUX2_R), ==, 0x1f);
+    g_assert_cmphex(codec_read(qts, CS_AUX2_L), ==, 0x9f);
+    g_assert_cmphex(codec_read(qts, CS_AUX1_L), ==, 0x84);
+
+    /* A reset clears it, as it does the others */
+    qtest_writel(qts, APC_CSR, 0x1);
+    g_assert_cmphex(codec_read(qts, CS_AUX2_L), ==, 0);
+    g_assert_cmphex(codec_read(qts, CS_AUX2_R), ==, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * SunOS 4.1.4's abort of a play (Ctrl-C, AUDIO_FLUSH), in its order: with
+ * one buffer playing and the next loaded it pauses the APC, reads the
+ * counts, turns PEN off and unmaps the buffers. At the next open it
+ * unpauses, loads only a next buffer and turns PEN on. That buffer must be
+ * the first one played, with its PI, and nothing may be read from the
+ * unmapped pages: the IOMMU's fault interrupt is level 15, which SunOS
+ * never clears. The old current buffer was played from them.
+ */
+#define BUF3_OFFSET     0x2000          /* the new buffer, on the third page */
+
+static void test_pause_abort(void)
+{
+    QTestState *qts;
+    uint8_t buf[BUF_LEN];
+    uint32_t csr;
+    int64_t t;
+
+    qts = qtest_init("-machine SS-5,audiodev=snd0 "
+                     "-audiodev none,id=snd0");
+    qtest_writel(qts, IOPTE_TABLE, (BUF_RAM >> 4) | 0x2);
+    qtest_writel(qts, IOPTE_TABLE + 4, ((BUF_RAM + BUF2_OFFSET) >> 4) | 0x2);
+    qtest_writel(qts, IOPTE_TABLE + 8, ((BUF_RAM + BUF3_OFFSET) >> 4) | 0x2);
+    qtest_writel(qts, IOMMU_BASE + 4, IOPTE_TABLE >> 4);
+    qtest_writel(qts, IOMMU_BASE, 0x1);
+    memset(buf, ULAW_POS, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM, buf, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM + BUF2_OFFSET, buf, sizeof(buf));
+    memset(buf, ULAW_NEG, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM + BUF3_OFFSET, buf, sizeof(buf));
+
+    /* The first play: one buffer taken, the next loaded, 20 ms in */
+    codec_write(qts, CS_PFMT, CS_PFMT_ULAW_8K);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA);
+    qtest_writel(qts, APC_PNC, BUF_LEN);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    codec_write(qts, CS_ICONF, CS_PEN);
+    wait_csr(qts, APC_PI, 100);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_ENABLES);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA + BUF2_OFFSET);
+    qtest_writel(qts, APC_PNC, BUF_LEN);
+    qtest_clock_step(qts, 20 * 1000 * 1000);
+
+    /* The abort: pause, PMI cleared, the counts read, PEN off, unmapped */
+    qtest_writel(qts, APC_CSR, APC_ENABLES | APC_PPAUSE);
+    g_assert_true(qtest_readl(qts, APC_CSR) & APC_PM);
+    qtest_writel(qts, APC_CSR, APC_PMI | APC_ENABLES | APC_PPAUSE);
+    g_assert_cmpuint(qtest_readl(qts, APC_PNC), ==, BUF_LEN);
+    g_assert_cmpuint(qtest_readl(qts, APC_PC), <, BUF_LEN);
+    g_assert_cmpuint(qtest_readl(qts, APC_PC), >, 0);
+    codec_write(qts, CS_ICONF, 0);
+    qtest_writel(qts, IOPTE_TABLE, 0);
+    qtest_writel(qts, IOPTE_TABLE + 4, 0);
+    qtest_writel(qts, IOMMU_PGFLUSH, BUF_DVMA);
+    qtest_writel(qts, IOMMU_PGFLUSH, BUF_DVMA + BUF2_OFFSET);
+    qtest_clock_step(qts, 500 * 1000 * 1000);
+
+    /* The next open: PIE off, unpaused, a new next buffer, PEN */
+    qtest_writel(qts, APC_CSR, (APC_ENABLES & ~APC_PIE) | APC_PPAUSE);
+    qtest_writel(qts, APC_CSR, APC_ENABLES & ~APC_PIE);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA + BUF3_OFFSET);
+    qtest_writel(qts, APC_PNC, BUF_LEN);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    codec_write(qts, CS_ICONF, CS_PEN);
+
+    /* Nothing faulted, and the new buffer is taken at once, with its PI */
+    t = wait_csr(qts, APC_PI, 200);
+    g_assert_false(qtest_readl(qts, INTCTL_SYS) & (1u << IOMMU_INTBIT));
+    g_assert_false(qtest_readl(qts, IOMMU_AFSR) & IOMMU_AFSR_ERR);
+    g_assert_cmpint(t, <=, 20);
+    g_assert_cmphex(qtest_readl(qts, APC_PVA) & 0xfffff000, ==,
+                    BUF_DVMA + BUF3_OFFSET);
+
+    /* It plays to the end and the pipe runs empty, still without a fault */
+    qtest_writel(qts, APC_CSR, APC_PI | APC_ENABLES);
+    t = wait_csr(qts, APC_PMI, 300);
+    g_assert_cmpint(t, >=, 80);
+    g_assert_cmpint(t, <=, 130);
+    csr = qtest_readl(qts, APC_CSR);
+    g_assert_cmphex(csr & (APC_PM | APC_PD), ==, APC_PM | APC_PD);
+    g_assert_false(qtest_readl(qts, INTCTL_SYS) & (1u << IOMMU_INTBIT));
+    g_assert_false(qtest_readl(qts, IOMMU_AFSR) & IOMMU_AFSR_ERR);
+    qtest_quit(qts);
+}
+
+/*
+ * A pause with PEN on keeps the buffers, with or without the abort above:
+ * at the resume the APC goes on where it stopped. Paused 20 ms into a
+ * 100 ms buffer, when the APC has taken 70 ms of it, the 50 ms taken
+ * ahead play during the pause, as before; after the resume the other
+ * 30 ms play, then the next buffer with its PI (about 40 ms after the
+ * resume, at the audio callbacks), and the pipe runs empty 100 ms later.
+ */
+static void test_pause_resume(void)
+{
+    QTestState *qts;
+    uint8_t buf[BUF_LEN];
+    int64_t t;
+
+    qts = qtest_init("-machine SS-5,audiodev=snd0 "
+                     "-audiodev none,id=snd0");
+    qtest_writel(qts, IOPTE_TABLE, (BUF_RAM >> 4) | 0x2);
+    qtest_writel(qts, IOPTE_TABLE + 4, ((BUF_RAM + BUF2_OFFSET) >> 4) | 0x2);
+    qtest_writel(qts, IOMMU_BASE + 4, IOPTE_TABLE >> 4);
+    qtest_writel(qts, IOMMU_BASE, 0x1);
+    memset(buf, ULAW_POS, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM, buf, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM + BUF2_OFFSET, buf, sizeof(buf));
+
+    codec_write(qts, CS_PFMT, CS_PFMT_ULAW_8K);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA);
+    qtest_writel(qts, APC_PNC, BUF_LEN);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    codec_write(qts, CS_ICONF, CS_PEN);
+    wait_csr(qts, APC_PI, 100);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_ENABLES);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA + BUF2_OFFSET);
+    qtest_writel(qts, APC_PNC, BUF_LEN);
+    qtest_clock_step(qts, 20 * 1000 * 1000);
+
+    qtest_writel(qts, APC_CSR, APC_ENABLES | APC_PPAUSE);
+    qtest_clock_step(qts, 200 * 1000 * 1000);
+    g_assert_false(qtest_readl(qts, APC_CSR) & (APC_PI | APC_PMI));
+    g_assert_cmpuint(qtest_readl(qts, APC_PNC), ==, BUF_LEN);
+
+    qtest_writel(qts, APC_CSR, APC_ENABLES);
+    t = wait_csr(qts, APC_PI, 300);
+    g_assert_cmpint(t, >=, 30);
+    g_assert_cmpint(t, <=, 50);
+    g_assert_cmphex(qtest_readl(qts, APC_PVA) & 0xfffff000, ==,
+                    BUF_DVMA + BUF2_OFFSET);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_ENABLES);
+    t = wait_csr(qts, APC_PMI, 300);
+    g_assert_cmpint(t, >=, 80);
+    g_assert_cmpint(t, <=, 130);
+    g_assert_false(qtest_readl(qts, INTCTL_SYS) & (1u << IOMMU_INTBIT));
+    qtest_quit(qts);
+}
+
+/*
+ * A buffer at a DVMA address without an IOMMU mapping: the APC stops with
+ * EI (EIE enabled, as SunOS has it) at its first read of it, the buffers
+ * are dropped and the pipe is empty, and it does not read the address
+ * again: once the IOMMU's fault is cleared it stays clear. Before, the APC
+ * read it again at every audio callback and played what it got.
+ */
+static void test_dma_error(void)
+{
+    QTestState *qts;
+    uint32_t csr;
+
+    qts = qtest_init("-machine SS-5,audiodev=snd0 "
+                     "-audiodev none,id=snd0");
+    qtest_writel(qts, IOMMU_BASE + 4, IOPTE_TABLE >> 4);
+    qtest_writel(qts, IOMMU_BASE, 0x1);         /* nothing mapped */
+    codec_write(qts, CS_PFMT, CS_PFMT_ULAW_8K);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA);
+    qtest_writel(qts, APC_PNC, BUF_LEN);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES | APC_EIE);
+    codec_write(qts, CS_ICONF, CS_PEN);
+
+    /* EI; the buffer was taken from the next registers first (its PI) */
+    g_assert_cmpint(wait_csr(qts, APC_EI, 100), <=, 20);
+    csr = qtest_readl(qts, APC_CSR);
+    g_assert_cmphex(csr & (APC_IP | APC_EI | APC_PM | APC_PD), ==,
+                    APC_IP | APC_EI | APC_PM | APC_PD);
+    g_assert_cmpuint(qtest_readl(qts, APC_PC), ==, 0);
+    g_assert_true(level_pending(qts, CS_LEVEL));
+
+    /* EI and PI cleared with 1s: the line goes */
+    qtest_writel(qts, APC_CSR, APC_EI | APC_PI | APC_ENABLES | APC_EIE);
+    g_assert_false(qtest_readl(qts, APC_CSR) & (APC_EI | APC_PI | APC_IP));
+    g_assert_false(level_pending(qts, CS_LEVEL));
+
+    /* The fault, once: cleared, it does not come back, and no PMI */
+    g_assert_true(qtest_readl(qts, INTCTL_SYS) & (1u << IOMMU_INTBIT));
+    g_assert_true(qtest_readl(qts, IOMMU_AFSR) & IOMMU_AFSR_ERR);
+    qtest_writel(qts, IOMMU_AFSR, 0);
+    g_assert_false(qtest_readl(qts, INTCTL_SYS) & (1u << IOMMU_INTBIT));
+    qtest_clock_step(qts, 100 * 1000 * 1000);
+    g_assert_false(qtest_readl(qts, INTCTL_SYS) & (1u << IOMMU_INTBIT));
+    g_assert_false(qtest_readl(qts, IOMMU_AFSR) & IOMMU_AFSR_ERR);
+    g_assert_false(qtest_readl(qts, APC_CSR) & (APC_PMI | APC_EI | APC_IP));
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -830,6 +1070,10 @@ int main(int argc, char **argv)
     qtest_add_func("sun4m-cs4231/codec-int", test_codec_int);
     qtest_add_func("sun4m-cs4231/mid-stop", test_mid_stop);
     qtest_add_func("sun4m-cs4231/migrate-fifo", test_migrate_fifo);
+    qtest_add_func("sun4m-cs4231/registers", test_registers);
+    qtest_add_func("sun4m-cs4231/pause-abort", test_pause_abort);
+    qtest_add_func("sun4m-cs4231/pause-resume", test_pause_resume);
+    qtest_add_func("sun4m-cs4231/dma-error", test_dma_error);
 
     return g_test_run();
 }
