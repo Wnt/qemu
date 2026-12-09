@@ -14,7 +14,7 @@ VP/ix runs MS-DOS 3.30 under UNIX: type vpix on the console. Z: is the UNIX file
 The disk: / 30 MB, /usr 227 MB, /usr2 225 MB, about 406 MB free.
 The clock is the host's local time. The time zone is PST8PDT: change TZ in /etc/TIMEZONE.
 The terminal holds the QEMU monitor: change fd0 file.img inserts a 1.2 MB 5.25" floppy image.
-Shut down: as root on the console (not from telnet), cd /; shutdown -y -g0 -i0. Wait for "The system is down.", then type quit at the (qemu) prompt.
+Shut down: as root on the console (not from telnet), cd /; shutdown -y -g0 -i0. Wait for "Press any key to reboot." (it comes a second after "The system is down."; quit before it and / needs a file system check at the next boot), then type quit at the (qemu) prompt.
 macOS: if the binary is blocked, run xattr -cr . in this folder.
 
 AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-i386" -mcp-bridge (on an Intel Mac bin/macos-x86_64, on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard and serial ports of the running VM. See MCP.md in the QEMU source.
