@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Zero the free space of an A/UX root file system (4.2 BSD UFS) in a disk image,
+# Zero the free space of a big-endian BSD file system (UFS) in a disk image,
 # before a kit is packed: all free blocks and free fragments, read from the
-# cylinder groups' free maps. Run it on a copy, after A/UX was shut down cleanly.
-# A fill from inside A/UX leaves the free fragments of partly used blocks alone,
-# with the old data of deleted files in them.
-# START is the partition's first 512-byte sector in the Apple partition map
-# ("UNIX Root&Usr slice 0"). Without --write it only counts.
+# cylinder groups' free maps. Run it on a copy, after the guest was shut down
+# cleanly. A fill from inside the guest leaves the free fragments of partly used
+# blocks alone, with the old data of deleted files in them, and on MachTen also
+# the 10% that the file system keeps free (minfree), even for root.
+# A/UX: 4.2 BSD cylinder groups. START is the partition's first 512-byte sector
+# in the Apple partition map ("UNIX Root&Usr slice 0").
+# Power MachTen: 4.4 BSD cylinder groups, in a file on the HFS volume (one
+# extent). START is the sector of that file in the disk image: find the
+# superblock magic 0x011954 at 8192 + 1372 bytes into it.
+# Without --write it only counts.
 # usage: python3 -I ffszero.py IMAGE START [--write]
 import struct
 import sys
@@ -29,19 +34,26 @@ def L(o): return struct.unpack(">i", sb[o:o + 4])[0]
 cblkno, cgoffset, cgmask = L(12), L(24), L(28)
 size, ncg, bsize, fsize, frag, fpg = L(36), L(44), L(48), L(52), L(56), L(188)
 if struct.unpack(">i", sb[1372:1376])[0] != 0x011954:
-    sys.exit("no 4.2 BSD file system at that sector")
+    sys.exit("no BSD file system at that sector")
 print("%d frags of %d bytes, %d cylinder groups" % (size, fsize, ncg))
 zero = bytes(fsize)
 free = dirty = 0
 for c in range(ncg):
     base = fpg * c
     cg = rd(part + (base + cgoffset * (c & ~cgmask) + cblkno) * fsize, bsize)
-    # struct cg: cg_cgx at 12, cg_cs at 24, cg_magic at 980, cg_free at 984
+    # struct cg: cg_cgx at 12, cg_cs at 24. 4.2 BSD: cg_magic at 980, cg_free
+    # at 984. 4.4 BSD: cg_magic at 4, the offset of the free map at 96.
     cgx, nbfree, nffree = (struct.unpack(">i", cg[o:o + 4])[0] for o in (12, 28, 36))
-    if cgx != c or struct.unpack(">i", cg[980:984])[0] != 0x090255:
+    if struct.unpack(">i", cg[4:8])[0] == 0x090255:
+        freemap = struct.unpack(">i", cg[96:100])[0]
+    elif struct.unpack(">i", cg[980:984])[0] == 0x090255:
+        freemap = 984
+    else:
+        sys.exit("cylinder group %d: bad header" % c)
+    if cgx != c:
         sys.exit("cylinder group %d: bad header" % c)
     n = min(fpg, size - base)
-    bits = [i for i in range(n) if cg[984 + (i >> 3)] & (1 << (i & 7))]
+    bits = [i for i in range(n) if cg[freemap + (i >> 3)] & (1 << (i & 7))]
     if len(bits) != nbfree * frag + nffree:
         sys.exit("cylinder group %d: free map and summary differ" % c)
     for i in bits:
