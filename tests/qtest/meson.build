@@ -279,7 +279,19 @@ qtests_sparc = ['prom-env-test', 'm48t59-test', 'boot-serial-test',
                 'sun4m-solaris-smp-idle-test',
                 'sun4m-fsr-rd-test',
                 'sun4m-cs4231-test',
-                'sun4m-esp-test'] + \
+                'sun4m-esp-test',
+                'sun4m-mmu-ctx-ifetch-test',
+                'sun4m-boot-mode-ifetch-test',
+                'sun4m-bus-error-trap-test',
+                'sun4m-fp-deferred-trap-test',
+                'sun4m-onboard-sbus-test',
+                'sun4m-ledma-test',
+                'sun4m-dbri-test',
+                'sun4m-nvram-test',
+                'sun4m-escc-break-test',
+                'sun4m-ecc-test',
+                'sun4m-viking-diag-test',
+                'sun4m-slavio-timer-test'] + \
   qtests_filter
 
 qtests_sparc64 = \

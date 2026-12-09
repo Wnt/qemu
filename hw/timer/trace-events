@@ -3,6 +3,7 @@
 # slavio_timer.c
 slavio_timer_get_out(uint64_t limit, uint32_t counthigh, uint32_t count) "limit 0x%"PRIx64" count 0x%x0x%08x"
 slavio_timer_irq(uint32_t counthigh, uint32_t count) "callback: count 0x%x0x%08x"
+slavio_timer_read_ahead(uint64_t count, uint64_t read) "count 0x%016"PRIx64" read as 0x%016"PRIx64
 slavio_timer_mem_readl_invalid(uint64_t addr) "invalid read address 0x%"PRIx64
 slavio_timer_mem_readl(uint64_t addr, uint32_t ret) "read 0x%"PRIx64" = 0x%08x"
 slavio_timer_mem_writel(uint64_t addr, uint32_t val) "write 0x%"PRIx64" = 0x%08x"
