@@ -47,4 +47,11 @@ struct NvramClass {
     void (*toggle_lock)(Nvram *obj, int lock);
 };
 
+/*
+ * True if the NVRAM of a sysbus M48Txx was loaded from an image (its
+ * "drive" property) that was not blank: the board must not write its
+ * default contents over it.
+ */
+bool m48t59_nvram_restored(Nvram *nvram);
+
 #endif /* HW_RTC_M48T59_H */
