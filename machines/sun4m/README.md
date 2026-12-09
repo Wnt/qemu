@@ -78,6 +78,33 @@ The qtests `sun4m-solaris-idle-test`, `sun4m-solaris-smp-idle-test`,
 `sun4m-pil-delay-slot-test`, `sun4m-apc-test` and `sun4m-mmu-nofault-test`
 check these, and `am53c974-test` (i386) the ESP.
 
+## OpenBIOS
+
+`pc-bios/openbios-sparc32` is built with LEMU's patches
+([../openbios](../openbios/README.md) has the list and the build script).
+What changes for a guest:
+
+- **Default boot.** OpenBIOS listed every empty SCSI target as a device, and
+  the default boot (`disk:a disk`) failed when the disk was on target 3,
+  where the SS-5 has it. Now only the devices that are there are listed,
+  and `disk` is the disk.
+- **Stop-A.** Stop-A (L1-A) on a running Solaris or SunOS, or a break on
+  Solaris's serial console, turned the machine off. It now stops at the
+  `ok` prompt, `go` resumes the guest and `boot` resets the machine first.
+- **Solaris 2.3 and 2.4** get past their boot block and the kernel's first
+  firmware calls.
+- **Console bell.** The first BEL on a frame buffer console of Solaris or
+  SunOS left the screen inverted and the console hung.
+- **Sound.** The SS-5's CS4231 is at SBus level 5, processor level 9, as on
+  the real machine, and the firmware's `intr` says so (`0x39`). Before,
+  Solaris waited at a level the codec did not raise.
+- **LX, Voyager, SPARCClassic and SPARCbook** no longer get the nodes of a
+  codec or a power controller they don't have: Linux and NetBSD crashed on
+  them.
+
+`tests/functional/sparc/test_openbios.py` checks the device tree at the
+firmware's prompt.
+
 ## Keyboard and mouse
 
 Both are on one serial chip (`hw/char/escc.c`): the keyboard on channel A,
