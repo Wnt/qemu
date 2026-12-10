@@ -31,6 +31,8 @@
 #include "gdbstub/helpers.h"
 #include "fpu/softfloat.h"
 #include "qemu/qemu-print.h"
+#include "qemu/main-loop.h"
+#include "hw/core/irq.h"
 
 #define SIGNBIT (1u << 31)
 
@@ -1574,6 +1576,8 @@ void HELPER(pflush)(CPUM68KState *env, uint32_t addr, uint32_t opmode)
 
 void HELPER(reset)(CPUM68KState *env)
 {
-    /* FIXME: reset all except CPU */
+    /* RESET resets the devices on the bus, not the CPU */
+    BQL_LOCK_GUARD();
+    qemu_irq_pulse(env_archcpu(env)->reset_out);
 }
 #endif /* !CONFIG_USER_ONLY */
