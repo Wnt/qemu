@@ -12,6 +12,10 @@ DEF_HELPER_3(solaris_idle_mp, void, env, tl, tl)
 #else
 DEF_HELPER_FLAGS_2(wrpil, TCG_CALL_NO_RWG, void, env, tl)
 DEF_HELPER_2(wrgl, void, env, tl)
+#ifndef CONFIG_USER_ONLY
+DEF_HELPER_6(sparc64_idle, void, env, tl, tl, tl, tl, tl)
+DEF_HELPER_4(sparc64_idle_linux, void, env, tl, tl, tl)
+#endif
 DEF_HELPER_2(wrpstate, void, env, tl)
 DEF_HELPER_1(done, void, env)
 DEF_HELPER_1(retry, void, env)
@@ -98,6 +102,9 @@ DEF_HELPER_FLAGS_2(fxtoq, TCG_CALL_NO_WG, i128, env, s64)
 DEF_HELPER_FLAGS_2(fdtos, TCG_CALL_NO_WG, f32, env, f64)
 DEF_HELPER_FLAGS_2(fstod, TCG_CALL_NO_WG, f64, env, f32)
 DEF_HELPER_FLAGS_2(fqtos, TCG_CALL_NO_WG, f32, env, i128)
+#if !defined(TARGET_SPARC64) && !defined(CONFIG_USER_ONLY)
+DEF_HELPER_FLAGS_3(fp_deferred_trap, TCG_CALL_NO_WG, noreturn, env, tl, i32)
+#endif
 DEF_HELPER_FLAGS_2(fstoq, TCG_CALL_NO_WG, i128, env, f32)
 DEF_HELPER_FLAGS_2(fqtod, TCG_CALL_NO_WG, f64, env, i128)
 DEF_HELPER_FLAGS_2(fdtoq, TCG_CALL_NO_WG, i128, env, f64)

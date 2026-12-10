@@ -16,6 +16,7 @@ compiles the same code 15 times, with slightly different features.
 | qemu-system-ppc | aos40amigaone | `../amigaone/release/mkrelease.sh` |
 | qemu-system-ppc | aos41sam440ep | `../sam440ep/release/mkrelease.sh` |
 | qemu-system-ppc | aos41feu1pegasos2, morphos321pegasos2 | `../pegasos2/release/mkrelease.sh` |
+| qemu-system-ppc | machten414mac99 | `../mac99/release/mkrelease.sh` |
 | qemu-system-ppc | beos11d7bebox, beos11d71bebox, beosdr8bebox, beosprbebox, beospr2bebox, beosr3bebox, beosr4bebox, beosr45bebox, beosr5bebox | `../bebox/release/mkrelease.sh` |
 | qemu-system-ppc64 | aix53pseries, aix61pseries, aix71pseries, aix72pseries, aix73pseries | `../pseries/release/mkrelease.sh` |
 | qemu-system-alpha | nt31axp, nt351axp, nt40axp, vms15axp | `../jensen/release/pack.sh` |
@@ -24,10 +25,10 @@ compiles the same code 15 times, with slightly different features.
 | qemu-system-hppa | hpux1020b160l, hpux905-715, hpux907-715, hpux1100b160l, hpux11v1b160l, hpux11v2c3700, hpux11v3a400 | `../hppa/release/mkrelease.sh` |
 | qemu-system-i386 | nt31x86, nt351x86, nt40x86, aix13ps2, aix13ps2-tcf, dellunix22, dgux420x86, sinixz542, unixware10x86, xenix234x86, 386ix20x86 | `../pc/release/pack.sh` |
 | qemu-system-sparc | sunos414 | `../sun4m/release/mkrelease.sh` |
-| qemu-system-m68k | aux311q800 | `../q800/release/mkrelease.sh` |
+| qemu-system-m68k | aux311q800, machten23q800 | `../q800/release/mkrelease.sh` |
 | qemu-system-m68k | ns08computer, ns09computer, ns10computer, ns10acomputer, ns20cube, ns21color, ns22computer, ns30station, ns31turbo, ns32cube, ns33station, ns33turbocolor, os40cubeturbo, os42color | `../next/release/mkrelease.sh` |
 | qemu-system-m68k | lisaos-1.0-lisa, lisaos-1.2-lisa, lisaos-2.0-lisa2, lisaos-3.1-lisa2, lisaos-3.0-lisa210, lisabasic-2.0-lisa2, lisaworkshop-2.0-lisa210, lisaworkshop-3.0-lisa210, uniplus-1.4-lisa210, xenix-3.0-lisa210, macworksxl-3.0-macxl | `../lisa/release/mkrelease.sh` |
-| qemu-system-ia64 | hpux11v3rx2660, openvms84rx2660, w2k3ia64, w2k8ia64, aix51i2000 | `../ia64/release/mkrelease.sh` |
+| qemu-system-ia64 | hpux11v3rx2660, openvms84rx2660, w2k3ia64, w2k8ia64, aix51i2000, hpux1120i2000 | `../ia64/release/mkrelease.sh` |
 
 Run them on an Apple Silicon Mac with Homebrew, Rosetta and Docker. The
 Linux and Windows builds run in Docker. The Intel Mac build is
@@ -160,9 +161,12 @@ these folders in place of their own build, for example:
     sh ../hppa/release/mkrelease.sh hpux11v3 VMDIR STAGE/hppa hpux11v3a400-lemu.tar.lz
     sh ../sun4m/release/mkrelease.sh sunos414 VMDIR STAGE/sparc sunos414-lemu.tar.lz
     sh ../q800/release/mkrelease.sh aux311 VMDIR STAGE/m68k aux311q800-lemu.tar.lz
+    sh ../q800/release/mkrelease.sh machten23 VMDIR STAGE/m68k machten23q800-lemu.tar.lz
+    sh ../mac99/release/mkrelease.sh machten414 VMDIR STAGE/ppc machten414mac99-lemu.tar.lz
     sh ../next/release/mkrelease.sh ns33station VMDIR STAGE/m68k ns33station-lemu.tar.lz
     sh ../lisa/release/mkrelease.sh los31 VMDIR STAGE/m68k lisaos-3.1-lisa2-lemu.tar.lz
     sh ../ia64/release/mkrelease.sh hpux1131 VMDIR STAGE/ia64 hpux11v3rx2660-lemu.tar.lz
+    sh ../ia64/release/mkrelease.sh hpux1120 VMDIR STAGE/ia64 hpux1120i2000-lemu.tar.lz
 
 - `VMDIR`, `SRCDIR` and `KITDIR` hold the guest files: disk, NVRAM and
   firmware. See each machine's notes.
@@ -178,7 +182,7 @@ these folders in place of their own build, for example:
   run.sh` makes run.sh pick `bin/macos-x86_64`. A boot to the login is
   enough.
 - Linux: `../rm200/release/ltest.sh amd64|arm64 IMAGE KITCOPY`,
-  `../jensen/release/ltest.sh` and, for the PowerPC, HP-UX, SunOS and
-  A/UX kits, `ltest-ppc.sh amd64|arm64 KITCOPY BINARY`. Use
+  `../jensen/release/ltest.sh` and, for the PowerPC, HP-UX, SunOS,
+  A/UX and MachTen kits, `ltest-ppc.sh amd64|arm64 KITCOPY BINARY`. Use
   copies of the unpacked kits: a boot writes to the disk.
 - The Windows builds are not run.

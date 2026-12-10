@@ -62,6 +62,13 @@
 #define DMA_DRAIN_FIFO 0x40
 #define DMA_RESET 0x80
 
+/*
+ * The Ethernet channel's fourth register (E_BASE_ADDR in DMA2.txt) holds
+ * the upper 8 bits of the lance's 32-bit DVMA addresses and "defaults to
+ * 0xff". Solaris 2.6's le driver never writes it.
+ */
+#define LEDMA_BASE_ADDR_RESET 0xff000000
+
 /* XXX SCSI and ethernet should have different read-only bit masks */
 #define DMA_CSR_RO_MASK 0xfe000007
 
@@ -243,6 +250,9 @@ static void sparc32_dma_device_reset(DeviceState *d)
 
     memset(s->dmaregs, 0, DMA_SIZE);
     s->dmaregs[0] = DMA_VER;
+    if (object_dynamic_cast(OBJECT(d), TYPE_SPARC32_LEDMA_DEVICE)) {
+        s->dmaregs[3] = LEDMA_BASE_ADDR_RESET;
+    }
 }
 
 static const VMStateDescription vmstate_sparc32_dma_device = {

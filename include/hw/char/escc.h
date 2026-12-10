@@ -11,6 +11,7 @@
 #include "chardev/char-serial.h"
 #include "hw/core/sysbus.h"
 #include "qemu/bitmap.h"
+#include "qemu/timer.h"
 #include "ui/input.h"
 #include "qom/object.h"
 
@@ -61,6 +62,11 @@ typedef struct ESCCChannelState {
     int sunmouse_dx;
     int sunmouse_dy;
     int sunmouse_buttons;
+    /* a break on the line, and the latched external/status interrupt */
+    bool brk;
+    bool brk_wait;
+    bool ext_ip;
+    QEMUTimer *brk_timer;
 } ESCCChannelState;
 
 struct ESCCState {

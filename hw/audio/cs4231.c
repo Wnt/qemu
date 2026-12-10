@@ -53,9 +53,21 @@
  * what lies past the codec's position is dropped, as on the real chip,
  * whose FIFO holds a few samples: Linux stops when its last period has
  * played, with the APC up to 50 ms into the next period of its ring, and
- * those old samples must not be heard. A pause or PEN off drops nothing:
- * SunOS pauses and turns PEN off as soon as the pipe shows empty, which
- * is when the APC has taken the last buffer, not when it has been played.
+ * those old samples must not be heard. A pause or PEN off alone drops
+ * nothing: SunOS pauses and turns PEN off as soon as the pipe shows empty,
+ * which is when the APC has taken the last buffer, not when it has been
+ * played, and a pause with PEN on goes on where it stopped.
+ *
+ * SunOS 4.1.4 aborts a play (a signal, or AUDIO_FLUSH) the same way but
+ * with buffers still loaded: it pauses the APC, which then reads as empty
+ * (PM), reads the counts, turns PEN off and frees the buffers' IOMMU
+ * mappings. It never turns PDMA_GO off. At the next open it only unpauses
+ * and loads a next buffer. So PEN going off while the APC is paused with a
+ * current or next buffer loaded is a stop, as PDMA_GO off is: the buffers
+ * and what lies past the codec's position are dropped. Kept, the old
+ * current buffer was played at the next open from its unmapped DVMA
+ * address, and the IOMMU's level 15 interrupt, which SunOS never clears,
+ * froze the machine.
  *
  * The interrupts are not raised when the samples are taken but when the
  * codec clock gets to that point, as on the real chip: PI when the
@@ -75,6 +87,11 @@
  * write to the status register clears them all. SunOS and Solaris never
  * clear them, so they do not drive the interrupt line, which follows
  * the APC CSR only.
+ *
+ * A playback buffer the APC cannot read (no IOMMU mapping: an SBus error)
+ * stops the playback DMA with EI, the error interrupt: the buffers are
+ * dropped, and nothing of the failed read is played. The APC does not
+ * read the same address again on every audio callback.
  *
  * Capture is not done: its registers keep what is written, and the
  * capture pipe always reads as empty.
@@ -474,6 +491,21 @@ static void cs_convert(CSState *s, const uint8_t *in, int16_t *out,
     }
 }
 
+/*
+ * A playback buffer could not be read: the APC stops taking samples, drops
+ * the buffers and raises EI. What it took before still plays.
+ */
+static void cs_play_dma_error(CSState *s)
+{
+    trace_cs4231_play_dma_error(s->regs[CS_PVA], s->regs[CS_PC]);
+    s->regs[CS_CSR] |= APC_EI;
+    s->regs[CS_PC] = 0;
+    s->play_next = false;
+    s->pi_at = -1;
+    s->pmi_at = -1;
+    cs_update_irq(s);
+}
+
 /* Take samples from the DMA buffers into the FIFO */
 static void cs_play_feed(CSState *s, int64_t now)
 {
@@ -518,8 +550,12 @@ static void cs_play_feed(CSState *s, int64_t now)
             if (units == 0) {
                 break;
             }
-            dma_memory_read(cs_dma_as(s), s->regs[CS_PVA], in,
-                            units * unit_in, MEMTXATTRS_UNSPECIFIED);
+            if (dma_memory_read(cs_dma_as(s), s->regs[CS_PVA], in,
+                                units * unit_in,
+                                MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                cs_play_dma_error(s);
+                break;
+            }
             cs_convert(s, in, s->fifo + s->fifo_len / 2, units);
             s->fifo_len += units * unit_out;
             s->regs[CS_PVA] += units * unit_in;
@@ -581,6 +617,16 @@ static void cs_play_drop(CSState *s, int64_t now)
     cs_play_units(s, &unit_in, &unit_out);
     s->fifo_len -= cs_fifo_ahead(s, now, unit_out) * unit_out;
     s->play_end = MIN(s->play_end, now);
+}
+
+/* The driver stopped playback: drop the buffers and what was taken ahead */
+static void cs_play_abort(CSState *s)
+{
+    s->regs[CS_PC] = 0;
+    s->play_next = false;
+    s->pi_at = -1;
+    s->pmi_at = -1;
+    cs_play_drop(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 }
 
 /*
@@ -704,14 +750,7 @@ static uint64_t cs_mem_read(void *opaque, hwaddr addr,
     saddr = addr >> 2;
     switch (saddr) {
     case CS_IDR:
-        switch (CS_RAP(s)) {
-        case 3: // Write only
-            ret = 0;
-            break;
-        default:
-            ret = s->dregs[CS_RAP(s)];
-            break;
-        }
+        ret = s->dregs[CS_RAP(s)];
         trace_cs4231_mem_readl_dreg(CS_RAP(s), ret);
         break;
     case CS_CSR:
@@ -768,7 +807,15 @@ static void cs_mem_write(void *opaque, hwaddr addr,
             cs_play_update(s);
             break;
         case CS_ICONF:
+            was_on = s->dregs[CS_ICONF] & CS_PEN;
             s->dregs[CS_RAP(s)] = val;
+            if (was_on && !(val & CS_PEN) &&
+                (s->regs[CS_CSR] & APC_PPAUSE) &&
+                (s->regs[CS_PC] != 0 || s->play_next)) {
+                /* SunOS's abort of a play; see the top */
+                cs_play_abort(s);
+                cs_play_irqs(s);
+            }
             cs_play_update(s);
             break;
         case CS_IRQSTAT:
@@ -804,11 +851,7 @@ static void cs_mem_write(void *opaque, hwaddr addr,
         s->regs[CS_CSR] = csr;
         if (was_go && !(csr & APC_PDMA_GO)) {
             /* playback DMA off: drop what it still had */
-            s->regs[CS_PC] = 0;
-            s->play_next = false;
-            s->pi_at = -1;
-            s->pmi_at = -1;
-            cs_play_drop(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            cs_play_abort(s);
         }
         cs_play_update(s);
         /* a PMI may have waited for this PI to be cleared */
@@ -978,6 +1021,14 @@ static void cs4231_init(Object *obj)
     s->pmi_at = -1;
 }
 
+/* Also of an instance that was never realized (device-list-properties) */
+static void cs4231_finalize(Object *obj)
+{
+    CSState *s = CS4231(obj);
+
+    timer_free(s->irq_timer);
+}
+
 static void cs4231_realize(DeviceState *dev, Error **errp)
 {
     CSState *s = CS4231(dev);
@@ -1017,6 +1068,7 @@ static const TypeInfo cs4231_info = {
     .parent        = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(CSState),
     .instance_init = cs4231_init,
+    .instance_finalize = cs4231_finalize,
     .class_init    = cs4231_class_init,
 };
 

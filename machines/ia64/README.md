@@ -10,6 +10,7 @@ EFI firmware come from github.com/syunnPC/qemu-system-ia64.
 | Windows Server 2003 SP2 | `itanium2-vpc` | `w2k3` |
 | Windows Server 2008 SP2 (R1, not R2) | `itanium2-vpc` | `w2k8` |
 | AIX 5.1 | `hp-i2000,firmware-base=auto,usb=off -vga ati` | `aix51` |
+| HP-UX 11.20 | `hp-i2000,firmware-base=auto,usb=off` | `hpux1120` |
 
 Each folder has a `run.sh` for a ready-to-run disk next to it.
 `release/mkrelease.sh` packs a folder into a kit: see `../release/README.md`.
@@ -53,6 +54,9 @@ Each folder has a `run.sh` for a ready-to-run disk next to it.
   `-nic user,model=pcnet` puts IBM's 10/100 Mbps Ethernet PCI Adapter
   (23100020, an AMD Am79C971) in its slot. Install the driver from CD 1:
   `installp -acgXd /dev/cd0 devices.pci.23100020`, then `cfgmgr`.
+- HP-UX 11.20 has no X server: HP shipped none for this release. CDE runs on
+  an X server on the host, with the fonts from HP-UX's font server: see
+  `hpux1120/README.txt`.
 
 ## Firmware
 

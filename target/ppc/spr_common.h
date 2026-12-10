@@ -122,6 +122,7 @@ void spr_write_tbl(DisasContext *ctx, int sprn, int gprn);
 void spr_write_tbu(DisasContext *ctx, int sprn, int gprn);
 void spr_write_atbl(DisasContext *ctx, int sprn, int gprn);
 void spr_write_atbu(DisasContext *ctx, int sprn, int gprn);
+void spr_write_601_hid0(DisasContext *ctx, int sprn, int gprn);
 void spr_read_601_rtcl(DisasContext *ctx, int gprn, int sprn);
 void spr_read_601_rtcu(DisasContext *ctx, int gprn, int sprn);
 void spr_write_601_rtcl(DisasContext *ctx, int sprn, int gprn);

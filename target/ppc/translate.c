@@ -831,7 +831,18 @@ void spr_write_tbu40(DisasContext *ctx, int sprn, int gprn)
 #endif
 
 #if !defined(CONFIG_USER_ONLY)
-/* PowerPC 601 RTC and unified BATs */
+/* PowerPC 601 RTC, unified BATs and HID0 */
+void spr_write_601_hid0(DisasContext *ctx, int sprn, int gprn)
+{
+    /*
+     * HID0[LM] may have changed. The 601 keeps fetching what it has already
+     * prefetched in the old order and only switches when that stream is
+     * refetched, so the helper holds the old order until then.
+     */
+    gen_helper_store_hid0_601(tcg_env, cpu_gpr[gprn]);
+    ctx->base.is_jmp = DISAS_EXIT_UPDATE;
+}
+
 void spr_read_601_rtcl(DisasContext *ctx, int gprn, int sprn)
 {
     translator_io_start(&ctx->base);

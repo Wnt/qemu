@@ -9,6 +9,7 @@ cs4231_mem_writel_dreg(uint32_t reg, uint32_t old, uint32_t val) "write dreg %d:
 cs4231_play_format(int freq, int channels, int fmt) "playback %d Hz, %d channels, format %d"
 cs4231_play_next(uint32_t va, uint32_t count) "playback buffer 0x%08x, %u bytes"
 cs4231_play_empty(void) "playback pipe empty"
+cs4231_play_dma_error(uint32_t va, uint32_t count) "playback buffer unreadable at 0x%08x, %u bytes left"
 
 # es1370.c
 es1370_frame_address_rd(int ch, uint32_t addr) "ch=%d addr=0x%08x"

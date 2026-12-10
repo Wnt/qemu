@@ -57,6 +57,16 @@ typedef struct M48t59State {
     QEMUTimer *flush_timer;
     uint32_t dirty_start;
     uint32_t dirty_end;
+    /*
+     * blk_whole: the image is the whole chip and must have its size (ISA).
+     * Otherwise it holds the NVRAM bytes below the clock registers at its
+     * start and may be larger (sysbus).
+     */
+    bool blk_whole;
+    bool blk_ro;
+    uint32_t blk_bytes;
+    /* The NVRAM bytes came from an image that was not blank */
+    bool restored;
     /* Model parameters */
     uint32_t model; /* 2 = m48t02, 8 = m48t08, 59 = m48t59 */
     /* NVRAM storage */

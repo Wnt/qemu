@@ -21,6 +21,10 @@
 #include "cpu.h"
 #include "exec/helper-proto.h"
 #include "fpu/softfloat.h"
+#if !defined(TARGET_SPARC64) && !defined(CONFIG_USER_ONLY)
+#include "accel/tcg/cpu-loop.h"
+#include "accel/tcg/cpu-ldst.h"
+#endif
 
 static inline float128 f128_in(Int128 i)
 {
@@ -43,6 +47,52 @@ static inline Int128 f128_ret(float128 f)
     u.f = f;
     return u.i;
 }
+
+#if !defined(TARGET_SPARC64) && !defined(CONFIG_USER_ONLY)
+/*
+ * The sparc32 FPUs defer fp_exception: the FPop that raises an enabled
+ * IEEE 754 exception moves the FPU to fp_exception_pending, and the trap
+ * is taken by the next floating-point instruction (SPARC V8 manual,
+ * section 7.3 and appendix L; microSPARC and SuperSPARC manuals).
+ * The FPop does not write its destination; it goes into the FQ, and
+ * the integer unit carries on with the instruction after it.
+ */
+static G_NORETURN void fp_exception_pending(CPUSPARCState *env,
+                                            uintptr_t ra)
+{
+    CPUState *cs = env_cpu(env);
+    MemOpIdx oi = make_memop_idx(MO_BEUL, cpu_mmu_index(cs, true));
+
+    cpu_restore_state(cs, ra);
+    env->fq.s.addr = env->pc;
+    env->fq.s.insn = cpu_ldl_code_mmu(env, env->pc, oi, 0);
+    env->fp_pending = 1;
+    env->pc = env->npc;
+    env->npc = env->npc + 4;
+    cpu_loop_exit(cs);
+}
+
+/*
+ * A floating-point instruction in fp_exception_pending state: the FPU
+ * moves to fp_exception (qne = 1) and the instruction takes the trap,
+ * unless it has a higher-priority trap of its own.  For an FP load or
+ * store that is mem_address_not_aligned (priority 10, fp_exception is
+ * 11); the exception then stays pending for the next FP instruction,
+ * as the boot PROM of the SPARCstation LX expects.  align is the V8
+ * alignment mask of the access; 0 for an FPop or FBfcc.
+ */
+void HELPER(fp_deferred_trap)(CPUSPARCState *env, target_ulong addr,
+                              uint32_t align)
+{
+    if (addr & align) {
+        cpu_raise_exception_ra(env, TT_UNALIGNED, GETPC());
+    }
+    env->fp_pending = 0;
+    env->fsr_qne = FSR_QNE;
+    env->fp_deferred_trap = 1;
+    cpu_raise_exception_ra(env, TT_FP_EXCP, GETPC());
+}
+#endif
 
 static void check_ieee_exceptions(CPUSPARCState *env, uintptr_t ra)
 {
@@ -73,6 +123,9 @@ static void check_ieee_exceptions(CPUSPARCState *env, uintptr_t ra)
         if (cexc & (env->fsr >> FSR_TEM_SHIFT)) {
             /* Unmasked exception, generate an IEEE trap. */
             env->fsr_cexc_ftt = cexc | FSR_FTT_IEEE_EXCP;
+#if !defined(TARGET_SPARC64) && !defined(CONFIG_USER_ONLY)
+            fp_exception_pending(env, ra);
+#endif
             cpu_raise_exception_ra(env, TT_FP_EXCP, ra);
         }
 

@@ -377,6 +377,14 @@ static void powerpc_set_excp_state(PowerPCCPU *cpu, target_ulong vector,
     assert((msr & env->msr_mask) == msr);
 
     /*
+     * The 601's fetch shadow holds the instructions left in the block
+     * fetched before HID0[LM] changed. An exception is context
+     * synchronizing, so its handler is fetched in the current order.
+     */
+    if (env->flags & POWERPC_FLAG_601) {
+        env->fetch_shadow = 0;
+    }
+    /*
      * We don't use hreg_store_msr here as already have treated any
      * special case that could occur. Just store MSR and update hflags
      *
@@ -677,7 +685,12 @@ static void powerpc_excp_6xx(PowerPCCPU *cpu, int excp)
         break;
     }
 
-    if (ppc_interrupts_little_endian(cpu, !!(new_msr & MSR_HVB))) {
+    /*
+     * The 601 has no MSR[LE]: it takes its endian mode from HID0[LM], which
+     * an exception does not change, so the bit must not be set here.
+     */
+    if ((env->msr_mask & (1ull << MSR_LE)) &&
+        ppc_interrupts_little_endian(cpu, !!(new_msr & MSR_HVB))) {
         new_msr |= (target_ulong)1 << MSR_LE;
     }
     env->spr[SPR_SRR0] = env->nip;
