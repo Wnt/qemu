@@ -32,7 +32,7 @@ It works on macOS, Linux and Windows (Windows 10 1803 or later).
      `claude mcp add lemu -s user -- /path/to/qemu-system-ppc -mcp-bridge`
      or `claude mcp add lemu -s user -- /path/to/build/tools/lemu-mcp/lemu-mcp`
    - Claude Code on Windows:
-     `claude mcp add lemu -s user -- C:\path	o\qemu-system-ppc.exe -mcp-bridge`
+     `claude mcp add lemu -s user -- C:\path\to\qemu-system-ppc.exe -mcp-bridge`
    - Other MCP clients: add a stdio server with that command.
 3. Start a VM from a shell, for example a kit's `./run.sh` (`run.cmd` on
    Windows). Add `-name myvm` to give it a short name.
