@@ -31,6 +31,7 @@
 #include "chardev/char-serial.h"
 #include "qapi/error.h"
 #include "qemu/timer.h"
+#include "qemu/main-loop.h"
 #include "system/reset.h"
 #include "system/runstate.h"
 #include "qemu/error-report.h"
@@ -247,6 +248,25 @@ static gboolean serial_watch_cb(void *do_not_use, GIOCondition cond,
     return G_SOURCE_REMOVE;
 }
 
+/*
+ * thre-defer: a real UART raises THRE a bit time or more after a write to
+ * THR. QEMU sends the byte at once, so THRE comes while the guest is still
+ * in the code that wrote THR. The OS/2 PowerPC serial driver marks the
+ * transmitter busy after its write: an interrupt that comes before that
+ * finds nothing to do, and the driver then waits for one forever. With
+ * thre-defer the interrupt comes from the main loop, after the guest's
+ * write.
+ */
+static void serial_thre_bh(void *opaque)
+{
+    SerialState *s = opaque;
+
+    if ((s->lsr & UART_LSR_THRE) && !s->thr_ipending) {
+        s->thr_ipending = 1;
+        serial_update_irq(s);
+    }
+}
+
 static void serial_xmit(SerialState *s)
 {
     do {
@@ -265,8 +285,12 @@ static void serial_xmit(SerialState *s)
                 s->lsr |= UART_LSR_THRE;
             }
             if ((s->lsr & UART_LSR_THRE) && !s->thr_ipending) {
-                s->thr_ipending = 1;
-                serial_update_irq(s);
+                if (s->thre_defer) {
+                    qemu_bh_schedule(s->thre_bh);
+                } else {
+                    s->thr_ipending = 1;
+                    serial_update_irq(s);
+                }
             }
         }
 
@@ -948,6 +972,7 @@ static void serial_realize(DeviceState *dev, Error **errp)
     s->modem_status_poll = timer_new_ns(QEMU_CLOCK_VIRTUAL, (QEMUTimerCB *) serial_update_msl, s);
 
     s->fifo_timeout_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, (QEMUTimerCB *) fifo_timeout_int, s);
+    s->thre_bh = qemu_bh_new(serial_thre_bh, s);
     qemu_register_reset(serial_reset, s);
 
     qemu_chr_fe_set_handlers(&s->chr, serial_can_receive1, serial_receive1,
@@ -966,6 +991,7 @@ static void serial_unrealize(DeviceState *dev)
     timer_free(s->modem_status_poll);
 
     timer_free(s->fifo_timeout_timer);
+    qemu_bh_delete(s->thre_bh);
 
     fifo8_destroy(&s->recv_fifo);
     fifo8_destroy(&s->xmit_fifo);
@@ -993,6 +1019,7 @@ static const Property serial_properties[] = {
     DEFINE_PROP_UINT8("modem-inputs", SerialState, modem_inputs,
                       UART_MSR_DCD | UART_MSR_DSR | UART_MSR_CTS),
     DEFINE_PROP_BOOL("loopback-msr", SerialState, loopback_msr, false),
+    DEFINE_PROP_BOOL("thre-defer", SerialState, thre_defer, false),
 };
 
 static void serial_class_init(ObjectClass *klass, const void *data)
