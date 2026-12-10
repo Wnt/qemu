@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
 hw_display_modules = {}
 
 system_ss.add(when: 'CONFIG_DDC', if_true: files('i2c-ddc.c'))
@@ -23,6 +24,8 @@ system_ss.add(when: 'CONFIG_VGA_PCI', if_true: files('vga-pci.c'))
 system_ss.add(when: 'CONFIG_S3_TRIO', if_true: files('s3_trio.c'))
 system_ss.add(when: 'CONFIG_VGA_ISA', if_true: files('vga-isa.c'))
 system_ss.add(when: 'CONFIG_S3_928', if_true: files('s3_928.c'))
+system_ss.add(when: 'CONFIG_ET3000', if_true: files('tseng_et3000.c'))
+system_ss.add(when: 'CONFIG_LASERVIEW', if_true: files('laserview.c'))
 system_ss.add(when: 'CONFIG_VGA_MMIO', if_true: files('vga-mmio.c'))
 system_ss.add(when: 'CONFIG_VMWARE_VGA', if_true: files('vmware_vga.c'))
 system_ss.add(when: 'CONFIG_BOCHS_DISPLAY', if_true: files('bochs-display.c'))
@@ -71,6 +74,11 @@ system_ss.add(when: 'CONFIG_ARTIST', if_true: files('artist.c'))
 system_ss.add(when: 'CONFIG_ATI_VGA', if_true: [files('ati.c', 'ati_2d.c',
                                                      'ati_3d.c', 'ati_cce.c',
                                                      'ati_dbg.c'),
+                                               pixman])
+# the radeon device, which takes the register names of ati_dbg.c
+system_ss.add(when: 'CONFIG_ATI_VGA', if_true: [files('radeon.c', 'radeon_2d.c',
+                                                     'radeon_3d.c',
+                                                     'radeon_cp.c'),
                                                pixman])
 system_ss.add(when: 'CONFIG_S3_VGA', if_true: [files('s3_vga.c'), pixman])
 system_ss.add(when: 'CONFIG_NVIDIA_QUADRO2', if_true: files('nvidia_quadro2.c'))

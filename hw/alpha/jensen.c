@@ -77,7 +77,7 @@ struct JensenMachineState {
     I8257State *dma[2];
     MemoryRegion isp_ext;
     int64_t pit2_pause_time;
-    uint8_t dma_count_high[8], dma_ext_mode[8], dma_chain;
+    uint8_t dma_count_high[8], dma_chain;
     uint8_t dma_stop[8][3];
     uint8_t nmi_control, nmi_extended, nmi_mask;
     bool keyboard_locked;
@@ -294,8 +294,12 @@ static void jensen_isp_write(void *opaque, hwaddr addr,
         return;
     case 0x40b:
     case 0x4d6:
+        /*
+         * Extended mode: the common DMA model takes these ports only when
+         * its ext-mode property is on, which the Jensen leaves off. A
+         * write here programs the channel again and ends its chaining.
+         */
         channel = (value & 3) + (addr == 0x4d6 ? 4 : 0);
-        s->dma_ext_mode[channel] = value & 0xfc;
         s->dma_chain &= ~(1 << channel);
         return;
     }
@@ -727,7 +731,6 @@ static void jensen_reset(MachineState *ms, ResetType type)
     s->inta_vector = 0;
     s->rtc_index = 0;
     memset(s->dma_count_high, 0, sizeof(s->dma_count_high));
-    memset(s->dma_ext_mode, 0, sizeof(s->dma_ext_mode));
     memset(s->dma_stop, 0, sizeof(s->dma_stop));
     s->dma_chain = 0;
     s->nmi_control = s->nmi_extended = s->nmi_mask = 0;

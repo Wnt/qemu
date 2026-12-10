@@ -1,11 +1,12 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Windows Server 2003 Enterprise SP1 for Itanium on QEMU's Itanium 2 virtual PC:
+# Windows Server 2003 Enterprise SP2 for Itanium on QEMU's Itanium 2 virtual PC:
 # one CPU, 2 GB RAM, LSI 53C895A SCSI disk, VGA, Intel e1000 network, USB keyboard
 # and tablet.
 cd "$(dirname "$0")" || exit 1
 case "$(uname -s)-$(uname -m)" in
 Darwin-arm64) q=bin/macos-arm64/qemu-system-ia64 ;;
+Darwin-x86_64) q=bin/macos-x86_64/qemu-system-ia64 ;;
 Linux-x86_64) q=bin/linux-x86_64/qemu-system-ia64 ;;
 Linux-aarch64) q=bin/linux-aarch64/qemu-system-ia64 ;;
 *) echo "No QEMU binary for $(uname -sm)" >&2; exit 1 ;;

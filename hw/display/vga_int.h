@@ -72,8 +72,10 @@ typedef struct VGACommonState {
     MemoryRegion vram;
     uint32_t vram_size;
     uint32_t vram_size_mb; /* property */
+    bool cga_crtc; /* property: keep CR0-9, scale CGA cursor shapes */
     uint32_t vbe_size;
     uint32_t vbe_size_mask;
+    uint32_t plane_addr_mask; /* displayed planar and 256-colour data */
     uint32_t latch;
     bool has_chain4_alias;
     MemoryRegion chain4_alias;
@@ -224,6 +226,7 @@ void vga_dirty_log_stop(VGACommonState *s);
 
 extern const VMStateDescription vmstate_vga_common;
 uint32_t vga_ioport_read(void *opaque, uint32_t addr);
+uint8_t vga_switch_sense(VGACommonState *s);
 void vga_ioport_write(void *opaque, uint32_t addr, uint32_t val);
 uint32_t vga_mem_readb(VGACommonState *s, hwaddr addr);
 void vga_mem_writeb(VGACommonState *s, hwaddr addr, uint32_t val);

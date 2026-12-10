@@ -210,8 +210,7 @@ EOF
 
 - That is an example: use your own ids and numbers.
 - List each conflict and each build fix, one plain line each.
-- Follow the commit rules in `AGENTS.md`: no `Signed-off-by` or
-  `Co-Authored-By` lines.
+- Follow the commit rules in `AGENTS.md`: no `Signed-off-by` lines.
 
 ### 7. Report and ask
 
@@ -249,7 +248,7 @@ Before the push, check only LEMU's own new commits. QEMU's commits carry
 ```sh
 git fetch origin master
 git merge-base --is-ancestor origin/master master && echo fast-forward
-git log -i --grep='^signed-off-by:' --grep='^co-authored-by:' \
+git log -i --grep='^signed-off-by:' \
     --format='%h %an: %s' origin/master..master --not upstream/master
 git log --name-only --format= origin/master..master --not upstream/master |
     grep . | sort -u | git check-ignore --no-index --stdin

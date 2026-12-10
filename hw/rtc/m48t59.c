@@ -26,6 +26,7 @@
 #include "qemu/osdep.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
 #include "hw/rtc/m48t59.h"
 #include "qemu/timer.h"
 #include "system/runstate.h"
@@ -34,6 +35,7 @@
 #include "hw/core/sysbus.h"
 #include "qapi/error.h"
 #include "qemu/bcd.h"
+#include "qemu/cutils.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "system/block-backend.h"
@@ -218,7 +220,7 @@ static void m48t59_flush_cb(void *opaque)
 
 static void m48t59_mark_dirty(M48t59State *NVRAM, uint32_t addr)
 {
-    if (!NVRAM->blk) {
+    if (!NVRAM->blk || NVRAM->blk_ro || addr >= NVRAM->blk_bytes) {
         return;
     }
 
@@ -620,6 +622,19 @@ static void m48t59_vm_state_change(void *opaque, bool running, RunState state)
     }
 }
 
+/* The number of NVRAM bytes below the clock registers */
+static uint32_t m48t59_nvram_bytes(M48t59State *s)
+{
+    switch (s->model) {
+    case 2:
+        return 0x7f8;
+    case 8:
+        return 0x1ff8;
+    default:
+        return 0x1ff0;
+    }
+}
+
 void m48t59_realize_common(M48t59State *s, Error **errp)
 {
     s->buffer = g_malloc0(s->size);
@@ -637,25 +652,50 @@ void m48t59_realize_common(M48t59State *s, Error **errp)
                              "could not get length of NVRAM backing image");
             return;
         }
-        if (len != s->size) {
+        if (s->blk_whole && len != s->size) {
             error_setg(errp, "NVRAM backing image must be exactly %" PRIu32
                        " bytes, got %" PRId64, s->size, len);
             return;
         }
-        if (blk_set_perm(s->blk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
+        if (len < s->size) {
+            error_setg(errp, "NVRAM backing image must be at least %" PRIu32
+                       " bytes, got %" PRId64, s->size, len);
+            return;
+        }
+        /* A read-only image is loaded and not written */
+        s->blk_ro = !blk_supports_write_perm(s->blk);
+        if (blk_set_perm(s->blk, BLK_PERM_CONSISTENT_READ |
+                         (s->blk_ro ? 0 : BLK_PERM_WRITE),
                          BLK_PERM_ALL, errp) < 0) {
             return;
         }
-        if (blk_pread(s->blk, 0, s->size, s->buffer, 0) < 0) {
+        s->blk_bytes = s->blk_whole ? s->size : m48t59_nvram_bytes(s);
+        if (blk_pread(s->blk, 0, s->blk_bytes, s->buffer, 0) < 0) {
             error_setg(errp, "could not read NVRAM backing image");
             return;
         }
+        s->restored = !buffer_is_zero(s->buffer, s->blk_bytes);
 
         s->dirty_start = s->size;
         s->dirty_end = 0;
         s->flush_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, &m48t59_flush_cb, s);
         qemu_add_vm_change_state_handler(m48t59_vm_state_change, s);
     }
+}
+
+bool m48t59_nvram_restored(Nvram *nvram)
+{
+    Object *obj = OBJECT(nvram);
+
+    if (!object_dynamic_cast(obj, TYPE_M48TXX_SYS_BUS)) {
+        return false;
+    }
+    return M48TXX_SYS_BUS(obj)->state.restored;
+}
+
+static bool m48txx_sysbus_get_persistent(Object *obj, Error **errp)
+{
+    return M48TXX_SYS_BUS(obj)->state.blk != NULL;
 }
 
 static void m48t59_init1(Object *obj)
@@ -672,6 +712,8 @@ static void m48t59_init1(Object *obj)
     memory_region_init_io(&s->iomem, obj, &nvram_ops, s, "m48t59.nvram",
                           s->size);
     memory_region_init_io(&d->io, obj, &m48t59_io_ops, s, "m48t59", 4);
+    object_property_add_bool(obj, "persistent",
+                             m48txx_sysbus_get_persistent, NULL);
 }
 
 static void m48t59_realize(DeviceState *dev, Error **errp)
@@ -705,6 +747,7 @@ static void m48txx_sysbus_toggle_lock(Nvram *obj, int lock)
 
 static const Property m48t59_sysbus_properties[] = {
     DEFINE_PROP_INT32("base-year", M48txxSysBusState, state.base_year, 0),
+    DEFINE_PROP_DRIVE("drive", M48txxSysBusState, state.blk),
 };
 
 static void m48txx_sysbus_class_init(ObjectClass *klass, const void *data)

@@ -3,6 +3,7 @@
  *
  *  Copyright (c) 2003-2007 Jocelyn Mayer
  *  Copyright (C) 2011 Freescale Semiconductor, Inc.
+ *  Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -170,6 +171,7 @@ struct DisasContext {
     DisasContextBase base;
     bool fetch_shadow;
     bool os_idle;
+    bool idle_yield;
     target_ulong cia;  /* current instruction address */
     uint32_t opcode;
     /* Routine used to access memory */
@@ -829,7 +831,18 @@ void spr_write_tbu40(DisasContext *ctx, int sprn, int gprn)
 #endif
 
 #if !defined(CONFIG_USER_ONLY)
-/* PowerPC 601 RTC and unified BATs */
+/* PowerPC 601 RTC, unified BATs and HID0 */
+void spr_write_601_hid0(DisasContext *ctx, int sprn, int gprn)
+{
+    /*
+     * HID0[LM] may have changed. The 601 keeps fetching what it has already
+     * prefetched in the old order and only switches when that stream is
+     * refetched, so the helper holds the old order until then.
+     */
+    gen_helper_store_hid0_601(tcg_env, cpu_gpr[gprn]);
+    ctx->base.is_jmp = DISAS_EXIT_UPDATE;
+}
+
 void spr_read_601_rtcl(DisasContext *ctx, int gprn, int sprn)
 {
     translator_io_start(&ctx->base);
@@ -5121,6 +5134,7 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->has_bhrb = !!(env->flags & POWERPC_FLAG_BHRB);
 #endif
     ctx->lazy_tlb_flush = env->mmu_model == POWERPC_MMU_32B
+        || env->mmu_model == POWERPC_MMU_BOOKE
         || env->mmu_model & POWERPC_MMU_64;
 
     ctx->fpu_enabled = (hflags >> HFLAGS_FP) & 1;
@@ -5148,6 +5162,14 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
 
     ctx->os_idle = env->os_idle && !ctx->pr && !ctx->singlestep_flags &&
                    !(tb_cflags(ctx->base.tb) & CF_SINGLE_STEP);
+    /*
+     * Not while single-stepping, by MSR[SE]/[BE] or by gdb, or the step
+     * would never end. Not with icount, where the clock only moves as
+     * instructions run.
+     */
+    ctx->idle_yield = env->idle_yield && !ctx->singlestep_flags &&
+                      !(tb_cflags(ctx->base.tb) &
+                        (CF_SINGLE_STEP | CF_USE_ICOUNT));
 }
 
 static void ppc_tr_tb_start(DisasContextBase *db, CPUState *cs)

@@ -67,7 +67,7 @@
 #define cgrect(nsrect) (*(CGRect *)&(nsrect))
 
 #define UC_CTRL_KEY "\xe2\x8c\x83"
-#define UC_ALT_KEY "\xe2\x8c\xa5"
+#define UC_CMD_KEY "\xe2\x8c\x98"
 
 typedef struct {
     int width;
@@ -851,10 +851,14 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
                     }
                     break;
 
-                /* Don't pass command key changes to guest unless mouse is grabbed */
+                /*
+                 * Don't pass command key changes to guest unless mouse is
+                 * grabbed. With Ctrl down, Command releases the grab instead.
+                 */
                 case kVK_Command:
                     if (isMouseGrabbed &&
                         !!(modifiers & NSEventModifierFlagCommand) &&
+                        !(modifiers & NSEventModifierFlagControl) &&
                         left_command_key_enabled) {
                         if (swap_opt_cmd) {
                             [self toggleKey:KEY_LEFTALT];
@@ -866,7 +870,8 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
                 case kVK_RightCommand:
                     if (isMouseGrabbed &&
-                        !!(modifiers & NSEventModifierFlagCommand)) {
+                        !!(modifiers & NSEventModifierFlagCommand) &&
+                        !(modifiers & NSEventModifierFlagControl)) {
                         if (swap_opt_cmd) {
                             [self toggleKey:KEY_RIGHTALT];
                         } else {
@@ -874,6 +879,18 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
                         }
                     }
                     break;
+            }
+
+            /*
+             * Ctrl + Command releases the mouse grab. If Command came first,
+             * the guest has seen it with Ctrl as a chord, so a Windows guest
+             * does not open its Start menu when the keys are lifted.
+             */
+            if (isMouseGrabbed &&
+                !!(modifiers & NSEventModifierFlagControl) &&
+                !!(modifiers & NSEventModifierFlagCommand)) {
+                [self ungrabMouse];
+                qkbd_state_lift_all_keys(kbd);
             }
             return true;
         case NSEventTypeKeyDown:
@@ -886,7 +903,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
             // default
 
-            // handle control + alt Key Combos (ctrl+alt+[1..9,g] is reserved for QEMU)
+            // handle control + alt Key Combos (ctrl+alt+[1..9] is reserved for QEMU)
             if (([event modifierFlags] & NSEventModifierFlagControl) && ([event modifierFlags] & NSEventModifierFlagOption)) {
                 NSString *keychar = [event charactersIgnoringModifiers];
                 if ([keychar length] == 1) {
@@ -896,11 +913,6 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
                         // enable graphic console
                         case '1' ... '9':
                             [self selectConsoleLocked:key - '0' - 1]; /* ascii math */
-                            return true;
-
-                        // release the mouse grab
-                        case 'g':
-                            [self ungrabMouse];
                             return true;
                     }
                 }
@@ -1066,9 +1078,9 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     COCOA_DEBUG("QemuCocoaView: grabMouse\n");
 
     if (qemu_name)
-        [[self window] setTitle:[NSString stringWithFormat:@"LEMU %s - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)", qemu_name]];
+        [[self window] setTitle:[NSString stringWithFormat:@"LEMU/Cocoa %s - (Press  " UC_CTRL_KEY " " UC_CMD_KEY "  to release Mouse)", qemu_name]];
     else
-        [[self window] setTitle:@"LEMU - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)"];
+        [[self window] setTitle:@"LEMU/Cocoa - (Press  " UC_CTRL_KEY " " UC_CMD_KEY "  to release Mouse)"];
     [self hideCursor];
     CGAssociateMouseAndMouseCursorPosition(isAbsoluteEnabled);
     isMouseGrabbed = TRUE; // while isMouseGrabbed = TRUE, QemuCocoaApp sends all events to [cocoaView handleEvent:]
@@ -1079,9 +1091,9 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     COCOA_DEBUG("QemuCocoaView: ungrabMouse\n");
 
     if (qemu_name)
-        [[self window] setTitle:[NSString stringWithFormat:@"LEMU %s", qemu_name]];
+        [[self window] setTitle:[NSString stringWithFormat:@"LEMU/Cocoa %s", qemu_name]];
     else
-        [[self window] setTitle:@"LEMU"];
+        [[self window] setTitle:@"LEMU/Cocoa"];
     [self unhideCursor];
     CGAssociateMouseAndMouseCursorPosition(TRUE);
     isMouseGrabbed = FALSE;
@@ -1190,7 +1202,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         }
         [window setAcceptsMouseMovedEvents:YES];
         [window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
-        [window setTitle:qemu_name ? [NSString stringWithFormat:@"LEMU %s", qemu_name] : @"LEMU"];
+        [window setTitle:qemu_name ? [NSString stringWithFormat:@"LEMU/Cocoa %s", qemu_name] : @"LEMU/Cocoa"];
         [window setContentView:cocoaView];
         [window makeKeyAndOrderFront:self];
         [window center];

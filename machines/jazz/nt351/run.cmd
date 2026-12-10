@@ -1,6 +1,10 @@
 @echo off
 cd /d "%~dp0"
-qemu\windows-x64\qemu-system-mips64el.exe ^
+rem the QEMU for x64 or ARM64 Windows
+set arch=x86_64
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set arch=arm64
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" set arch=arm64
+qemu\windows-%arch%\qemu-system-mips64el.exe ^
  -name "Windows NT 3.51 MIPS JAZZ" ^
  -M magnum -m 128 ^
  -icount shift=3,align=on ^

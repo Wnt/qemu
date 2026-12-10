@@ -30,6 +30,7 @@
 #include "hw/sparc/sparc64.h"
 #include "qemu/timer.h"
 #include "system/reset.h"
+#include "exec/tb-flush.h"
 #include "trace.h"
 
 
@@ -126,6 +127,14 @@ static void main_cpu_reset(void *opaque)
         env->pc = s->prom_addr + 0x20ULL;
     } else {
         env->pc = s->prom_addr + 0x40ULL;
+        /*
+         * Drop the code translated for the system before. The firmware
+         * clears the RAM after a reset, and a store to a page that still
+         * has translated blocks invalidates them one by one, each at a
+         * cost that grows with their number on the page: after a Linux
+         * guest had run for a minute, the clear took over five minutes.
+         */
+        queue_tb_flush(CPU(s->cpu));
     }
     env->npc = env->pc + 4;
 }

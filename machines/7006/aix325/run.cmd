@@ -1,8 +1,12 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+rem the QEMU for x64 or ARM64 Windows
+set arch=x86_64
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set arch=arm64
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" set arch=arm64
 if "%KEY%"=="" set KEY=normal
-bin\windows-x86_64\qemu-system-ppc.exe ^
+bin\windows-%arch%\qemu-system-ppc.exe ^
  -name "AIX 3.2.5 POWERPC 7006" ^
  -M 7006,nvram=nvram.bin,key=%KEY% -m 256 ^
  -bios fw/11H5778_7006-41T_U5.BIN -icount shift=auto ^

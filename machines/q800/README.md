@@ -91,6 +91,36 @@ is the same, with Archaic in `/usr/local/bin`):
    blocks, with the old data of deleted files in them.
 4. Scan the raw image for the LAN's addresses and names, then pack.
 
+## MachTen 2.3 kit
+
+[machten23/run.sh](machten23/run.sh) and [run.cmd](machten23/run.cmd) start
+the kit `machten23q800-lemu` (see [README.txt](machten23/README.txt)):
+Tenon's Professional MachTen 2.3, 4.3BSD on a Mach kernel that runs as a
+Mac program, on Mac OS 7.5.3.
+
+    sh release/mkrelease.sh machten23 VMDIR STAGE/m68k machten23q800-lemu.tar.lz
+
+`VMDIR` holds the disk `disk.img` (raw, one HFS volume), the PRAM
+`pram.img` and `Quadra800.rom`.
+
+- MachTen keeps its UNIX files on the HFS volume. It has the fixed
+  address 192.168.1.23, so the kit gives slirp that network, as for A/UX.
+- Mac OS 7.5.3 starts MachTen from Startup Items. `halt` as root quits
+  MachTen and shuts Mac OS down, and QEMU exits.
+- X11: log in on the MachTen Console, then press Cmd-T in the MachTen
+  window system (wind). `xinit` from a telnet session refuses to start.
+- Memory control panel: 32-bit addressing must stay on.
+- Making the kit: clear `/var/adm/messages` and `/etc/utmp` on the copy:
+  slirp's DNS gives the host side (192.168.1.10) the LAN's name for this
+  computer, and login writes it there. `halt`, then zero the free HFS
+  blocks on a raw copy: `python3 -I release/hfszero.py disk.img --write`.
+  (From inside MachTen 2.3, which has no `/dev/zero`:
+  `gawk 'BEGIN{s=sprintf("%c",0); for(i=0;i<16;i++) s=s s; while(1) printf "%s", s}' > /var/tmp/zero`,
+  Ctrl-C at the write errors, then remove the file.)
+- To copy files in, the kit's network reaches a LAN host through a route
+  by the slirp gateway: `route add HOST 192.168.1.1 1` (HOST is in slirp's
+  192.168.1.0/24, so the guest would otherwise look for it on the wire).
+
 ## Sony MD DATA drive
 
 `-device scsi-md` is a Sony MDH-10 (or, with `model=mdm110`, an

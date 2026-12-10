@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
 config PAM
     bool
 
@@ -18,6 +19,10 @@ config RAVEN_PCI
     bool
     select PCI
     select OR_IRQ
+
+config MPC105_PCI
+    bool
+    select PCI
 
 config GRACKLE_PCI
     select PCI
@@ -96,6 +101,7 @@ config MV64361
     bool
     select PCI
     select I8259
+    select MV643XX_ETH
 
 config DINO
     bool

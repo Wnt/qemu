@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
 slow_qtests = {
   'ahci-test': 150,
   'aspeed_smc-test': 360,
@@ -15,6 +16,7 @@ slow_qtests = {
   'pxe-test': 610,
   'prom-env-test': 360,
   'boot-serial-test': 360,
+  'sun4u-idle-test': 240,
   'qos-test': 120,
   'vmgenid-test': 610,
 }
@@ -43,6 +45,8 @@ endif
 
 qtests_pci = \
   (config_all_devices.has_key('CONFIG_VGA') ? ['display-vga-test'] : []) +                  \
+  (config_all_devices.has_key('CONFIG_ATI_VGA') ? ['radeon-3d-test', 'radeon-cursor-test', 'radeon-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_CS4281') ? ['cs4281-test'] : []) +                   \
   (config_all_devices.has_key('CONFIG_IVSHMEM_DEVICE') ? ['ivshmem-test'] : [])
 
 qtests_cxl = \
@@ -88,6 +92,7 @@ qtests_i386 = \
   (config_all_devices.has_key('CONFIG_PVPANIC_ISA') ? ['pvpanic-test'] : []) +              \
   (config_all_devices.has_key('CONFIG_PVPANIC_PCI') ? ['pvpanic-pci-test'] : []) +          \
   (config_all_devices.has_key('CONFIG_HDA') ? ['intel-hda-test'] : []) +                    \
+  (config_all_devices.has_key('CONFIG_GUS') ? ['gus-test'] : []) +                          \
   (config_all_devices.has_key('CONFIG_I82801B11') ? ['i82801b11-test'] : []) +             \
   (config_all_devices.has_key('CONFIG_IOH3420') ? ['ioh3420-test'] : []) +                  \
   (config_all_devices.has_key('CONFIG_LPC_ICH9') ? ['lpc-ich9-test'] : []) +              \
@@ -101,6 +106,8 @@ qtests_i386 = \
   (config_all_devices.has_key('CONFIG_TPM_TIS_ISA') ? ['tpm-tis-test'] : []) +              \
   (config_all_devices.has_key('CONFIG_TPM_TIS_ISA') ? ['tpm-tis-swtpm-test'] : []) +        \
   (config_all_devices.has_key('CONFIG_RTL8139_PCI') ? ['rtl8139-test'] : []) +              \
+  (config_all_devices.has_key('CONFIG_VIA_RHINE') ? ['via-rhine-test'] : []) +             \
+  (config_all_devices.has_key('CONFIG_TC90X') ? ['3c90x-test'] : []) +                     \
   (config_all_devices.has_key('CONFIG_E1000E_PCI_EXPRESS') ? ['fuzz-e1000e-test'] : []) +   \
   (config_all_devices.has_key('CONFIG_MEGASAS_SCSI_PCI') ? ['fuzz-megasas-test'] : []) +    \
   (config_all_devices.has_key('CONFIG_LSI_SCSI_PCI') ? ['fuzz-lsi53c895a-test'] : []) +     \
@@ -240,6 +247,9 @@ qtests_ppc = \
   (config_all_accel.has_key('CONFIG_TCG') ? ['prom-env-test'] : []) +                              \
   (config_all_accel.has_key('CONFIG_TCG') ? ['boot-serial-test'] : []) +                           \
   (config_all_devices.has_key('CONFIG_PREP') ? ['prep-rtc-test'] : []) +                     \
+  (config_all_devices.has_key('CONFIG_SAM440EP') or                                          \
+   config_all_devices.has_key('CONFIG_SAM460EX') ? ['ppc4xx-emac-test'] : []) +              \
+  (config_all_devices.has_key('CONFIG_PEGASOS') ? ['mv643xx-eth-test'] : []) +              \
   ['boot-order-test']
 
 qtests_ppc64 = \
@@ -269,14 +279,28 @@ qtests_sparc = ['prom-env-test', 'm48t59-test', 'boot-serial-test',
                 'sun4m-solaris-smp-idle-test',
                 'sun4m-fsr-rd-test',
                 'sun4m-cs4231-test',
-                'sun4m-esp-test'] + \
+                'sun4m-esp-test',
+                'sun4m-mmu-ctx-ifetch-test',
+                'sun4m-boot-mode-ifetch-test',
+                'sun4m-bus-error-trap-test',
+                'sun4m-fp-deferred-trap-test',
+                'sun4m-onboard-sbus-test',
+                'sun4m-ledma-test',
+                'sun4m-dbri-test',
+                'sun4m-nvram-test',
+                'sun4m-escc-break-test',
+                'sun4m-ecc-test',
+                'sun4m-viking-diag-test',
+                'sun4m-slavio-timer-test'] + \
   qtests_filter
 
 qtests_sparc64 = \
   (config_all_devices.has_key('CONFIG_ISA_TESTDEV') ? ['endianness-test'] : []) +            \
   qtests_filter + \
   ['prom-env-test', 'boot-serial-test', 'sun4u-cmd646-test',
-   'sun4u-idprom-test', 'sun4u-softint-test']
+   'sun4u-idprom-test', 'sun4u-softint-test', 'sun4u-idle-test',
+   'sun4u-sabre-irq-test', 'sun4u-sabre-reset-test',
+   'sun4u-migration-test'] +   (host_os != 'windows' ? ['sun4u-sunhme-reset-test'] : [])
 
 qtests_npcm7xx = \
   ['npcm7xx_adc-test',

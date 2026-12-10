@@ -38,7 +38,8 @@ used by AI agents, so AI-written code is welcome here.
   With `--without-default-features`, also give `--enable-hmp`, or
   `-monitor stdio` will not work.
 - **Commit messages:** `subsystem: lowercase summary`, then a short body
-  in plain English. No `Signed-off-by` or `Co-Authored-By` lines.
+  in plain English. No `Signed-off-by` lines. `Co-Authored-By` lines
+  are fine.
 - **Ask first** before you push, delete branches or change GitHub
   settings.
 - **Before a release,** run the feature check (see

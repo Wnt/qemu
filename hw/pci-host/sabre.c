@@ -37,6 +37,7 @@
 #include "qapi/error.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "migration/vmstate.h"
 #include "system/runstate.h"
 #include "trace.h"
 
@@ -129,11 +130,17 @@ static void sabre_config_write(void *opaque, hwaddr addr,
         break;
     case 0xc00 ... 0xc3f: /* PCI interrupt control */
         if (addr & 4) {
-            unsigned int ino = (addr & 0x3f) >> 3;
-            s->pci_irq_map[ino] &= PBM_PCI_IMR_MASK;
-            s->pci_irq_map[ino] |= val & ~PBM_PCI_IMR_MASK;
-            if ((s->irq_request == ino) && !(val & ~PBM_PCI_IMR_MASK)) {
-                sabre_clear_request(s, ino);
+            unsigned int slot = (addr & 0x3f) >> 3;
+            s->pci_irq_map[slot] &= PBM_PCI_IMR_MASK;
+            s->pci_irq_map[slot] |= val & ~PBM_PCI_IMR_MASK;
+            /*
+             * One register for the slot's four inos: a request of any of
+             * them goes when the guest disables the slot, as the guest
+             * won't clear the request of an interrupt it has disabled.
+             */
+            if (s->irq_request < 32 && (s->irq_request >> 2) == slot
+                && !(val & ~PBM_PCI_IMR_MASK)) {
+                sabre_clear_request(s, s->irq_request);
             }
             sabre_check_irqs(s);
         }
@@ -308,7 +315,14 @@ static void pci_sabre_set_irq(void *opaque, int irq_num, int level)
     if (irq_num < 32) {
         if (level) {
             s->pci_irq_in |= 1ULL << irq_num;
-            if (s->pci_irq_map[irq_num >> 2] & PBM_PCI_IMR_ENABLED) {
+            /*
+             * One request at a time, as for the OBIO interrupts: replacing
+             * a request the guest hasn't cleared yet loses one of the two.
+             * A pending interrupt is requested when the guest clears the
+             * current one (sabre_check_irqs()).
+             */
+            if ((s->irq_request == NO_IRQ_REQUEST)
+                && (s->pci_irq_map[irq_num >> 2] & PBM_PCI_IMR_ENABLED)) {
                 sabre_set_request(s, irq_num);
             }
         } else {
@@ -345,6 +359,14 @@ static void sabre_reset(DeviceState *d)
 
     s->irq_request = NO_IRQ_REQUEST;
     s->pci_irq_in = 0ULL;
+
+    /*
+     * The PCI control/status registers as a power-on leaves them. They
+     * kept what the guest last wrote, and Solaris writes its error bits
+     * back there: after a reset its next boot warned "pcipsy0: SERR
+     * asserted on pci bus".
+     */
+    memset(s->pci_control, 0, sizeof(s->pci_control));
 
     if (s->nr_resets++ == 0) {
         /* Power on reset */
@@ -470,6 +492,8 @@ static void sabre_pci_class_init(ObjectClass *klass, const void *data)
      * host-facing part, which can't be device_add'ed, yet.
      */
     dc->user_creatable = false;
+    /* Its PCI configuration space, as the simbas behind it migrate theirs */
+    dc->vmsd = &vmstate_pci_device;
 }
 
 static const TypeInfo sabre_pci_info = {
@@ -492,6 +516,42 @@ static char *sabre_ofw_unit_address(const SysBusDevice *dev)
                (uint32_t)(s->special_base & 0xffffffff));
 }
 
+/*
+ * The interrupt mapping and clear state, the PCI control registers and the
+ * reset status. Without them a migrated machine had every interrupt mapping
+ * register disabled again (the guest's IMR writes were lost) and no
+ * interrupt from the on-board devices, the serial console among them,
+ * reached the CPU.
+ */
+static int sabre_post_load(void *opaque, int version_id)
+{
+    SabreState *s = opaque;
+
+    /* irq_request is an index into ivec_irqs[] */
+    if (s->irq_request >= MAX_IVEC && s->irq_request != NO_IRQ_REQUEST) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_sabre = {
+    .name = "sabre",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = sabre_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(pci_irq_in, SabreState),
+        VMSTATE_UINT32_ARRAY(pci_control, SabreState, 16),
+        VMSTATE_UINT32_ARRAY(pci_irq_map, SabreState, 8),
+        VMSTATE_UINT32_ARRAY(pci_err_irq_map, SabreState, 4),
+        VMSTATE_UINT32_ARRAY(obio_irq_map, SabreState, 32),
+        VMSTATE_UINT32(irq_request, SabreState),
+        VMSTATE_UINT32(reset_control, SabreState),
+        VMSTATE_UINT32(nr_resets, SabreState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const Property sabre_properties[] = {
     DEFINE_PROP_UINT64("special-base", SabreState, special_base, 0),
     DEFINE_PROP_UINT64("mem-base", SabreState, mem_base, 0),
@@ -504,6 +564,7 @@ static void sabre_class_init(ObjectClass *klass, const void *data)
 
     dc->realize = sabre_realize;
     device_class_set_legacy_reset(dc, sabre_reset);
+    dc->vmsd = &vmstate_sabre;
     device_class_set_props(dc, sabre_properties);
     dc->fw_name = "pci";
     sbc->explicit_ofw_unit_address = sabre_ofw_unit_address;

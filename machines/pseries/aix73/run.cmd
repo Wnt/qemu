@@ -1,9 +1,13 @@
 @echo off
 cd /d "%~dp0"
+rem the QEMU for x64 or ARM64 Windows
+set arch=x86_64
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set arch=arm64
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" set arch=arm64
 rem AIX 7.3 boots only with aix-compat; aix-papr makes the partition look like
 rem PowerVM. nvramrc raises SLOF's PREP load limit and sets the machine ID
 rem (see run.sh). Keep x-aix-vscsi-id: AIX finds its boot disk again by it.
-bin\windows-x86_64\qemu-system-ppc64.exe ^
+bin\windows-%arch%\qemu-system-ppc64.exe ^
  -name "AIX 7.3 POWER PSERIES" ^
  -M pseries,aix-compat=on,aix-papr=on,ic-mode=xics,cap-cfpc=broken,cap-sbbc=broken,cap-ibs=broken,cap-ccf-assist=off ^
  -cpu POWER9 -smp 4,sockets=2,cores=2,threads=1 -m 8G ^

@@ -1,6 +1,10 @@
 @echo off
 cd /d "%~dp0"
-rem HP-UX 11i v3 (B.11.31) on an HP A400 (PA-8700): one CPU, 2 GB RAM, Radeon 7500. See run.sh.
+rem the QEMU for x64 or ARM64 Windows
+set arch=x86_64
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set arch=arm64
+if /i "%PROCESSOR_ARCHITEW6432%"=="ARM64" set arch=arm64
+rem HP-UX 11i v3 (B.11.31) on an HP A400 (PA-8700): one CPU, 4 GB RAM, Radeon 7500. See run.sh.
 rem The card is the system console. set CONSOLE=serial before run.cmd: the console is the terminal (see run.sh).
 set ROM=,romfile=hppa-sti-radeon.rom
 set CON=-fw_cfg opt/console,string=graphics
@@ -8,9 +12,9 @@ if "%CONSOLE%"=="serial" (
  set ROM=
  set CON=
 )
-bin\windows-x86_64\qemu-system-hppa.exe ^
+bin\windows-%arch%\qemu-system-hppa.exe ^
  -name "HP-UX 11i v3 PA-RISC A400" ^
- -M A400,pluto=on -smp 1 -m 2048 ^
+ -M A400,pluto=on -smp 1 -m 4096 ^
  -accel tcg,thread=multi,tb-size=512 ^
  -boot c -boot menu=off ^
  -drive if=scsi,bus=0,index=6,file=hpux11v3.qcow2,format=qcow2 ^

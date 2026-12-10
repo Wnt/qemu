@@ -20,6 +20,14 @@ firmware (fw/: the V2.2 firmware, and for NT the S3 card's BIOS) and the binarie
 Commit first: the scripts build the working tree. Linux and Windows copy it
 without .git and pass the git id, so `--version` still names the commit.
 
+Kits come from the one build in `../../release` (`buildall.sh`, then
+`stage.sh`; give pack.sh `STAGE/alpha`). It makes all six platforms:
+macOS arm64 and x86_64, Linux x86_64 and aarch64, Windows x64 and arm64.
+
+The scripts here build qemu-system-alpha alone, for four of them (no
+macOS x86_64, no Windows arm64), so pack.sh no longer takes their output.
+They stay for quick tests and the feature check:
+
     OUT=/path/to/relbin
     sh build-mac.sh ../../.. $OUT
     sh build-linux.sh amd64 ../../.. $OUT
@@ -47,15 +55,15 @@ What each platform gets:
   kits come from the one build in `../../release`, like the other kits.
   `build-mac.sh` here leaves SDL out, so Cocoa is its window.
 - Linux: SDL window, PulseAudio and ALSA.
-- Windows: SDL window, DirectSound. The Windows build is not run;
+- Windows: SDL window, DirectSound. The Windows builds are not run;
   `build-windows.sh` checks the configure summary and the git id.
 
 ## Pack and test
 
-    sh pack.sh nt31 VMDIR $OUT nt31axp-lemu.tar.lz
-    sh pack.sh nt40 VMDIR $OUT nt40axp-lemu.tar.lz
-    sh pack.sh nt351 VMDIR $OUT nt351axp-lemu.tar.lz
-    sh pack.sh vms15 VMDIR $OUT vms15axp-lemu.tar.lz
+    sh pack.sh nt31 VMDIR STAGE/alpha nt31axp-lemu.tar.lz
+    sh pack.sh nt40 VMDIR STAGE/alpha nt40axp-lemu.tar.lz
+    sh pack.sh nt351 VMDIR STAGE/alpha nt351axp-lemu.tar.lz
+    sh pack.sh vms15 VMDIR STAGE/alpha vms15axp-lemu.tar.lz
     sh verify.sh WORKDIR nt31axp-lemu.tar.lz nt40axp-lemu.tar.lz
     sh ltest.sh amd64 ubuntu:24.04 KITCOPY
 

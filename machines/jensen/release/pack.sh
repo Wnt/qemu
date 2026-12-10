@@ -17,7 +17,7 @@ case $g in nt*) fw="$fw fw/928-n9.bin" ;; esac
 for f in $g.qcow2 feprom0.bin feprom1.bin rtc.bin $fw; do
     [ -f "$vm/$f" ] || { echo "$0: no $vm/$f" >&2; exit 1; }
 done
-plats="macos-arm64 linux-x86_64 linux-aarch64 windows-x86_64"
+plats="macos-arm64 macos-x86_64 linux-x86_64 linux-aarch64 windows-x86_64 windows-arm64"
 for p in $plats; do
     [ -d "$bin/$p" ] || { echo "$0: no $bin/$p" >&2; exit 1; }
 done
@@ -25,6 +25,7 @@ out=$(cd "$(dirname "$4")" && pwd)/$(basename "$4")
 k=${g}axp-lemu
 # the macOS binaries must be signed with the Developer ID and notarized
 sh "$here/../../release/sign-mac.sh" -c "$bin/macos-arm64"
+sh "$here/../../release/sign-mac.sh" -c "$bin/macos-x86_64"
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 r=$t/$k
@@ -44,8 +45,10 @@ done
 # without the S3 card (VMS) QEMU looks up the VGA BIOS by name
 case $g in vms*)
     mkdir -p "$r/bin/windows-x86_64/share"
+    mkdir -p "$r/bin/windows-arm64/share"
     cp "$top/pc-bios/vgabios-cirrus.bin" "$r/bin/share/qemu/"
     cp "$top/pc-bios/vgabios-cirrus.bin" "$r/bin/windows-x86_64/share/"
+    cp "$top/pc-bios/vgabios-cirrus.bin" "$r/bin/windows-arm64/share/"
     ;;
 esac
 

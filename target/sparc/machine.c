@@ -1,4 +1,5 @@
 #include "qemu/osdep.h"
+#include "qemu/cutils.h"
 #include "cpu.h"
 #include "qemu/target-info.h"
 #include "qemu/timer.h"
@@ -201,6 +202,26 @@ static const VMStateDescription vmstate_fq = {
     },
 };
 
+static bool fp_pending_needed(void *opaque)
+{
+    SPARCCPU *cpu = opaque;
+    return cpu->env.fp_pending;
+}
+
+/* fp_exception_pending: the FQ is filled while qne is still 0. */
+static const VMStateDescription vmstate_fp_pending = {
+    .name = "cpu/fp_pending",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = fp_pending_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(env.fp_pending, SPARCCPU),
+        VMSTATE_UINT32(env.fq.s.addr, SPARCCPU),
+        VMSTATE_UINT32(env.fq.s.insn, SPARCCPU),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 /*
  * A CPU halted in the multiprocessor idle loop of Solaris waits for a kick
  * or a timer that the destination doesn't have: wake it there, it looks
@@ -221,6 +242,81 @@ static int solaris_idle_mp_post_load(void *opaque, int version_id)
     }
     return 0;
 }
+
+/*
+ * The SuperSPARC store buffer diagnostic registers: sent only when the
+ * guest has written them (Sun's boot PROMs do, OpenBIOS and the operating
+ * systems don't), so that other streams still load on older QEMU.
+ */
+static bool sbuf_diag_needed(void *opaque)
+{
+    SPARCCPU *cpu = opaque;
+    CPUSPARCState *env = &cpu->env;
+    int i;
+
+    for (i = 0; i < 8; i++) {
+        if (env->sbuf_tag[i] || env->sbuf_data[i]) {
+            return true;
+        }
+    }
+    return env->sbuf_ctrl != 0;
+}
+
+static const VMStateDescription vmstate_sbuf_diag = {
+    .name = "cpu/sbuf_diag",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = sbuf_diag_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64_ARRAY(env.sbuf_tag, SPARCCPU, 8),
+        VMSTATE_UINT64_ARRAY(env.sbuf_data, SPARCCPU, 8),
+        VMSTATE_UINT32(env.sbuf_ctrl, SPARCCPU),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+/*
+ * The SuperSPARC cache tag and data RAMs: sent only when the guest has
+ * written them (Sun's boot PROMs and SunOS 4.1.x's workaround for a
+ * Viking erratum do, OpenBIOS doesn't), so that other streams still load
+ * on older QEMU.
+ */
+static bool cache_diag_needed(void *opaque)
+{
+    SPARCCPU *cpu = opaque;
+    CPUSPARCState *env = &cpu->env;
+
+    return !buffer_is_zero(env->icache_stag, sizeof(env->icache_stag)) ||
+           !buffer_is_zero(env->icache_ptag, sizeof(env->icache_ptag)) ||
+           !buffer_is_zero(env->icache_data, sizeof(env->icache_data)) ||
+           !buffer_is_zero(env->dcache_stag, sizeof(env->dcache_stag)) ||
+           !buffer_is_zero(env->dcache_ptag, sizeof(env->dcache_ptag)) ||
+           !buffer_is_zero(env->dcache_data, sizeof(env->dcache_data));
+}
+
+static const VMStateDescription vmstate_cache_diag = {
+    .name = "cpu/cache_diag",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cache_diag_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64_ARRAY(env.icache_stag, SPARCCPU,
+                             SPARC_ICACHE_WAYS * SPARC_ICACHE_SETS),
+        VMSTATE_UINT64_ARRAY(env.icache_ptag, SPARCCPU,
+                             SPARC_ICACHE_WAYS * SPARC_ICACHE_SETS),
+        VMSTATE_UINT64_ARRAY(env.icache_data, SPARCCPU,
+                             SPARC_ICACHE_WAYS * SPARC_ICACHE_SETS *
+                             SPARC_ICACHE_DWORDS),
+        VMSTATE_UINT64_ARRAY(env.dcache_stag, SPARCCPU,
+                             SPARC_DCACHE_WAYS * SPARC_DCACHE_SETS),
+        VMSTATE_UINT64_ARRAY(env.dcache_ptag, SPARCCPU,
+                             SPARC_DCACHE_WAYS * SPARC_DCACHE_SETS),
+        VMSTATE_UINT64_ARRAY(env.dcache_data, SPARCCPU,
+                             SPARC_DCACHE_WAYS * SPARC_DCACHE_SETS *
+                             SPARC_DCACHE_DWORDS),
+        VMSTATE_END_OF_LIST()
+    },
+};
 
 static const VMStateDescription vmstate_solaris_idle_mp = {
     .name = "cpu/solaris_idle_mp",
@@ -247,6 +343,46 @@ static int cpu_pre_save(void *opaque)
 
     return 0;
 }
+
+#ifdef TARGET_SPARC64
+/*
+ * The CPU's interrupt state on sun4u: SOFTINT (the tick and stick compare
+ * matches, where Linux takes its timer interrupt, and the software
+ * interrupts), the interrupt vector the CPU holds until the guest answers
+ * it (ivec_status, ivec_data) and whether the CPU is halted in the idle
+ * loop of a guest that polls for work itself (idle_halted, see
+ * sparc64_idle.c). Sent only when one of them is set.
+ */
+static bool sparc64_irq_needed(void *opaque)
+{
+    SPARCCPU *cpu = opaque;
+
+    return cpu->env.softint || cpu->env.ivec_status || cpu->env.idle_halted;
+}
+
+static int sparc64_irq_post_load(void *opaque, int version_id)
+{
+    SPARCCPU *cpu = opaque;
+
+    cpu_check_irqs(&cpu->env);
+    return 0;
+}
+
+static const VMStateDescription vmstate_sparc64_irq = {
+    .name = "cpu/sparc64_irq",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = sparc64_irq_needed,
+    .post_load = sparc64_irq_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(env.softint, SPARCCPU),
+        VMSTATE_UINT64(env.ivec_status, SPARCCPU),
+        VMSTATE_UINT64_ARRAY(env.ivec_data, SPARCCPU, 3),
+        VMSTATE_BOOL(env.idle_halted, SPARCCPU),
+        VMSTATE_END_OF_LIST()
+    }
+};
+#endif
 
 /* 32-bit SPARC retains migration compatibility with older versions
  * of QEMU; 64-bit SPARC has had a migration break since then, so the
@@ -364,7 +500,15 @@ const VMStateDescription vmstate_sparc_cpu = {
 #ifndef TARGET_SPARC64
     .subsections = (const VMStateDescription * const []) {
         &vmstate_fq,
+        &vmstate_fp_pending,
         &vmstate_solaris_idle_mp,
+        &vmstate_sbuf_diag,
+        &vmstate_cache_diag,
+        NULL
+    },
+#else
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_sparc64_irq,
         NULL
     },
 #endif

@@ -59,6 +59,7 @@ static int guest_x, guest_y;
 static SDL_Cursor *guest_sprite;
 static Notifier mouse_mode_notifier;
 static QEMUBH *sdl_cursor_bh;
+static QEMUBH *sdl_mouse_mode_bh;
 
 #define SDL2_REFRESH_INTERVAL_BUSY 10
 #define SDL2_MAX_IDLE_COUNT (2 * GUI_REFRESH_INTERVAL_DEFAULT \
@@ -227,7 +228,7 @@ static void sdl_update_caption(struct sdl2_console *scon)
             status = " - Press Right-Ctrl-G to exit grab";
         } else {
 #ifdef CONFIG_DARWIN
-            status = " - Press ⌃⌥G to exit grab";
+            status = " - Press ⌃⌘ to exit grab";
 #else
             status = " - Press Ctrl-Alt-G to exit grab";
 #endif
@@ -235,11 +236,11 @@ static void sdl_update_caption(struct sdl2_console *scon)
     }
 
     if (qemu_name) {
-        snprintf(win_title, sizeof(win_title), "LEMU (%s-%d)%s", qemu_name,
+        snprintf(win_title, sizeof(win_title), "LEMU/SDL (%s-%d)%s", qemu_name,
                  scon->idx, status);
         snprintf(icon_title, sizeof(icon_title), "LEMU (%s)", qemu_name);
     } else {
-        snprintf(win_title, sizeof(win_title), "LEMU%s", status);
+        snprintf(win_title, sizeof(win_title), "LEMU/SDL%s", status);
         snprintf(icon_title, sizeof(icon_title), "LEMU");
     }
 
@@ -337,7 +338,7 @@ static void absolute_mouse_grab(struct sdl2_console *scon)
     }
 }
 
-static void sdl_mouse_mode_change(Notifier *notify, void *data)
+static void sdl_mouse_mode_update(void *opaque)
 {
     if (qemu_input_is_absolute(sdl2_console[0].dcl.con)) {
         if (!absolute_enabled) {
@@ -351,6 +352,17 @@ static void sdl_mouse_mode_change(Notifier *notify, void *data)
         }
         absolute_enabled = 0;
     }
+}
+
+/*
+ * A device can add or remove its input handler from a vCPU thread, as the
+ * vmmouse does when the guest turns it on or off. On macOS, AppKit throws
+ * when SDL sets the grab or the window title there, and QEMU aborts. Do it
+ * in the main loop.
+ */
+static void sdl_mouse_mode_change(Notifier *notify, void *data)
+{
+    qemu_bh_schedule(sdl_mouse_mode_bh);
 }
 
 static void sdl_send_mouse_event(struct sdl2_console *scon, int dx, int dy,
@@ -421,6 +433,39 @@ static int get_mod_state(void)
     }
 }
 
+#ifdef CONFIG_DARWIN
+/*
+ * On a Mac, Ctrl and Command pressed together release the mouse grab, with
+ * no letter key, as in the Cocoa display. Returns true if this key did it.
+ */
+static bool sdl2_ctrl_cmd_ungrab(struct sdl2_console *scon,
+                                 SDL_KeyboardEvent *ev)
+{
+    SDL_Scancode sc = ev->keysym.scancode;
+    bool ctrl = sc == SDL_SCANCODE_LCTRL || sc == SDL_SCANCODE_RCTRL;
+    bool cmd = sc == SDL_SCANCODE_LGUI || sc == SDL_SCANCODE_RGUI;
+    SDL_Keymod mod = ev->keysym.mod | (ctrl ? KMOD_LCTRL : 0) |
+                     (cmd ? KMOD_LGUI : 0);
+
+    if (alt_grab || ctrl_grab || !gui_grab || gui_fullscreen ||
+        ev->repeat || !(ctrl || cmd) ||
+        !(mod & KMOD_CTRL) || !(mod & KMOD_GUI)) {
+        return false;
+    }
+    /*
+     * If Command came first, the guest has seen it. Give it Ctrl too, so
+     * it sees one chord and a Windows guest does not open its Start menu
+     * when the keys are lifted. Command after Ctrl stays with the host.
+     */
+    if (ctrl) {
+        sdl2_process_key(scon, ev);
+    }
+    sdl_grab_end(scon);
+    sdl2_release_modifiers(scon);
+    return true;
+}
+#endif
+
 static void handle_keydown(SDL_Event *ev)
 {
     int win;
@@ -432,6 +477,13 @@ static void handle_keydown(SDL_Event *ev)
     }
 
     scon->gui_keysym = false;
+
+#ifdef CONFIG_DARWIN
+    if (sdl2_ctrl_cmd_ungrab(scon, &ev->key)) {
+        scon->gui_keysym = true;
+        return;
+    }
+#endif
 
     if (!scon->ignore_hotkeys && gui_key_modifier_pressed && !ev->key.repeat) {
         switch (ev->key.keysym.scancode) {
@@ -466,6 +518,12 @@ static void handle_keydown(SDL_Event *ev)
             scon->gui_keysym = true;
             break;
         case SDL_SCANCODE_G:
+#ifdef CONFIG_DARWIN
+            /* On a Mac, Ctrl+Command releases the grab: G goes to the guest */
+            if (!alt_grab && !ctrl_grab) {
+                break;
+            }
+#endif
             scon->gui_keysym = true;
             if (!gui_grab) {
                 sdl_grab_start(scon);
@@ -915,6 +973,7 @@ static void sdl_cleanup(void)
 
     qemu_remove_mouse_mode_change_notifier(&mouse_mode_notifier);
     g_clear_pointer(&sdl_cursor_bh, qemu_bh_delete);
+    g_clear_pointer(&sdl_mouse_mode_bh, qemu_bh_delete);
 
     for (i = 0; i < sdl2_num_outputs; i++) {
         qemu_console_unregister_listener(&sdl2_console[i].dcl);
@@ -1070,6 +1129,7 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
     }
     sdl2_console = g_new0(struct sdl2_console, sdl2_num_outputs);
     sdl_cursor_bh = qemu_bh_new(sdl_cursor_update, NULL);
+    sdl_mouse_mode_bh = qemu_bh_new(sdl_mouse_mode_update, NULL);
     sdl2_input_timer = timer_new_ms(QEMU_CLOCK_REALTIME, sdl2_input_poll, NULL);
     for (i = 0; i < sdl2_num_outputs; i++) {
         QemuConsole *con = qemu_console_lookup_by_index(i);

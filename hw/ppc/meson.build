@@ -68,12 +68,15 @@ ppc_ss.add(when: 'CONFIG_PPC440', if_true: files(
   'ppc440_uc.c'))
 ppc_ss.add(when: 'CONFIG_PPC4XX', if_true: files(
   'ppc4xx_devs.c',
+  'ppc4xx_emac.c',
   'ppc4xx_sdram.c'))
 ppc_ss.add(when: 'CONFIG_SAM460EX', if_true: files('sam460ex.c'))
+ppc_ss.add(when: 'CONFIG_SAM440EP', if_true: files('sam440ep.c'))
 # PReP
 ppc_ss.add(when: 'CONFIG_PREP', if_true: files('prep.c'))
 ppc_ss.add(when: 'CONFIG_PREP', if_true: files('prep_systemio.c'))
 ppc_ss.add(when: 'CONFIG_PREP', if_true: files('prep_panel.c'))
+ppc_ss.add(when: 'CONFIG_BEBOX', if_true: files('bebox.c', 'bebox_glue.c'))
 ppc_ss.add(when: 'CONFIG_RS6K', if_true: files('rs6k.c', 'rs6k_iocc.c', 'rs6k_sio.c', 'rs6k_scsi.c', 'rs6k_ent.c', 'rs6k_gxt.c', 'rs6k_kbd.c', 'rs6k_mse.c', 'rs6k_panel.c'))
 ppc_ss.add(when: 'CONFIG_RS6000_MC', if_true: files('rs6000_mc.c'))
 # OldWorld PowerMac

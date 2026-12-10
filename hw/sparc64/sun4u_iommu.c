@@ -30,6 +30,7 @@
 #include "system/address-spaces.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "migration/vmstate.h"
 #include "trace.h"
 
 
@@ -306,12 +307,29 @@ static void iommu_realize(DeviceState *ds, Error **errp)
     sysbus_init_mmio(sbd, &s->iomem);
 }
 
+/*
+ * The control, TSB base and flush registers. Without them a migrated
+ * machine had the IOMMU off again, and the DMA of a PCI device (the IDE
+ * controller, the NIC) went to its DVMA address taken as a physical
+ * address instead of through the guest's TSB.
+ */
+static const VMStateDescription vmstate_iommu = {
+    .name = "sun4u-iommu",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64_ARRAY(regs, IOMMUState, IOMMU_NREGS),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void iommu_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     device_class_set_legacy_reset(dc, iommu_reset);
     dc->realize = iommu_realize;
+    dc->vmsd = &vmstate_iommu;
 }
 
 static const TypeInfo iommu_info = {

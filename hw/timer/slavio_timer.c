@@ -57,6 +57,11 @@ typedef struct CPUTimerState {
     /* processor only */
     uint32_t run;
     uint64_t limit;
+    /* the count the guest read last (not migrated: slavio_timer_read_count) */
+    uint64_t last_read;
+    int64_t last_read_ns;
+    bool last_read_valid;
+    bool msw_read;      /* user timer: the MSW was read, the LSW is next */
 } CPUTimerState;
 
 #define TYPE_SLAVIO_TIMER "slavio_timer"
@@ -72,6 +77,7 @@ struct SLAVIO_TIMERState {
     SysBusDevice parent_obj;
 
     uint32_t num_cpus;
+    bool read_ahead;    /* slavio_timer_read_count() on (the SS-600MP) */
     uint32_t cputimer_mode;
     CPUTimerState cputimer[MAX_CPUS + 1];
     TimerContext timer_context[MAX_CPUS + 1];
@@ -94,6 +100,36 @@ struct SLAVIO_TIMERState {
 #define TIMER_PERIOD       500ULL // 500ns
 #define LIMIT_TO_PERIODS(l) (((l) >> 9) - 1)
 #define PERIODS_TO_LIMIT(l) (((l) + 1) << 9)
+/*
+ * The user timer counts up to TIMER_MAX_COUNT64, sets the limit bit
+ * (bit 63, bit 31 of the MSW) there and wraps. Its ptimer counts the
+ * ticks left to TIMER_MAX_COUNT64 exactly: a counter written while
+ * stopped reads back as written (TIMER_MAX_COUNT64 too), and one started
+ * at TIMER_MAX_COUNT64 sets the limit bit at once. (LIMIT_TO_PERIODS()
+ * gives -1 there, and the timer never expired.)
+ */
+#define USER_TO_PERIODS(l)  ((l) >> 9)
+#define PERIODS_TO_USER(l)  ((l) << 9)
+/* the timer configuration register has a bit for each of 4 CPU slots */
+#define TIMER_MODE_MASK     0xf
+/*
+ * On the board a read of a running counter crosses the MBus and the SBus
+ * to the Slave I/O, which takes longer than its 500 ns tick, so the next
+ * read finds it moved on. Sun's 600MP boot PROM relies on that: it reads
+ * a running counter twice with three or four instructions between and
+ * wants the second value greater. A QEMU read takes no virtual time, so
+ * a read that finds no tick since the last one returns one tick more
+ * than that one (slavio_timer_read_count). What a read returns is at
+ * most READ_AHEAD ticks ahead of the clock and never goes back: past
+ * that it holds until the clock catches up. The counter itself, its
+ * limit bit and its interrupt are unchanged. Counters whose range is
+ * less than four times READ_AHEAD are left alone, so that a wrap is
+ * never taken for a repeat. Only with the read-ahead property, which only
+ * the SS-600MP sets; elsewhere a read returns the counter as it is.
+ */
+#define READ_AHEAD          16
+#define READ_AHEAD_COUNT    PERIODS_TO_USER((uint64_t)READ_AHEAD)
+#define READ_AHEAD_NS       (READ_AHEAD * TIMER_PERIOD)
 
 static int slavio_timer_is_user(TimerContext *tc)
 {
@@ -114,11 +150,60 @@ static void slavio_timer_get_out(CPUTimerState *t)
     } else {
         limit = t->limit;
     }
-    count = limit - PERIODS_TO_LIMIT(ptimer_get_count(t->timer));
+    if (t->limit == TIMER_MAX_COUNT64) { /* user timer */
+        count = limit - PERIODS_TO_USER(ptimer_get_count(t->timer));
+    } else {
+        count = limit - PERIODS_TO_LIMIT(ptimer_get_count(t->timer));
+    }
 
     trace_slavio_timer_get_out(t->limit, t->counthigh, t->count);
     t->count = count & TIMER_COUNT_MASK32;
     t->counthigh = count >> 32;
+}
+
+/*
+ * A guest read of the count slavio_timer_get_out() left in t; running is
+ * whether the counter counts, advance whether this read may move it on
+ * (not the LSW right after the MSW of the same user timer, as with ldd).
+ */
+static void slavio_timer_read_count(CPUTimerState *t, bool running,
+                                    bool advance)
+{
+    uint64_t raw = ((uint64_t)t->counthigh << 32) | t->count;
+    uint64_t count = raw;
+    uint64_t max;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (t->limit == TIMER_MAX_COUNT64) {        /* user timer */
+        max = TIMER_MAX_COUNT64;
+    } else {                                    /* the count before the limit */
+        max = (t->limit ? t->limit : TIMER_MAX_COUNT32) - PERIODS_TO_USER(1);
+    }
+    if (t->last_read_valid && max >= 4 * READ_AHEAD_COUNT &&
+        now - t->last_read_ns < READ_AHEAD_NS &&
+        raw <= t->last_read && t->last_read - raw <= READ_AHEAD_COUNT) {
+        /* no tick since the last read (not a wrap: the range is larger) */
+        count = t->last_read;
+        if (running && advance && count - raw < READ_AHEAD_COUNT &&
+            count < max) {
+            count += PERIODS_TO_USER(1);
+        }
+    }
+    if (count != raw) {
+        trace_slavio_timer_read_ahead(raw, count);
+    }
+    t->last_read = count;
+    t->last_read_ns = now;
+    t->last_read_valid = true;
+    t->count = count & TIMER_COUNT_MASK32;
+    t->counthigh = count >> 32;
+}
+
+/* the counter was set: the next read starts afresh */
+static void slavio_timer_read_reset(CPUTimerState *t)
+{
+    t->last_read_valid = false;
+    t->msw_read = false;
 }
 
 // timer callback
@@ -157,6 +242,10 @@ static uint64_t slavio_timer_mem_readl(void *opaque, hwaddr addr,
         if (slavio_timer_is_user(tc)) {
             // read user timer MSW
             slavio_timer_get_out(t);
+            if (s->read_ahead) {
+                slavio_timer_read_count(t, t->run, true);
+                t->msw_read = true;
+            }
             ret = t->counthigh | t->reached;
         } else {
             // read limit
@@ -171,8 +260,16 @@ static uint64_t slavio_timer_mem_readl(void *opaque, hwaddr addr,
         // of counter (user mode)
         slavio_timer_get_out(t);
         if (slavio_timer_is_user(tc)) { // read user timer LSW
+            if (s->read_ahead) {
+                slavio_timer_read_count(t, t->run, !t->msw_read);
+                t->msw_read = false;
+            }
             ret = t->count & TIMER_MAX_COUNT64;
         } else { // read limit
+            if (s->read_ahead) {
+                /* the counter mode counters always run */
+                slavio_timer_read_count(t, true, true);
+            }
             ret = (t->count & TIMER_MAX_COUNT32) |
                 t->reached;
         }
@@ -213,6 +310,7 @@ static void slavio_timer_mem_writel(void *opaque, hwaddr addr,
     saddr = addr >> 2;
     switch (saddr) {
     case TIMER_LIMIT:
+        slavio_timer_read_reset(t);
         ptimer_transaction_begin(t->timer);
         if (slavio_timer_is_user(tc)) {
             uint64_t count;
@@ -223,7 +321,7 @@ static void slavio_timer_mem_writel(void *opaque, hwaddr addr,
             t->reached = 0;
             count = ((uint64_t)t->counthigh << 32) | t->count;
             trace_slavio_timer_mem_writel_limit(timer_index, count);
-            ptimer_set_count(t->timer, LIMIT_TO_PERIODS(t->limit - count));
+            ptimer_set_count(t->timer, USER_TO_PERIODS(t->limit - count));
         } else {
             // set limit, reset counter
             qemu_irq_lower(t->irq);
@@ -242,13 +340,14 @@ static void slavio_timer_mem_writel(void *opaque, hwaddr addr,
             uint64_t count;
 
             // set user counter LSW, reset counter
+            slavio_timer_read_reset(t);
             t->limit = TIMER_MAX_COUNT64;
             t->count = val & TIMER_MAX_COUNT64;
             t->reached = 0;
             count = ((uint64_t)t->counthigh) << 32 | t->count;
             trace_slavio_timer_mem_writel_limit(timer_index, count);
             ptimer_transaction_begin(t->timer);
-            ptimer_set_count(t->timer, LIMIT_TO_PERIODS(t->limit - count));
+            ptimer_set_count(t->timer, USER_TO_PERIODS(t->limit - count));
             ptimer_transaction_commit(t->timer);
         } else {
             trace_slavio_timer_mem_writel_counter_invalid();
@@ -282,6 +381,7 @@ static void slavio_timer_mem_writel(void *opaque, hwaddr addr,
         break;
     case TIMER_MODE:
         if (timer_index == 0) {
+            uint32_t present = (1u << s->num_cpus) - 1;
             unsigned int i;
 
             for (i = 0; i < s->num_cpus; i++) {
@@ -291,6 +391,7 @@ static void slavio_timer_mem_writel(void *opaque, hwaddr addr,
                 ptimer_transaction_begin(curr_timer->timer);
                 // check for a change in timer mode for this processor
                 if ((val & processor) != (s->cputimer_mode & processor)) {
+                    slavio_timer_read_reset(curr_timer);
                     if (val & processor) { // counter -> user timer
                         qemu_irq_lower(curr_timer->irq);
                         // counters are always running
@@ -300,7 +401,7 @@ static void slavio_timer_mem_writel(void *opaque, hwaddr addr,
                         // user timer limit is always the same
                         curr_timer->limit = TIMER_MAX_COUNT64;
                         ptimer_set_limit(curr_timer->timer,
-                                         LIMIT_TO_PERIODS(curr_timer->limit),
+                                         USER_TO_PERIODS(curr_timer->limit),
                                          1);
                         // set this processors user timer bit in config
                         // register
@@ -317,6 +418,12 @@ static void slavio_timer_mem_writel(void *opaque, hwaddr addr,
                 }
                 ptimer_transaction_commit(curr_timer->timer);
             }
+            /*
+             * The bits of the slots without a CPU are kept too, as on
+             * the board; there is no timer behind them.
+             */
+            s->cputimer_mode = (s->cputimer_mode & present) |
+                               (val & TIMER_MODE_MASK & ~present);
         } else {
             trace_slavio_timer_mem_writel_mode_invalid();
         }
@@ -378,6 +485,7 @@ static void slavio_timer_reset(DeviceState *d)
         curr_timer->limit = 0;
         curr_timer->count = 0;
         curr_timer->reached = 0;
+        slavio_timer_read_reset(curr_timer);
         if (i <= s->num_cpus) {
             ptimer_transaction_begin(curr_timer->timer);
             ptimer_set_limit(curr_timer->timer,
@@ -432,6 +540,7 @@ static void slavio_timer_finalize(Object *obj)
 
 static const Property slavio_timer_properties[] = {
     DEFINE_PROP_UINT32("num_cpus",  SLAVIO_TIMERState, num_cpus,  0),
+    DEFINE_PROP_BOOL("read-ahead", SLAVIO_TIMERState, read_ahead, false),
 };
 
 static void slavio_timer_class_init(ObjectClass *klass, const void *data)

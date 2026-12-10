@@ -2,6 +2,7 @@
  * QEMU 8259 interrupt controller emulation
  *
  * Copyright (c) 2003-2004 Fabrice Bellard
+ * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -170,6 +171,17 @@ static void i8259_set_irq(void *opaque, int irq, int level)
                  * Legacy QEMU pulse sources require the compatibility mode.
                  */
                 cs->irr &= ~mask;
+            } else if (cs->cascade_drop && cs->master && irq == 2) {
+                /*
+                 * The master's IRQ2 is the slave's INT output. Drop the
+                 * latched request when the slave withdraws it (typically by
+                 * masking its last pending interrupt) before the CPU
+                 * acknowledged it; keeping it makes the CPU take a spurious
+                 * IRQ15 that guests such as OPENSTEP do not EOI on the
+                 * master, which then blocks every slave interrupt (mouse,
+                 * ...) for good. Off by default, as on a real 8259A.
+                 */
+                cs->irr &= ~mask;
             }
         }
     }
@@ -213,6 +225,18 @@ int pic_read_irq(I8259PICState *s)
             }
             intno = scs->irq_base + irq2;
             i8259_intack(pcs, irq);
+            /*
+             * The slave's INT drops during the acknowledge and rises again
+             * if it still has a request to make, so the master sees a new
+             * edge on IRQ2. Without it, a slave in auto-EOI mode with two
+             * requests pending keeps INT high and the second is never
+             * delivered. Only boards that turn on slave-int-drop (the
+             * BeBox) get it.
+             */
+            if (scs->slave_int_drop && i8259_get_irq(scs) >= 0) {
+                qemu_irq_lower(scs->int_out[0]);
+                qemu_irq_raise(scs->int_out[0]);
+            }
             irq = irq2 + 8;
         } else {
             intno = pcs->irq_base + irq;
@@ -469,6 +493,9 @@ static const Property i8259_properties[] = {
     DEFINE_PROP_BOOL("edge-irq-withdrawal", I8259CommonState,
                      edge_irq_withdrawal, false),
     DEFINE_PROP_BOOL("ltim-supported", I8259CommonState, ltim_supported, true),
+    DEFINE_PROP_BOOL("slave-int-drop", I8259CommonState, slave_int_drop,
+                     false),
+    DEFINE_PROP_BOOL("cascade-drop", I8259CommonState, cascade_drop, false),
 };
 
 static void i8259_class_init(ObjectClass *klass, const void *data)

@@ -100,6 +100,12 @@ struct FDCtrl {
     uint8_t phase;
     IsaDma *dma;
     bool strict_pio;
+    /*
+     * The PC and XT floppy adapters have no data rate register: their
+     * NEC 765 always runs at 250 kbit/s. Software for them never sets
+     * the rate, so this turns the media rate check off.
+     */
+    bool fixed_rate;
     bool specify_nd;
     /* a new command drops an interrupt that was never sensed */
     bool cmd_drops_irq;

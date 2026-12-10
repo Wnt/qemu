@@ -49,6 +49,7 @@
 #include "hw/char/escc.h"
 #include "hw/misc/empty_slot.h"
 #include "hw/misc/unimp.h"
+#include "system/address-spaces.h"
 #include "hw/core/irq.h"
 #include "hw/core/or-irq.h"
 #include "hw/core/loader.h"
@@ -99,16 +100,18 @@ struct sun4m_hwdef {
     hwaddr serial_base, fd_base;
     hwaddr afx_base, idreg_base, dma_base, esp_base, le_base;
     hwaddr tcx_base, cs_base, apc_base, aux1_base, aux2_base;
-    hwaddr bpp_base, dbri_base, sx_base;
+    hwaddr bpp_base, dbri_base, sx_base, cg6_base;
     struct {
         hwaddr reg_base, vram_base;
     } vsimm[MAX_VSIMMS];
     hwaddr ecc_base;
     uint64_t max_mem;
+    uint64_t max_ram;   /* if set: the RAM the memory controller takes */
     uint32_t ecc_version;
     uint32_t iommu_version;
     uint16_t machine_id;
     uint8_t nvram_machine_id;
+    bool timer_read_ahead;      /* a counter read moves on (slavio_timer) */
 };
 
 struct Sun4mMachineClass {
@@ -153,10 +156,23 @@ static void nvram_init(Nvram *nvram, uint8_t *macaddr,
                        int width, int height, int depth,
                        int nvram_machine_id, const char *arch)
 {
-    unsigned int i;
+    unsigned int i, start;
     int sysp_end;
     uint8_t image[0x1ff0];
     NvramClass *k = NVRAM_GET_CLASS(nvram);
+
+    /*
+     * An NVRAM kept in an image (the M48T08's "drive") that isn't blank
+     * holds what the firmware left there: a Sun PROM's own configuration,
+     * or OpenBIOS's variables. Leave it, and write only the IDPROM, the
+     * machine's identity, which comes from the command line (machine type,
+     * MAC address) on every start. With -prom-env the OpenBIOS partitions
+     * are written on every start too, as without an image.
+     */
+    start = 0;
+    if (m48t59_nvram_restored(nvram) && nb_prom_envs == 0) {
+        start = 0x1fd8;
+    }
 
     memset(image, '\0', sizeof(image));
 
@@ -169,7 +185,7 @@ static void nvram_init(Nvram *nvram, uint8_t *macaddr,
     Sun_init_header((struct Sun_nvram *)&image[0x1fd8], macaddr,
                     nvram_machine_id);
 
-    for (i = 0; i < sizeof(image); i++) {
+    for (i = start; i < sizeof(image); i++) {
         (k->write)(nvram, i, image[i]);
     }
 }
@@ -374,7 +390,8 @@ static DeviceState *slavio_intctl_init(hwaddr addr,
 #define CPU_TIMER_OFFSET(cpu) (0x1000ULL * cpu)
 
 static void slavio_timer_init_all(hwaddr addr, qemu_irq master_irq,
-                                  qemu_irq *cpu_irqs, unsigned int num_cpus)
+                                  qemu_irq *cpu_irqs, unsigned int num_cpus,
+                                  bool read_ahead)
 {
     DeviceState *dev;
     SysBusDevice *s;
@@ -382,6 +399,7 @@ static void slavio_timer_init_all(hwaddr addr, qemu_irq master_irq,
 
     dev = qdev_new("slavio_timer");
     qdev_prop_set_uint32(dev, "num_cpus", num_cpus);
+    qdev_prop_set_bit(dev, "read-ahead", read_ahead);
     s = SYS_BUS_DEVICE(dev);
     sysbus_realize_and_unref(s, &error_fatal);
     sysbus_connect_irq(s, 0, master_irq);
@@ -844,6 +862,69 @@ static DeviceState *cpu_devinit(const char *cpu_type, unsigned int id,
     return cpudev;
 }
 
+/*
+ * The DBRI's own FCode PROM, which the boot PROMs of the SS-10, SS-20 and
+ * LX load from offset 0x1000 of its slot. Without FCode there they make
+ * the DBRI's SBus node without a "name", and SunOS 4 and Solaris 2.1 and
+ * 2.2 panic on it. This FCode makes the node a DBRI has: its name, its
+ * registers at offset 0x10000 and its interrupt at SBus level 5. With no
+ * DBRI behind the registers the drivers find no codec and go without
+ * sound.
+ */
+static const uint8_t dbri_fcode[] = {
+    0xf1, 0x08,                     /* start1, format */
+    0x06, 0x28,                     /* checksum of the bytes after the header */
+    0x00, 0x00, 0x00, 0x38,         /* length, with the header */
+    /* " SUNW,DBRIe" encode-string " name" property */
+    0x12, 0x0a, 'S', 'U', 'N', 'W', ',', 'D', 'B', 'R', 'I', 'e',
+    0x01, 0x14,
+    0x12, 0x04, 'n', 'a', 'm', 'e',
+    0x01, 0x10,
+    /* my-address 10000 + my-space 100 reg */
+    0x01, 0x02,
+    0x10, 0x00, 0x01, 0x00, 0x00,
+    0x1e,
+    0x01, 0x03,
+    0x10, 0x00, 0x00, 0x01, 0x00,
+    0x01, 0x16,
+    /* 5 0 intr */
+    0x10, 0x00, 0x00, 0x00, 0x05,
+    0xa5,
+    0x01, 0x17,
+    0x00,                           /* end0 */
+};
+
+#define DBRI_PROM_SIZE 0x40
+
+static uint64_t dbri_prom_read(void *opaque, hwaddr addr, unsigned size)
+{
+    uint64_t val = 0;
+    unsigned i;
+
+    for (i = 0; i < size; i++) {
+        val <<= 8;
+        if (addr + i < sizeof(dbri_fcode)) {
+            val |= dbri_fcode[addr + i];
+        }
+    }
+    return val;
+}
+
+static void dbri_prom_write(void *opaque, hwaddr addr, uint64_t val,
+                            unsigned size)
+{
+}
+
+static const MemoryRegionOps dbri_prom_ops = {
+    .read = dbri_prom_read,
+    .write = dbri_prom_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 4,
+    },
+};
+
 static void dummy_fdc_tc(void *opaque, int irq, int level)
 {
 }
@@ -868,11 +949,12 @@ static void sun4m_hw_init(MachineState *machine)
     unsigned int max_cpus = machine->smp.max_cpus;
     HostMemoryBackend *ram_memdev = machine->memdev;
     MACAddr hostid;
+    uint64_t max_ram = hwdef->max_ram ? hwdef->max_ram : hwdef->max_mem;
 
-    if (machine->ram_size > hwdef->max_mem) {
+    if (machine->ram_size > max_ram) {
         error_report("Too much memory for this machine: %" PRId64 ","
                      " maximum %" PRId64,
-                     machine->ram_size / MiB, hwdef->max_mem / MiB);
+                     machine->ram_size / MiB, max_ram / MiB);
         exit(1);
     }
 
@@ -1014,13 +1096,16 @@ static void sun4m_hw_init(MachineState *machine)
 
     dev = qdev_new("sysbus-m48t08");
     qdev_prop_set_int32(dev, "base-year", 1968);
+    /* a fixed path, by which query-block names the device of its drive */
+    object_property_add_child(OBJECT(machine), "nvram", OBJECT(dev));
     s = SYS_BUS_DEVICE(dev);
     sysbus_realize_and_unref(s, &error_fatal);
     sysbus_connect_irq(s, 0, slavio_irq[0]);
     sysbus_mmio_map(s, 0, hwdef->nvram_base);
     nvram = NVRAM(dev);
 
-    slavio_timer_init_all(hwdef->counter_base, slavio_irq[19], slavio_cpu_irq, smp_cpus);
+    slavio_timer_init_all(hwdef->counter_base, slavio_irq[19], slavio_cpu_irq,
+                          smp_cpus, hwdef->timer_read_ahead);
 
     /* Slavio TTYA (base+4, Linux ttyS0) is the first QEMU serial device
        Slavio TTYB (base+0, Linux ttyS1) is the second QEMU serial device */
@@ -1104,11 +1189,34 @@ static void sun4m_hw_init(MachineState *machine)
     if (hwdef->dbri_base) {
         /* ISDN chip with attached CS4215 audio codec */
         /* prom space */
-        create_unimplemented_device("sun-DBRI.prom",
-                                    hwdef->dbri_base + 0x1000, 0x30);
-        /* reg space */
-        create_unimplemented_device("sun-DBRI",
-                                    hwdef->dbri_base + 0x10000, 0x100);
+        MemoryRegion *dbri_prom = g_new(MemoryRegion, 1);
+
+        memory_region_init_io(dbri_prom, NULL, &dbri_prom_ops, NULL,
+                              "sun-DBRI.prom", DBRI_PROM_SIZE);
+        /* below a frame buffer that -vga puts in the same slot (LX) */
+        memory_region_add_subregion_overlap(get_system_memory(),
+                                            hwdef->dbri_base + 0x1000,
+                                            dbri_prom, -1000);
+        /*
+         * Its registers, which take the command queue and nothing more:
+         * the drivers find no codec (sun4m_dbri.c).
+         */
+        dev = qdev_new("sun-DBRI");
+        object_property_set_link(OBJECT(dev), "iommu", OBJECT(iommu),
+                                 &error_abort);
+        s = SYS_BUS_DEVICE(dev);
+        sysbus_realize_and_unref(s, &error_fatal);
+        sysbus_mmio_map_overlap(s, 0, hwdef->dbri_base + 0x10000, -1000);
+    }
+
+    if (hwdef->cg6_base) {
+        /*
+         * The on-board cgsix (GX) of the SPARCstation LX, which has no model
+         * here: its registers and frame buffer, the 16 MB its "reg" gives.
+         * The boot PROM carries its FCode and probes it in every
+         * configuration, and stops at a bus error there.
+         */
+        create_unimplemented_device("sun-cgsix", hwdef->cg6_base, 0x1000000);
     }
 
     if (hwdef->bpp_base) {
@@ -1126,9 +1234,26 @@ static void sun4m_hw_init(MachineState *machine)
                graphic_width, graphic_height, graphic_depth,
                hwdef->nvram_machine_id, "Sun4m");
 
-    if (hwdef->ecc_base)
-        ecc_init(hwdef->ecc_base, slavio_irq[28],
-                 hwdef->ecc_version);
+    if (hwdef->ecc_base) {
+        uint32_t ecc_version = hwdef->ecc_version;
+        g_autofree char *prom = g_path_get_basename(machine->firmware ?:
+                                                    PROM_FILENAME);
+
+        /*
+         * The SS-10's EMC and the SS-20's SMC decode eight SIMM slots of
+         * 64 MB, 512 MB in all, and Solaris counts a page above that as no
+         * memory on them: with more RAM it panics in startup.  The
+         * SS-600MP's MCC has no such limit, so present that one when the
+         * machine has more than 512 MB and runs OpenBIOS.  The Sun PROMs
+         * know only the machine's own controller: with the MCC the SS-20
+         * PROM stops after its CPU probe, with the SMC it uses 512 MB.
+         */
+        if (machine->ram_size > 512 * MiB &&
+            g_str_has_prefix(prom, "openbios")) {
+            ecc_version = 0x00000000; /* MCC: version 0, implementation 0 */
+        }
+        ecc_init(hwdef->ecc_base, slavio_irq[28], ecc_version);
+    }
 
     dev = qdev_new(TYPE_FW_CFG_MEM);
     fw_cfg = FW_CFG(dev);
@@ -1305,6 +1430,12 @@ static void ss600mp_class_init(ObjectClass *oc, const void *data)
         .ecc_version  = 0x00000000, /* version 0, implementation 0 */
         .nvram_machine_id = 0x71,
         .machine_id = ss600mp_id,
+        /*
+         * Its boot PROM reads a running counter twice a few instructions
+         * apart and wants the second value greater, as it is on the board,
+         * where a read takes longer than the 500 ns tick.
+         */
+        .timer_read_ahead = true,
         .iommu_version = 0x01000000,
         .max_mem = 0xf00000000ULL,
     };
@@ -1420,10 +1551,14 @@ static void ss_lx_class_init(ObjectClass *oc, const void *data)
         .le_base      = 0x78c00000,
         .aux1_base    = 0x71900000,
         .aux2_base    = 0x71910000,
+        .bpp_base     = 0x7c800000, /* SBus slot 4 */
+        .dbri_base    = 0x50000000, /* on-board, SBus slot 2 */
+        .cg6_base     = 0x60000000, /* on-board, SBus slot 3 */
         .nvram_machine_id = 0x80,
         .machine_id = lx_id,
         .iommu_version = 0x04000000,
         .max_mem = 0x10000000,
+        .max_ram = 0x08000000, /* microSPARC-I: 128 MB */
     };
 
     mc->desc = "Sun4m platform, SPARCstation LX";
@@ -1489,6 +1624,7 @@ static void scls_class_init(ObjectClass *oc, const void *data)
         .machine_id = scls_id,
         .iommu_version = 0x05000000,
         .max_mem = 0x10000000,
+        .max_ram = 0x08000000, /* microSPARC-I: 128 MB */
     };
 
     mc->desc = "Sun4m platform, SPARCClassic";
@@ -1521,6 +1657,7 @@ static void sbook_class_init(ObjectClass *oc, const void *data)
         .machine_id = sbook_id,
         .iommu_version = 0x05000000,
         .max_mem = 0x10000000,
+        .max_ram = 0x08000000, /* microSPARC-I: 128 MB */
     };
 
     mc->desc = "Sun4m platform, SPARCbook";

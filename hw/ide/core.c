@@ -42,6 +42,7 @@
 #include "qemu/cutils.h"
 #include "system/replay.h"
 #include "system/runstate.h"
+#include "hw/scsi/scsi.h"
 #include "ide-internal.h"
 #include "trace.h"
 
@@ -176,14 +177,22 @@ static void ide_identify(IDEState *s)
     put_le16(p + 49, (1 << 11) | (1 << 9) | (1 << 8)); /* DMA and LBA supported */
     put_le16(p + 51, 0x200); /* PIO transfer cycle */
     put_le16(p + 52, 0x200); /* DMA transfer cycle */
-    put_le16(p + 53, 1 | (1 << 1) | (1 << 2)); /* words 54-58,64-70,88 are valid */
+    if (s->no_udma) {
+        put_le16(p + 53, 1 | (1 << 1)); /* words 54-58,64-70 are valid */
+    } else {
+        put_le16(p + 53, 1 | (1 << 1) | (1 << 2)); /* words 54-58,64-70,88 are valid */
+    }
     ide_identify_chs(s);
     if (s->mult_sectors)
         put_le16(p + 59, 0x100 | s->mult_sectors);
     /* *(p + 60) := nb_sectors       -- see ide_identify_size */
     /* *(p + 61) := nb_sectors >> 16 -- see ide_identify_size */
     put_le16(p + 62, 0x07); /* single word dma0-2 supported */
-    put_le16(p + 63, 0x07); /* mdma0-2 supported */
+    if (s->no_udma) {
+        put_le16(p + 63, 0x07 | (1 << 10)); /* mdma2 set, mdma0-2 supported */
+    } else {
+        put_le16(p + 63, 0x07); /* mdma0-2 supported */
+    }
     put_le16(p + 64, 0x03); /* pio3-4 supported */
     put_le16(p + 65, 120);
     put_le16(p + 66, 120);
@@ -225,7 +234,9 @@ static void ide_identify(IDEState *s)
     } else {
         put_le16(p + 87, (1 << 14) | 0);
     }
-    put_le16(p + 88, 0x3f | (1 << 13)); /* udma5 set and supported */
+    if (!s->no_udma) {
+        put_le16(p + 88, 0x3f | (1 << 13)); /* udma5 set and supported */
+    }
     put_le16(p + 93, 1 | (1 << 14) | 0x2000);
     /* *(p + 100) := nb_sectors       -- see ide_identify_size */
     /* *(p + 101) := nb_sectors >> 16 -- see ide_identify_size */
@@ -276,9 +287,17 @@ static void ide_atapi_identify(IDEState *s)
     put_le16(p + 48, 1); /* dword I/O (XXX: should not be set on CDROM) */
 #ifdef USE_DMA_CDROM
     put_le16(p + 49, 1 << 9 | 1 << 8); /* DMA and LBA supported */
-    put_le16(p + 53, 7); /* words 64-70, 54-58, 88 valid */
+    if (s->no_udma) {
+        put_le16(p + 53, 3); /* words 64-70, 54-58 valid */
+    } else {
+        put_le16(p + 53, 7); /* words 64-70, 54-58, 88 valid */
+    }
     put_le16(p + 62, 7);  /* single word dma0-2 supported */
-    put_le16(p + 63, 7);  /* mdma0-2 supported */
+    if (s->no_udma) {
+        put_le16(p + 63, 0x07 | (1 << 10)); /* mdma2 set, mdma0-2 supported */
+    } else {
+        put_le16(p + 63, 7);  /* mdma0-2 supported */
+    }
 #else
     put_le16(p + 49, 1 << 9); /* LBA supported, no DMA */
     put_le16(p + 53, 3); /* words 64-70, 54-58 valid */
@@ -309,7 +328,9 @@ static void ide_atapi_identify(IDEState *s)
     }
 
 #ifdef USE_DMA_CDROM
-    put_le16(p + 88, 0x3f | (1 << 13)); /* udma5 set and supported */
+    if (!s->no_udma) {
+        put_le16(p + 88, 0x3f | (1 << 13)); /* udma5 set and supported */
+    }
     if (!s->ncq_queues) {
         /* word 93 is parallel ATA only, a SATA device reports zero */
         put_le16(p + 93, 0x600f);
@@ -618,6 +639,19 @@ static void ide_transfer_halt(IDEState *s)
     s->data_ptr = s->io_buffer;
     s->data_end = s->io_buffer;
     s->status &= ~DRQ_STAT;
+}
+
+/*
+ * cmd-during-drq: the host writes a register or a command while a PIO
+ * transfer waits for it (DRQ, not BSY). Old drives end the transfer and
+ * take the write; QEMU otherwise ignores it.
+ */
+static void ide_end_drq_early(IDEState *s)
+{
+    if (s->cmd_during_drq && (s->status & (BUSY_STAT | DRQ_STAT)) == DRQ_STAT
+        && !s->pio_aiocb && !s->bus->dma->aiocb) {
+        ide_transfer_halt(s);
+    }
 }
 
 void ide_transfer_stop(IDEState *s)
@@ -1372,6 +1406,9 @@ void ide_ioport_write(void *opaque, uint32_t addr, uint32_t val)
 
     trace_ide_ioport_write(addr, ATA_IOPORT_WR_lookup[reg_num], val, bus, s);
 
+    if (reg_num != 7) {
+        ide_end_drq_early(s);
+    }
     /* ignore writes to command block while busy with previous command */
     if (reg_num != 7 && (s->status & (BUSY_STAT|DRQ_STAT))) {
         return;
@@ -1439,6 +1476,7 @@ static void ide_reset(IDEState *s, IDEResetKind kind)
     trace_ide_reset(s);
 
     timer_del(s->atapi_complete_timer);
+    timer_del(s->cmd_delay_timer);
 
     if (s->pio_aiocb) {
         blk_aio_cancel(s->pio_aiocb);
@@ -1481,6 +1519,7 @@ static void ide_reset(IDEState *s, IDEResetKind kind)
     /* ATAPI specific */
     s->sense_key = 0;
     s->asc = 0;
+    s->ua_reported = false;
     s->cdrom_changed = 0;
     s->packet_transfer_size = 0;
     s->elementary_transfer_size = 0;
@@ -1813,6 +1852,21 @@ static bool cmd_set_features(IDEState *s, uint8_t cmd)
     case 0x9a: /* NOP */
     case 0x42: /* enable Automatic Acoustic Mode */
     case 0xc2: /* disable Automatic Acoustic Mode */
+    /*
+     * ATA-1 and ATA-2 features that later standards made obsolete.
+     * Old drivers set them and wait for Seek Complete if the drive
+     * aborts: the Mac OS 9.1 ATA driver sends 0x88 and then hangs.
+     */
+    case 0x04: /* enable automatic defect reassignment */
+    case 0x84: /* disable automatic defect reassignment */
+    case 0x33: /* disable retries */
+    case 0x99: /* enable retries */
+    case 0x44: /* vendor ECC bytes on read/write long */
+    case 0xbb: /* 4 ECC bytes on read/write long */
+    case 0x54: /* set cache segments */
+    case 0x77: /* disable ECC */
+    case 0x88: /* enable ECC */
+    case 0xab: /* set maximum prefetch */
         return true;
     case 0x03: /* set transfer mode */
         {
@@ -1824,19 +1878,22 @@ static bool cmd_set_features(IDEState *s, uint8_t cmd)
             case 0x01: /* pio mode */
                 put_le16(identify_data + 62, 0x07);
                 put_le16(identify_data + 63, 0x07);
-                put_le16(identify_data + 88, 0x3f);
+                put_le16(identify_data + 88, s->no_udma ? 0 : 0x3f);
                 break;
             case 0x02: /* single word dma mode */
                 put_le16(identify_data + 62, 0x07 | (1 << (val + 8)));
                 put_le16(identify_data + 63, 0x07);
-                put_le16(identify_data + 88, 0x3f);
+                put_le16(identify_data + 88, s->no_udma ? 0 : 0x3f);
                 break;
             case 0x04: /* mdma mode */
                 put_le16(identify_data + 62, 0x07);
                 put_le16(identify_data + 63, 0x07 | (1 << (val + 8)));
-                put_le16(identify_data + 88, 0x3f);
+                put_le16(identify_data + 88, s->no_udma ? 0 : 0x3f);
                 break;
             case 0x08: /* udma mode */
+                if (s->no_udma) {
+                    goto abort_cmd;
+                }
                 put_le16(identify_data + 62, 0x07);
                 put_le16(identify_data + 63, 0x07);
                 put_le16(identify_data + 88, 0x3f | (1 << (val + 8)));
@@ -2253,6 +2310,20 @@ static bool ide_cmd_permitted(IDEState *s, uint32_t cmd)
         && (ide_cmd_table[cmd].flags & (1u << s->drive_kind));
 }
 
+/* A command without a data phase is done: drop BSY, interrupt. */
+static void ide_cmd_end(IDEState *s, uint8_t cmd)
+{
+    s->status &= ~BUSY_STAT;
+    assert(!!s->error == !!(s->status & ERR_STAT));
+
+    if ((ide_cmd_table[cmd].flags & SET_DSC) && !s->error) {
+        s->status |= SEEK_STAT;
+    }
+
+    ide_cmd_done(s);
+    ide_bus_set_irq(s->bus);
+}
+
 void ide_bus_exec_cmd(IDEBus *bus, uint32_t val)
 {
     IDEState *s;
@@ -2268,6 +2339,7 @@ void ide_bus_exec_cmd(IDEBus *bus, uint32_t val)
 
     /* Only RESET is allowed while BSY and/or DRQ are set,
      * and only to ATAPI devices. */
+    ide_end_drq_early(s);
     if (s->status & (BUSY_STAT|DRQ_STAT)) {
         if (val != WIN_DEVICE_RESET || s->drive_kind != IDE_CD) {
             return;
@@ -2285,17 +2357,25 @@ void ide_bus_exec_cmd(IDEBus *bus, uint32_t val)
     s->io_buffer_offset = 0;
 
     complete = ide_cmd_table[val].handler(s, val);
-    if (complete) {
-        s->status &= ~BUSY_STAT;
-        assert(!!s->error == !!(s->status & ERR_STAT));
-
-        if ((ide_cmd_table[val].flags & SET_DSC) && !s->error) {
-            s->status |= SEEK_STAT;
-        }
-
-        ide_cmd_done(s);
-        ide_bus_set_irq(s->bus);
+    if (!complete) {
+        return;
     }
+    if (s->cmd_delay_us) {
+        /* cmd-delay-us: busy for a while, as a real drive is */
+        s->status |= BUSY_STAT;
+        s->delayed_cmd = val;
+        timer_mod(s->cmd_delay_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  (int64_t)s->cmd_delay_us * SCALE_US);
+        return;
+    }
+    ide_cmd_end(s, val);
+}
+
+static void ide_cmd_delay_cb(void *opaque)
+{
+    IDEState *s = opaque;
+
+    ide_cmd_end(s, s->delayed_cmd);
 }
 
 /* IOport [R]ead [R]egisters */
@@ -2725,6 +2805,14 @@ int ide_init_drive(IDEState *s, IDEDevice *dev, IDEDriveKind kind, Error **errp)
 
     blk_get_geometry(s->blk, &nb_sectors);
     s->win2k_install_hack = dev->win2k_install_hack;
+    s->cmd_during_drq = dev->cmd_during_drq;
+    s->cmd_delay_us = dev->cmd_delay_us;
+    s->no_udma = (kind == IDE_HD || kind == IDE_CD) && !dev->udma;
+    if (kind == IDE_CD && dev->tracks &&
+        !cdrom_parse_tracks(dev->tracks, &s->track_starts, &s->ntracks,
+                            errp)) {
+        return -1;
+    }
     s->cylinders = dev->conf.cyls;
     s->heads = s->drive_heads = dev->conf.heads;
     s->sectors = s->drive_sectors = dev->conf.secs;
@@ -2803,6 +2891,7 @@ static void ide_init1(IDEBus *bus, int unit)
                                            ide_sector_write_timer_cb, s);
     s->atapi_complete_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                          ide_atapi_cmd_complete_timer, s);
+    s->cmd_delay_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ide_cmd_delay_cb, s);
 }
 
 static int ide_nop_int(const IDEDMA *dma, bool is_write)
@@ -2934,6 +3023,7 @@ void ide_bus_set_irq(IDEBus *bus)
 void ide_exit(IDEState *s)
 {
     timer_free(s->atapi_complete_timer);
+    timer_free(s->cmd_delay_timer);
     timer_free(s->sector_write_timer);
     qemu_vfree(s->smart_selftest_data);
     qemu_vfree(s->io_buffer);
@@ -3151,6 +3241,43 @@ static const VMStateDescription vmstate_ide_drive_pio_state = {
     }
 };
 
+static bool ide_cmd_delay_needed(void *opaque)
+{
+    IDEState *s = opaque;
+
+    return timer_pending(s->cmd_delay_timer);
+}
+
+static int ide_cmd_delay_pre_save(void *opaque)
+{
+    IDEState *s = opaque;
+
+    s->cmd_delay_expire = timer_expire_time_ns(s->cmd_delay_timer);
+    return 0;
+}
+
+static int ide_cmd_delay_post_load(void *opaque, int version_id)
+{
+    IDEState *s = opaque;
+
+    timer_mod(s->cmd_delay_timer, s->cmd_delay_expire);
+    return 0;
+}
+
+static const VMStateDescription vmstate_ide_drive_cmd_delay = {
+    .name = "ide_drive/cmd_delay",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ide_cmd_delay_needed,
+    .pre_save = ide_cmd_delay_pre_save,
+    .post_load = ide_cmd_delay_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(delayed_cmd, IDEState),
+        VMSTATE_INT64(cmd_delay_expire, IDEState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_ide_drive = {
     .name = "ide_drive",
     .version_id = 3,
@@ -3186,6 +3313,7 @@ const VMStateDescription vmstate_ide_drive = {
         &vmstate_ide_drive_reset_reverts,
         &vmstate_ide_tray_state,
         &vmstate_ide_atapi_gesn_state,
+        &vmstate_ide_drive_cmd_delay,
         NULL
     }
 };

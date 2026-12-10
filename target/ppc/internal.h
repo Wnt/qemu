@@ -37,6 +37,13 @@ static inline bool ppc_env_is_64bit(const CPUPPCState *env)
 
 static inline bool ppc_env_is_little_endian(const CPUPPCState *env)
 {
+    /*
+     * The 601 does not implement MSR[LE]: its endian mode is selected by
+     * HID0[LM] instead, and applies to the whole processor.
+     */
+    if (env->flags & POWERPC_FLAG_601) {
+        return !!(env->spr[SPR_HID0] & HID0_6XX_LE_MUNGE);
+    }
     return FIELD_EX64(env->msr, MSR, LE);
 }
 

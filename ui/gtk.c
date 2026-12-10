@@ -234,9 +234,9 @@ static void gd_update_caption(GtkDisplayState *s)
     int i;
 
     if (qemu_name) {
-        prefix = g_strdup_printf("LEMU (%s)", qemu_name);
+        prefix = g_strdup_printf("LEMU/GTK (%s)", qemu_name);
     } else {
-        prefix = g_strdup_printf("LEMU");
+        prefix = g_strdup_printf("LEMU/GTK");
     }
 
     if (s->ptr_owner != NULL &&
