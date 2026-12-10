@@ -131,6 +131,7 @@ struct HP300HIState {
     uint8_t p2;
     bool hil_read;
     bool kbd_nmi;
+    int64_t kbc_hold;       /* the 8042 waits in reset until then, or 0 */
 
     /* MLC */
     uint16_t mlc_fifo[MLC_FIFO];
@@ -681,6 +682,13 @@ static void kbc_catch_up(HP300HIState *s, int min_cycles)
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     int64_t cycles;
 
+    if (s->kbc_hold) {
+        if (now < s->kbc_hold) {
+            s->kbc_ns = now;
+            return;
+        }
+        s->kbc_hold = 0;
+    }
     if (now - s->kbc_ns > NANOSECONDS_PER_SECOND / 10) {
         s->kbc_ns = now - NANOSECONDS_PER_SECOND / 10;
     }
@@ -1028,6 +1036,26 @@ static void hi_reset_all(HP300HIState *s)
     }
 }
 
+/*
+ * The CPU's RESET instruction resets the bus, and the 8042 with it. After a
+ * reboot its firmware starts warm: it keeps its loop setup and posts 0x8E
+ * at once, which the boot ROMs wait for. At power-on the 8042 waits in
+ * reset until the ROMs reset the bus, some 10 ms on, or for one second at
+ * most. Running from power-on, it would still set up the loop then (it
+ * waits 200 ms after the devices' hard reset): the reset would cut the
+ * setup short and its warm start would keep it, without the keyboard.
+ */
+static void hi_bus_reset(void *opaque, int n, int level)
+{
+    HP300HIState *s = opaque;
+
+    if (level) {
+        s->kbc_hold = 0;
+        hi_reset_all(s);
+        timer_mod(s->kbc_timer, s->kbc_ns + KBC_SLICE_NS);
+    }
+}
+
 static void hi_reset(DeviceState *dev)
 {
     HP300HIState *s = HP300_HI(dev);
@@ -1037,6 +1065,7 @@ static void hi_reset(DeviceState *dev)
     s->kbd.count = s->mouse.count = 0;
     s->mouse_dx = s->mouse_dy = 0;
     hi_reset_all(s);
+    s->kbc_hold = s->kbc_ns + NANOSECONDS_PER_SECOND;
     timer_mod(s->kbc_timer, s->kbc_ns + KBC_SLICE_NS);
 }
 
@@ -1066,6 +1095,7 @@ static void hi_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(sbd, &s->kbc_mr);
     sysbus_init_mmio(sbd, &s->gpib_mr);
     qdev_init_gpio_out_named(dev, s->irq, "irq", HP300_IRQ_LEVELS);
+    qdev_init_gpio_in_named(dev, hi_bus_reset, "bus-reset", 1);
 
     s->kbc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, kbc_timer_cb, s);
     s->rtc_timer = timer_new_ms(rtc_clock, rtc_tick, s);
@@ -1110,6 +1140,7 @@ static const VMStateDescription vmstate_hi = {
         VMSTATE_UINT8(p2, HP300HIState),
         VMSTATE_BOOL(hil_read, HP300HIState),
         VMSTATE_BOOL(kbd_nmi, HP300HIState),
+        VMSTATE_INT64(kbc_hold, HP300HIState),
         VMSTATE_UINT16_ARRAY(mlc_fifo, HP300HIState, MLC_FIFO),
         VMSTATE_UINT32(mlc_head, HP300HIState),
         VMSTATE_UINT32(mlc_count, HP300HIState),

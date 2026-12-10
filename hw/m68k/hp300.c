@@ -65,6 +65,7 @@ struct HP300MachineState {
     MachineState parent_obj;
 
     M68kCPU *cpu;
+    DeviceState *hi;
     MemoryRegion rom;
     MemoryRegion sram;
     MemoryRegion ctl040;
@@ -177,6 +178,27 @@ static void hp300_cpu_reset(void *opaque)
     cpu->env.pc = ldl_phys(cs->as, 4);
 }
 
+/*
+ * The CPU's RESET instruction resets the DIO cards and the devices of the
+ * mainboard. The human interface decides about its 8042 itself.
+ */
+static void hp300_reset_insn(void *opaque, int n, int level)
+{
+    HP300MachineState *m = opaque;
+    BusChild *kid;
+
+    if (!level) {
+        return;
+    }
+    QTAILQ_FOREACH(kid, &sysbus_get_default()->children, sibling) {
+        if (kid->child == m->hi) {
+            qemu_irq_pulse(qdev_get_gpio_in_named(m->hi, "bus-reset", 0));
+        } else {
+            device_cold_reset(kid->child);
+        }
+    }
+}
+
 static void hp300_init(MachineState *machine)
 {
     HP300MachineState *m = HP300_MACHINE(machine);
@@ -196,6 +218,8 @@ static void hp300_init(MachineState *machine)
 
     m->cpu = M68K_CPU(cpu_create(machine->cpu_type));
     qemu_register_reset(hp300_cpu_reset, m->cpu);
+    qdev_connect_gpio_out_named(DEVICE(m->cpu), "reset-out", 0,
+                                qemu_allocate_irq(hp300_reset_insn, m, 0));
     m->irq_in = qemu_allocate_irqs(hp300_set_irq, m,
                                    HP300_MAX_SOURCES * HP300_IRQ_LEVELS);
 
@@ -237,6 +261,7 @@ static void hp300_init(MachineState *machine)
 
     /* Human interface: keyboard controller, HIL, clock, HP-IB */
     dev = qdev_new(TYPE_HP300_HI);
+    m->hi = dev;
     qdev_prop_set_string(dev, "keyboard-rom", "1820-4784.bin");
     sbd = SYS_BUS_DEVICE(dev);
     sysbus_realize_and_unref(sbd, &error_fatal);
