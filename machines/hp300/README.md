@@ -32,11 +32,16 @@ folder with `-L OUTDIR`.
 | 0x5f8000 | MC6840 timer, level 6 | `hw/timer/mc6840.c` |
 | 0x690000 | 98644 serial (8250), select code 9, level 5: the console | `hp98644.c` |
 | 0x6e0000 | 98265A SCSI (MB87030), select code 14, level 4 | `hp98265a.c` |
+| 0x750000 | 98643 LAN (AM7990 LANCE), select code 21, level 5, only with `-nic ...,model=hp98643` | `hp98643.c` |
 
 Disks and CD-ROMs: `-device scsi-hd,scsi-id=N` or `scsi-cd`. HP-UX names
 SCSI ID N on select code 14 `/dev/dsk/cEdNs0` (minor 0x0eN000).
 
-Not done yet: graphics (98544 topcat, 98550 catseye), 98643 LAN.
+Network: `-nic user,model=hp98643`. HP-UX calls it `lan0`. With QEMU's
+user network, give it 10.0.2.15 and the gateway 10.0.2.2. The MAC starts
+with HP's 08:00:09.
+
+Not done yet: graphics (98544 topcat, 98550 catseye).
 
 ## Notes
 
@@ -46,3 +51,7 @@ Not done yet: graphics (98544 topcat, 98550 catseye), 98643 LAN.
   8250 that is empty again at once, HP-UX's tty driver stops output after
   about 256 bytes.
 - HP-UX uses the 68030's indirect page descriptors.
+- The 98643 self-tests (ROM and kernel) loop frames back through the
+  LANCE. The PCnet core does that as the LANCE does only with
+  `lance_loop` set: no padding, the FCS as on the wire, forced collisions.
+  The kernel also tests all 64 nibbles of the NOVRAM.

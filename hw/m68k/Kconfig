@@ -58,3 +58,4 @@ config HP300
     select FRAMEBUFFER
     select SCSI
     select MC6840
+    select PCNET_COMMON

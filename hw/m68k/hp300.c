@@ -39,6 +39,7 @@
 #include "hw/m68k/hp300.h"
 #include "hw/timer/mc6840.h"
 #include "hw/scsi/scsi.h"
+#include "net/net.h"
 #include "system/system.h"
 #include "system/reset.h"
 #include "system/address-spaces.h"
@@ -154,6 +155,7 @@ static void hp300_init(MachineState *machine)
     g_autofree char *path = NULL;
     DeviceState *dev, *dma;
     SysBusDevice *sbd;
+    NICInfo *nd;
     ram_addr_t ram_size = machine->ram_size;
 
     if (ram_size > 256 * MiB || ram_size & (MiB - 1)) {
@@ -219,6 +221,24 @@ static void hp300_init(MachineState *machine)
     sysbus_mmio_map(sbd, 0, hp300_sc_addr(14));
     hp300_connect(m, dev);
     scsi_bus_legacy_handle_cmdline(SCSI_BUS(qdev_get_child_bus(dev, "scsi.0")));
+
+    /* 98643 LAN at select code 21, level 5, with an HP MAC address */
+    nd = qemu_find_nic_info(TYPE_HP300_LAN, true, "hp98643");
+    if (nd) {
+        MACAddr mac;
+
+        dev = qdev_new(TYPE_HP300_LAN);
+        qdev_set_nic_properties(dev, nd);
+        memcpy(mac.a, nd->macaddr.a, sizeof(mac.a));
+        mac.a[0] = 0x08;
+        mac.a[1] = 0x00;
+        mac.a[2] = 0x09;
+        qdev_prop_set_macaddr(dev, "mac", mac.a);
+        sbd = SYS_BUS_DEVICE(dev);
+        sysbus_realize_and_unref(sbd, &error_fatal);
+        sysbus_mmio_map(sbd, 0, hp300_sc_addr(21));
+        hp300_connect(m, dev);
+    }
 
     /* 98644 serial at select code 9 */
     dev = qdev_new(TYPE_HP300_SERIAL);

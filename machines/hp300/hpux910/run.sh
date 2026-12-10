@@ -14,10 +14,14 @@ esac
 # The console is the 98644 serial card at select code 9, on this terminal.
 # Ctrl-A C switches to the QEMU monitor. The disk is at SCSI ID 0 on the
 # 98265A at select code 14. Log in as root, no password.
+# The network is QEMU's user network on the 98643 card (lan0). In HP-UX:
+# ifconfig lan0 10.0.2.15 netmask 255.255.255.0 up; route add default 10.0.2.2 1
+# Telnet to port 2323 on this computer reaches the guest's telnet.
 exec "$q" \
 	-name "HP-UX 9.10 68030 HP9000/370" \
 	-M hp9k370 -m 32 -L . \
 	-display none -serial mon:stdio \
 	-drive file=hpux910.qcow2,if=none,id=hd0,format=qcow2 \
 	-device scsi-hd,scsi-id=0,drive=hd0 \
+	-nic user,model=hp98643,hostfwd=tcp:127.0.0.1:2323-:23 \
 	"$@"
