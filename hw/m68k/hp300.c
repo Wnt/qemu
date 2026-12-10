@@ -70,6 +70,7 @@ struct HP300MachineState {
     uint8_t levels[HP300_MAX_SOURCES];
     int nsources;
     uint8_t led;
+    char *graphics;
 };
 
 struct HP300ModelInfo {
@@ -206,6 +207,24 @@ static void hp300_init(MachineState *machine)
     sysbus_mmio_map(sbd, 1, 0x470000);
     hp300_connect(m, dev);
 
+    /* Internal graphics: frame buffer at 0x200000, ROM and registers at
+     * 0x560000. The boot ROM and HP-UX use it as the console. */
+    if (m->graphics && strcmp(m->graphics, "none")) {
+        uint32_t model = strtoul(m->graphics, NULL, 10);
+
+        if (model != 98544 && model != 98543) {
+            error_report("hp300: gfx must be none, 98544 or 98543");
+            exit(1);
+        }
+        dev = qdev_new(TYPE_HP300_TOPCAT);
+        qdev_prop_set_uint32(dev, "model", model);
+        sbd = SYS_BUS_DEVICE(dev);
+        sysbus_realize_and_unref(sbd, &error_fatal);
+        sysbus_mmio_map(sbd, 0, 0x200000);
+        sysbus_mmio_map(sbd, 1, 0x560000);
+        hp300_connect(m, dev);
+    }
+
     /* 98620 DMA */
     dma = qdev_new(TYPE_HP300_DMA);
     sbd = SYS_BUS_DEVICE(dma);
@@ -240,20 +259,40 @@ static void hp300_init(MachineState *machine)
         hp300_connect(m, dev);
     }
 
-    /* 98644 serial at select code 9 */
+    /* 98644 serial at select code 9: the console when there is no
+     * graphics card (its "remote" switch) */
     dev = qdev_new(TYPE_HP300_SERIAL);
     qdev_prop_set_chr(dev, "chardev", serial_hd(0));
     qdev_prop_set_uint32(dev, "baudbase", 2457600 / 16);
-    qdev_prop_set_bit(dev, "remote", true);
+    qdev_prop_set_bit(dev, "remote", !m->graphics ||
+                      !strcmp(m->graphics, "none"));
     sbd = SYS_BUS_DEVICE(dev);
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_mmio_map(sbd, 0, hp300_sc_addr(9));
     hp300_connect(m, dev);
 }
 
+static char *hp300_get_graphics(Object *obj, Error **errp)
+{
+    return g_strdup(HP300_MACHINE(obj)->graphics ?: "none");
+}
+
+static void hp300_set_graphics(Object *obj, const char *value, Error **errp)
+{
+    HP300MachineState *m = HP300_MACHINE(obj);
+
+    g_free(m->graphics);
+    m->graphics = g_strdup(value);
+}
+
 static void hp300_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
+
+    object_class_property_add_str(oc, "gfx", hp300_get_graphics,
+                                  hp300_set_graphics);
+    object_class_property_set_description(oc, "gfx",
+        "internal graphics card: none, 98544 (mono) or 98543 (colour)");
 
     mc->init = hp300_init;
     mc->block_default_type = IF_SCSI;
