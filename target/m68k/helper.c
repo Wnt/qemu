@@ -171,6 +171,15 @@ static void raise_exception_ra(CPUM68KState *env, int tt, uintptr_t raddr)
     cpu_loop_exit_restore(cs, raddr);
 }
 
+/* The TLB holds translations that a transparent translation register made */
+static void m68k_set_ttr(CPUM68KState *env, int ttr, uint32_t val)
+{
+    if (env->mmu.ttr[ttr] != val) {
+        env->mmu.ttr[ttr] = val;
+        tlb_flush(env_cpu(env));
+    }
+}
+
 void HELPER(m68k_movec_to)(CPUM68KState *env, uint32_t reg, uint32_t val)
 {
     switch (reg) {
@@ -205,7 +214,15 @@ void HELPER(m68k_movec_to)(CPUM68KState *env, uint32_t reg, uint32_t val)
     case M68K_CR_TC:
         if (m68k_feature(env, M68K_FEATURE_M68040)
          || m68k_feature(env, M68K_FEATURE_M68060)) {
-            env->mmu.tcr = val;
+            /*
+             * The 68040 does not look in its ATCs while translation is
+             * off, so a kernel may turn it off without PFLUSH, as HP-UX
+             * does to reboot. QEMU's TLB keeps translations: drop them.
+             */
+            if (env->mmu.tcr != val) {
+                env->mmu.tcr = val;
+                tlb_flush(env_cpu(env));
+            }
             return;
         }
         break;
@@ -257,28 +274,28 @@ void HELPER(m68k_movec_to)(CPUM68KState *env, uint32_t reg, uint32_t val)
     /* MC68040/MC68LC040 */
     case M68K_CR_ITT0: /* MC68EC040 only: M68K_CR_IACR0 */
         if (m68k_feature(env, M68K_FEATURE_M68040)) {
-            env->mmu.ttr[M68K_ITTR0] = val;
+            m68k_set_ttr(env, M68K_ITTR0, val);
             return;
         }
         break;
     /* MC68040/MC68LC040 */
     case M68K_CR_ITT1: /* MC68EC040 only: M68K_CR_IACR1 */
         if (m68k_feature(env, M68K_FEATURE_M68040)) {
-            env->mmu.ttr[M68K_ITTR1] = val;
+            m68k_set_ttr(env, M68K_ITTR1, val);
             return;
         }
         break;
     /* MC68040/MC68LC040 */
     case M68K_CR_DTT0: /* MC68EC040 only: M68K_CR_DACR0 */
         if (m68k_feature(env, M68K_FEATURE_M68040)) {
-            env->mmu.ttr[M68K_DTTR0] = val;
+            m68k_set_ttr(env, M68K_DTTR0, val);
             return;
         }
         break;
     /* MC68040/MC68LC040 */
     case M68K_CR_DTT1: /* MC68EC040 only: M68K_CR_DACR1 */
         if (m68k_feature(env, M68K_FEATURE_M68040)) {
-            env->mmu.ttr[M68K_DTTR1] = val;
+            m68k_set_ttr(env, M68K_DTTR1, val);
             return;
         }
         break;
