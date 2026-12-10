@@ -1058,7 +1058,13 @@ static void hi_realize(DeviceState *dev, Error **errp)
 
     s->kbc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, kbc_timer_cb, s);
     s->rtc_timer = timer_new_ms(rtc_clock, rtc_tick, s);
+    /*
+     * In 24-hour mode, as HP-UX and NetBSD set the clock: they read the
+     * hour as 24-hour, so a clock in 12-hour mode is 12 hours off after
+     * noon.
+     */
     memset(s->rtc_reg, 0, sizeof(s->rtc_reg));
+    s->rtc_reg[RTC_H10] = H10_24;
     qemu_get_timedate(&tm, 0);
     rtc_from_tm(s, &tm);
     timer_mod(s->rtc_timer, qemu_clock_get_ms(rtc_clock) + 1000);
