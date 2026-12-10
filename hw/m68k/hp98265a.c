@@ -765,7 +765,13 @@ static void spc_write(HP98265AState *s, int reg, uint8_t val)
     }
 }
 
-/* ---- DMA ---- */
+/*
+ * ---- DMA ----
+ *
+ * The DMA controller can run inside a step, when the disk's data comes
+ * in: then the step that refills the FIFO waits until this one ends, so
+ * the request must follow the FIFO here, or the DMA reads an empty FIFO.
+ */
 
 static uint8_t card_dma_read(void *opaque, int channel)
 {
@@ -775,6 +781,7 @@ static uint8_t card_dma_read(void *opaque, int channel)
         s->dreg = fifo_pop(s);
     }
     spc_step(s);
+    card_update_dma(s);
     return s->dreg;
 }
 
@@ -787,6 +794,7 @@ static void card_dma_write(void *opaque, int channel, uint8_t val)
         fifo_push(s, val);
     }
     spc_step(s);
+    card_update_dma(s);
 }
 
 /* ---- card ---- */
