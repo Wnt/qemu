@@ -33,6 +33,16 @@ The disk holds three partitions:
 | Swap | Apple_UNIX_SVR2 | 133 MB | A/UX swap |
 | UNIX Root&Usr slice 0 | Apple_UNIX_SVR2 | 1427 MB | `/`, a 4.2 BSD file system: 8 KB blocks, 1 KB fragments |
 
+## Screen
+
+- `-g 1152x870x8`: the Apple 21" Color Display, 256 colours (the kit's).
+- `-g 640x870xN`, N = 1, 2, 4 or 8: the Apple Portrait Display, an upright
+  gray monitor. The Monitors control panel offers Black & White, 4, 16 and
+  256 grays. A/UX runs on it as it is.
+- After a change of monitor, the Mac starts in Black & White: set the
+  depth in Monitors. Windows placed on the wide screen can open past the
+  right edge of the Portrait screen: drag them in by the title bar.
+
 ## Network
 
 - The Ethernet is `-nic ...,model=dp83932` (SONIC). A/UX calls it `ao0`.
