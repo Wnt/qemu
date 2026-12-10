@@ -66,6 +66,7 @@ struct HP300MachineState {
     M68kCPU *cpu;
     MemoryRegion rom;
     MemoryRegion sram;
+    MemoryRegion ctl040;
     qemu_irq *irq_in;
     uint8_t levels[HP300_MAX_SOURCES];
     int nsources;
@@ -78,6 +79,34 @@ struct HP300ModelInfo {
     const char *desc;
     const char *cpu;
     const char *rom;
+    bool ctl040;        /* has the control register at 0x400000 */
+};
+
+/*
+ * HP-UX writes 0xff to 0x400007 on the 68040 machines when it starts the
+ * clock, and takes a bus error as a panic. What the register does is not
+ * known; it reads as 0xff and takes the writes.
+ */
+static uint64_t hp300_ctl040_read(void *opaque, hwaddr addr, unsigned size)
+{
+    qemu_log_mask(LOG_UNIMP, "hp300: read 0x%" HWADDR_PRIx
+                  " of the 68040 control register\n", 0x400000 + addr);
+    return size == 1 ? 0xff : (size == 2 ? 0xffff : 0xffffffff);
+}
+
+static void hp300_ctl040_write(void *opaque, hwaddr addr, uint64_t val,
+                               unsigned size)
+{
+    qemu_log_mask(LOG_UNIMP, "hp300: write 0x%" PRIx64 " to 0x%" HWADDR_PRIx
+                  " of the 68040 control register\n", val, 0x400000 + addr);
+}
+
+static const MemoryRegionOps hp300_ctl040_ops = {
+    .read = hp300_ctl040_read,
+    .write = hp300_ctl040_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
 };
 
 static void hp300_set_irq(void *opaque, int n, int level)
@@ -187,6 +216,12 @@ static void hp300_init(MachineState *machine)
     memory_region_init_ram(&m->sram, NULL, "hp300.sram", 0x1000,
                            &error_fatal);
     memory_region_add_subregion(sysmem, 0x5f4000, &m->sram);
+
+    if (info->ctl040) {
+        memory_region_init_io(&m->ctl040, NULL, &hp300_ctl040_ops, m,
+                              "hp300.ctl040", 0x1000);
+        memory_region_add_subregion(sysmem, 0x400000, &m->ctl040);
+    }
 
     /* MC6840 timer */
     dev = qdev_new(TYPE_MC6840);
@@ -330,6 +365,7 @@ static const HP300ModelInfo hp300_models[] = {
         .desc = "HP 9000/380 (68040)",
         .cpu = M68K_CPU_TYPE_NAME("m68040"),
         .rom = "hp9k380.rom",
+        .ctl040 = true,
     },
 };
 
