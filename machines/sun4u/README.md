@@ -1,8 +1,9 @@
 # sun4u (Ultra 5/10 class)
 
-**TL;DR** `-M sun4u` with QEMU's OpenBIOS. LEMU fixes the interrupt status
-of the built-in IDE controller, which Solaris 10 needs. NetBSD boots from
-its CD as on QEMU.
+**TL;DR** `-M sun4u` with a patched OpenBIOS
+([../openbios](../openbios/README.md)). LEMU fixes the interrupt status of
+the built-in IDE controller, which Solaris 10 needs. NetBSD boots from its
+CD as on QEMU.
 
 ## IDE interrupt status (cmd646)
 
@@ -28,8 +29,10 @@ its CD as on QEMU.
 
 ## Solaris
 
-Solaris 8 to 10 also need OpenBIOS fixes on sun4u: the virtual memory
-list, the CPU's cache properties, the names of the PCI and ebus nodes and
-IDE drives under their controller. They are not in LEMU yet: with the
-OpenBIOS in `pc-bios/`, Solaris panics early in boot (`no nucleus hblk8 to
-allocate`, `BOP_ALLOC failed` or `VAC too big!`).
+Solaris also needs OpenBIOS fixes on sun4u: the virtual memory list, the
+CPU's cache properties, the names of the PCI and ebus nodes, IDE drives
+under their controller and more. `pc-bios/openbios-sparc64` is built with
+them; [../openbios/README.md](../openbios/README.md) lists each patch with
+the guest and the symptom it fixes. With QEMU's own image, Solaris panics
+early in boot (`no nucleus hblk8 to allocate`, `BOP_ALLOC failed` or `VAC
+too big!`).
