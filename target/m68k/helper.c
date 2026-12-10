@@ -849,10 +849,18 @@ static int get_physical_address(CPUM68KState *env, hwaddr *physical,
         return -1;
     }
     if (M68K_PDT_INDIRECT(next)) {
-        next = address_space_ldl(cs->as, M68K_INDIRECT_POINTER(next),
-                                 MEMTXATTRS_UNSPECIFIED, &txres);
+        /*
+         * The used and modified bits go to the page descriptor the
+         * indirect one points at; the indirect descriptor stays as it is
+         */
+        entry = M68K_INDIRECT_POINTER(next);
+        next = address_space_ldl(cs->as, entry, MEMTXATTRS_UNSPECIFIED,
+                                 &txres);
         if (txres != MEMTX_OK) {
             goto txfail;
+        }
+        if (!M68K_PDT_VALID(next) || M68K_PDT_INDIRECT(next)) {
+            return -1;
         }
     }
     if (access_type & ACCESS_STORE) {
