@@ -1,16 +1,20 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Make the boot ROM images of -M hp9k370 and -M hp9k380 from MAME's ROM
-# sets, and take the keyboard controller's firmware out of them.
-#   sh mkrom.sh hp9k370.zip hp9k380.zip OUTDIR
-# Writes OUTDIR/hp9k370.rom, OUTDIR/hp9k380.rom and OUTDIR/1820-4784.bin.
+# sets, and take out the keyboard controller's firmware and the ROMs of
+# the graphics cards.
+#   sh mkrom.sh ROMDIR OUTDIR
+# ROMDIR holds MAME's hp9k370.zip and hp9k380.zip, and for graphics
+# dio98543.zip, dio98544.zip and dio98550.zip.
+# Writes OUTDIR/hp9k370.rom, OUTDIR/hp9k380.rom, OUTDIR/1820-4784.bin and
+# the card ROMs 1818-3907.bin (98543), 98544_1818-1999.bin and 98550a.bin.
 set -e
-[ $# -eq 3 ] || { echo "usage: $0 hp9k370.zip hp9k380.zip OUTDIR" >&2; exit 1; }
-z370=$1 z380=$2 out=$3
+[ $# -eq 2 ] || { echo "usage: $0 ROMDIR OUTDIR" >&2; exit 1; }
+in=$1 out=$2
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
-unzip -q -j -o "$z370" -d "$t/370"
-unzip -q -j -o "$z380" -d "$t/380"
+unzip -q -j -o "$in/hp9k370.zip" -d "$t/370"
+unzip -q -j -o "$in/hp9k380.zip" -d "$t/380"
 mkdir -p "$out"
 python3 -I - "$t" "$out" <<'PY'
 import sys
@@ -29,3 +33,11 @@ open(out + '/hp9k380.rom', 'wb').write(rom)
 PY
 cp "$t/380/1820-4784.bin" "$out/"
 echo "wrote $out/hp9k370.rom $out/hp9k380.rom $out/1820-4784.bin"
+for card in 98543 98544 98550; do
+	if [ -f "$in/dio$card.zip" ]; then
+		unzip -q -j -o "$in/dio$card.zip" -d "$out"
+		echo "wrote the $card ROM from dio$card.zip"
+	else
+		echo "no $in/dio$card.zip: no gfx=$card"
+	fi
+done
