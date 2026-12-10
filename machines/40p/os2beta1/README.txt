@@ -46,3 +46,33 @@ this folder.
 
 AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-ppc" -mcp-bridge (on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
 QEMU source: https://github.com/tenox7/lemu branch master (GPLv2, see bin/COPYING). qemu-system-ppc --version names the commit.
+
+KNOWN ISSUES
+
+This beta is closer to an alpha than a beta - IBM's own README on the CD
+(OS24PPC/README, Dec 1994) calls the code "early in the development cycle"
+and is essentially a catalogue of hangs: applications launched and quit
+several times "will cause the system to hang", closing apps from the Task
+List "might cause your system to hang", copying program objects "may hang
+the system", too many active threads makes it hang, hung DOS sessions are
+a documented normal occurrence... The system hangs readily, in many
+places, for its own reasons. None of the hangs below are problems of the
+emulator; they are defects of the 1994 binaries and they will not be fixed
+here. During the BOOT, the black wait cursor (the big hourglass block)
+is the quickest tell: when it stays forever instead of turning into the
+normal mouse pointer, the boot is dead - reboot. (This tell is for the
+boot only; a DOS session that hangs is announced differently - see
+below.)
+
+1. Startup freeze: about one boot in two never reaches the desktop (see
+notes.md; a completion interrupt of the beta's SCSI interrupt path parks
+mid-handler and a Workplace Shell page-in never completes). Quit QEMU and
+boot again.
+
+2. DOS Full Screen sessions: the beta's own README documents hung DOS full
+screen sessions (their tell: a blue screen with a yellow line). Empirically
+on this kit: after the desktop appears, WAIT ONE OR TWO MINUTES before
+opening a DOS Full Screen session - launching one immediately after boot
+almost always stalls or freezes the switch (again IBM's bug: a lost wakeup
+in the session-switch chain, see notes.md). If the switch does freeze, quit
+and reboot; sometimes the system unstalls by itself after a few minutes.
