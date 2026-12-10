@@ -73,3 +73,10 @@ with HP's 08:00:09.
   The kernel also tests all 64 nibbles of the NOVRAM.
 - HP-UX on the 68040 runs timer 3 every 0.8 ms and keeps time by
   counting its pulses on timer 2.
+- The boot ROMs execute RESET to reset the bus: the DIO cards, the timer
+  and the 8042. After a reset the 8042's firmware starts warm and posts
+  0x8E at once, which the ROMs wait for. At power-on the 8042 waits in
+  reset until the first bus reset, so that its warm start keeps the
+  keyboard it found.
+- HP-UX turns the 68040's MMU off without a PFLUSH to reboot: changing
+  TC or a TTR drops QEMU's TLB.
