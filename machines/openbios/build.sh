@@ -1,13 +1,16 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Make pc-bios/openbios-sparc32 from OpenBIOS at the commit of roms/openbios
-# with the patches in patches/, in Docker.
-# usage: build.sh [sparc32|sparc64]...   (default: sparc32)
+# Make pc-bios/openbios-sparc32 and pc-bios/openbios-sparc64 from OpenBIOS at
+# the commit of roms/openbios with the patches in patches/, in Docker.
+# usage: build.sh [sparc32|sparc64]...   (default: both)
 #
 # The sparc32 build takes the patches whose names don't have -sparc64-, the
-# sparc64 build all of them. patches/ has no sparc64 patches yet, so a
-# sparc64 build gives QEMU's image with the generic patches here. The
-# numbers have gaps, see README.md.
+# sparc64 build all of them. 0006, 0007, 0010, 0013, 0014 and 0017 change
+# generic code that sparc32 also runs (client.fs "forth", fcode.fs
+# "instance", pathres.fs my-unit, ofmem align_ptr() and claim, the 64-bit
+# FCode table), but they were only tested on sparc64, so they are named
+# -sparc64- and sparc32 leaves them out. The numbers have gaps, see
+# README.md.
 #
 # The sparc32 build also tokenizes drivers/cgthree.fs into QEMU,cgthree.bin.
 # The tree gets ../sun4m/cgthree/cgthree.fs there first, so that build is the
@@ -24,7 +27,7 @@
 #   DOCKER_ARGS     more arguments for docker run, such as a volume that
 #                   holds a clone to give as OPENBIOS_GIT
 set -e
-arches=${*:-sparc32}
+arches=${*:-sparc32 sparc64}
 for arch in $arches; do
     case $arch in
     sparc32|sparc64) ;;
