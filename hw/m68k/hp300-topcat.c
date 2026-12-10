@@ -31,6 +31,7 @@
 #include "migration/vmstate.h"
 #include "ui/console.h"
 #include "hp300-nereid.h"
+#include "system/qtest.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(HPTopcatState, HP300_TOPCAT)
 
@@ -714,7 +715,8 @@ static void hp_topcat_realize(DeviceState *dev, Error **errp)
     }
     rom = s->romfile ? s->romfile : s->m->rom;
     path = qemu_find_file(QEMU_FILE_TYPE_BIOS, rom);
-    if (!path || load_image_size(path, s->rom, TC_ROM_SIZE) != TC_ROM_SIZE) {
+    if ((!path || load_image_size(path, s->rom, TC_ROM_SIZE) != TC_ROM_SIZE) &&
+        !qtest_enabled()) {
         error_setg(errp, "hp-topcat: cannot load the card ROM %s (8 KB)",
                    rom);
         return;

@@ -45,6 +45,7 @@
 #include "system/address-spaces.h"
 #include "system/memory.h"
 #include "chardev/char.h"
+#include "system/qtest.h"
 
 #define HP300_ROM_SIZE      (128 * KiB)
 #define HP300_LED_ADDR      0x1fffc
@@ -207,8 +208,9 @@ static void hp300_init(MachineState *machine)
                                   "hp300.rom", HP300_ROM_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, 0, &m->rom);
     path = qemu_find_file(QEMU_FILE_TYPE_BIOS, bios);
-    if (!path || load_image_size(path, memory_region_get_ram_ptr(&m->rom),
-                                 HP300_ROM_SIZE) != HP300_ROM_SIZE) {
+    if ((!path || load_image_size(path, memory_region_get_ram_ptr(&m->rom),
+                                  HP300_ROM_SIZE) != HP300_ROM_SIZE) &&
+        !qtest_enabled()) {
         error_report("hp300: cannot load the boot ROM %s (128 KB)", bios);
         exit(1);
     }

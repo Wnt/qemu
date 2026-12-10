@@ -36,6 +36,7 @@
 #include "migration/vmstate.h"
 #include "ui/console.h"
 #include "hp300-nereid.h"
+#include "system/qtest.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(HPCatseyeState, HP300_CATSEYE)
 
@@ -1219,7 +1220,8 @@ static void hp_catseye_realize(DeviceState *dev, Error **errp)
     const char *rom = s->romfile ? s->romfile : CE_ROM_FILE;
 
     path = qemu_find_file(QEMU_FILE_TYPE_BIOS, rom);
-    if (!path || load_image_size(path, s->rom, CE_ROM_SIZE) != CE_ROM_SIZE) {
+    if ((!path || load_image_size(path, s->rom, CE_ROM_SIZE) != CE_ROM_SIZE) &&
+        !qtest_enabled()) {
         error_setg(errp, "hp98550: cannot load the card ROM %s (32 KB)", rom);
         return;
     }

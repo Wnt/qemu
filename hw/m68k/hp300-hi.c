@@ -39,6 +39,7 @@
 #include "system/system.h"
 #include "qemu/cutils.h"
 #include "standard-headers/linux/input-event-codes.h"
+#include "system/qtest.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(HP300HIState, HP300_HI)
 
@@ -1037,8 +1038,8 @@ static void hi_realize(DeviceState *dev, Error **errp)
     struct tm tm;
 
     path = qemu_find_file(QEMU_FILE_TYPE_BIOS, s->romfile);
-    if (!path || load_image_size(path, s->kbc.rom, UPI41_ROM_SIZE) !=
-        UPI41_ROM_SIZE) {
+    if ((!path || load_image_size(path, s->kbc.rom, UPI41_ROM_SIZE) !=
+         UPI41_ROM_SIZE) && !qtest_enabled()) {
         error_setg(errp, "hp300-hi: cannot load the 8042 ROM %s (2 KB)",
                    s->romfile);
         return;
