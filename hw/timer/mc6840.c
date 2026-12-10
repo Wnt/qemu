@@ -12,6 +12,12 @@
  * comparison modes and the gate inputs are not modelled. Behaviour as in
  * MAME's 6840ptm.cpp (BSD-3-Clause).
  *
+ * Guests that keep time by counting the interrupts lose time when a host
+ * timer fires late and two time-outs fall on one interrupt flag, as with
+ * HP-UX on the 68040, which runs timer 3 at 0.8 ms. So a time-out while
+ * the flag is still up is kept, and the flag goes up again as soon as the
+ * guest clears it, up to a second of them.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -92,6 +98,7 @@ static void load_counter(MC6840State *s, int i)
     t->counter = t->latch;
     t->fired = false;
     t->running = false;
+    t->missed = 0;
     timer_del(t->timer);
     if (is_reset(s) || !time_clocked(s, i)) {
         return;
@@ -134,11 +141,22 @@ static void time_out(MC6840State *s, int i)
     bool was = t->output;
 
     if (!t->fired) {
+        if ((s->status & (1 << i)) && (t->cr & CR_IE) && t->period &&
+            t->missed < NANOSECONDS_PER_SECOND /
+                        (t->period * tick_ns(s, i))) {
+            t->missed++;
+        }
         s->status |= 1 << i;
         s->status_read &= ~(1 << i);
         update_irq(s);
     }
-    t->output = !t->output;
+    if (t->cr & CR_8BIT) {
+        /* dual 8-bit: high for the last LSB round, low at each time-out */
+        was = true;
+        t->output = false;
+    } else {
+        t->output = !t->output;
+    }
     if (t->cr & CR_SINGLE) {
         t->fired = true;
     }
@@ -174,7 +192,7 @@ static void timer_cb(void *opaque, int i)
     t->period = period_of(s, i);
     len = t->period * tick_ns(s, i);
     t->start_ns += len;
-    if (t->start_ns + len < now) {
+    if (t->start_ns + len < now - NANOSECONDS_PER_SECOND / 10) {
         /* far behind (the VM was stopped): don't replay every tick */
         t->start_ns = now;
     }
@@ -211,8 +229,12 @@ static uint8_t mc6840_reg_read(MC6840State *s, int reg)
         i = (reg - 2) / 2;
         c = read_counter(s, i);
         if (s->status_read & (1 << i)) {
-            s->status &= ~(1 << i);
             s->status_read &= ~(1 << i);
+            if (s->t[i].missed) {
+                s->t[i].missed--;       /* the next one, at once */
+            } else {
+                s->status &= ~(1 << i);
+            }
             update_irq(s);
         }
         s->lsb_buf = c;
@@ -222,9 +244,46 @@ static uint8_t mc6840_reg_read(MC6840State *s, int reg)
     }
 }
 
+/* Clocks from the counter value c to the time-out */
+static int64_t clocks_left(MC6840Timer *t, uint16_t c)
+{
+    if (t->cr & CR_8BIT) {
+        return (int64_t)(c >> 8) * ((t->latch & 0xff) + 1) + (c & 0xff) + 1;
+    }
+    return (int64_t)c + 1;
+}
+
+/*
+ * The mode or the clock changed: the counter goes on from where it is,
+ * as on the chip, which loads it only from the latch
+ */
+static void continue_counter(MC6840State *s, int i, uint16_t c)
+{
+    MC6840Timer *t = &s->t[i];
+    int64_t left, e;
+
+    timer_del(t->timer);
+    t->running = false;
+    t->counter = c;
+    if (is_reset(s) || !time_clocked(s, i)) {
+        return;
+    }
+    left = clocks_left(t, c);
+    t->period = period_of(s, i);
+    e = t->period - left;
+    if (e < 0) {
+        e = 0;
+        t->period = left;
+    }
+    t->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - e * tick_ns(s, i);
+    t->running = true;
+    timer_mod(t->timer, t->start_ns + t->period * tick_ns(s, i));
+}
+
 static void write_cr(MC6840State *s, int i, uint8_t val)
 {
     uint8_t diff = s->t[i].cr ^ val;
+    uint16_t c = read_counter(s, i);
 
     s->t[i].cr = val;
     if (i == 0 && (diff & CR_RESET)) {
@@ -238,7 +297,7 @@ static void write_cr(MC6840State *s, int i, uint8_t val)
         return;
     }
     if ((diff & (CR_INTCLK | CR_8BIT)) || (i == 2 && (diff & CR_T3_DIV8))) {
-        load_counter(s, i);
+        continue_counter(s, i, c);
     }
     update_irq(s);
 }
@@ -260,6 +319,7 @@ static void mc6840_reg_write(MC6840State *s, int reg, uint8_t val)
     default:
         i = (reg - 3) / 2;
         s->t[i].latch = (s->msb_buf << 8) | val;
+        s->t[i].missed = 0;
         s->status &= ~(1 << i);
         update_irq(s);
         if (!(s->t[i].cr & CR_NOINIT) || is_reset(s)) {
@@ -349,6 +409,7 @@ static const VMStateDescription vmstate_mc6840_timer = {
         VMSTATE_BOOL(fired, MC6840Timer),
         VMSTATE_INT64(start_ns, MC6840Timer),
         VMSTATE_INT64(period, MC6840Timer),
+        VMSTATE_UINT32(missed, MC6840Timer),
         VMSTATE_TIMER_PTR(timer, MC6840Timer),
         VMSTATE_END_OF_LIST()
     }

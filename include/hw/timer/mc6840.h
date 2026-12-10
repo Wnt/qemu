@@ -24,6 +24,7 @@ typedef struct MC6840Timer {
     bool fired;             /* single-shot done */
     int64_t start_ns;       /* when the counter last held latch */
     int64_t period;         /* clocks from start to the time-out */
+    uint32_t missed;        /* time-outs while the flag was still up */
     QEMUTimer *timer;
 } MC6840Timer;
 
