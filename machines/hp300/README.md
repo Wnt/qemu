@@ -73,5 +73,3 @@ with HP's 08:00:09.
   The kernel also tests all 64 nibbles of the NOVRAM.
 - HP-UX on the 68040 runs timer 3 every 0.8 ms and keeps time by
   counting its pulses on timer 2.
-- The boot ROM's HP-HIL self-test fails now and then ("HP-HIL Failed").
-  Reset and it passes.

@@ -44,7 +44,9 @@
 OBJECT_DECLARE_SIMPLE_TYPE(HP300HIState, HP300_HI)
 
 #define KBC_HZ          (5000000 / 15)
+#define KBC_CYCLE_NS    3000            /* 1 / KBC_HZ */
 #define KBC_SLICE_NS    (1 * SCALE_MS)
+#define KBC_AHEAD_NS    (100 * SCALE_US)
 
 /* 8042 port 2 */
 #define P2_HIL_CS       0x01
@@ -667,20 +669,28 @@ static int kbc_test_in(void *opaque, int t)
     return t == 0 ? !s->mlc_int : 1;
 }
 
+/*
+ * Run the 8042 up to now. kbc_ns is the time it has got to. A poll from
+ * the host gives it a few cycles more, so that a status it waits for
+ * comes soon, but it may not get more than KBC_AHEAD_NS ahead: the 380's
+ * boot ROM times the 8042 against the MC6840 and fails HP-HIL when it is
+ * too fast.
+ */
 static void kbc_catch_up(HP300HIState *s, int min_cycles)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    int64_t cycles = (now - s->kbc_ns) * KBC_HZ / NANOSECONDS_PER_SECOND;
+    int64_t cycles;
 
-    if (cycles > KBC_HZ / 10) {
-        cycles = KBC_HZ / 10;
+    if (now - s->kbc_ns > NANOSECONDS_PER_SECOND / 10) {
+        s->kbc_ns = now - NANOSECONDS_PER_SECOND / 10;
     }
-    if (cycles < min_cycles) {
+    cycles = (now - s->kbc_ns) / KBC_CYCLE_NS;
+    if (cycles < min_cycles && s->kbc_ns - now < KBC_AHEAD_NS) {
         cycles = min_cycles;
     }
     if (cycles > 0) {
         upi41_run(&s->kbc, cycles);
-        s->kbc_ns = now;
+        s->kbc_ns += cycles * KBC_CYCLE_NS;
     }
 }
 
