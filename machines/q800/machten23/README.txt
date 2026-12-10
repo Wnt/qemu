@@ -4,6 +4,7 @@ Run ./run.sh (macOS 26+ arm64 or 13+ x86_64, Linux x86_64/aarch64 with glibc 2.3
 MachTen is 4.3BSD UNIX on a Mach kernel that runs as a Mac program. The Quadra starts from its ROM (Quadra800.rom, Apple's), Mac OS 7.5.3 starts MachTen from its Startup Items, and within a minute the MachTen Console window shows a login prompt.
 Log in as root, no password: in the MachTen Console window, with telnet localhost 23023, or with ftp localhost 23021. Both ports listen on this computer only. The Mac OS Finder stays usable next to MachTen.
 Installed: gcc 2.7.2 (cc), gdb, make, flex, yacc, gawk and RCS, NCSA httpd in /usr/local/etc/httpd, and X11R6 in /usr/X11R6 with XMachTen, an X server that draws in a Mac window, and xterm, xv, xearth, xlock and NCSA Mosaic.
+Also in /usr/local/bin, which is in root's PATH: bash 2.05b, pico 4.9, ue (MicroEMACS 4.0), less 382, zip 3.0, unzip 5.52, joe 1.0.8, bzip2 1.0.8 and screen 4.0.3. These programs, their source and how they were built: https://files.42718.net/mirror/tenox/os/machten/apps/
 X11: log in as root in the MachTen Console window. MachTen opens its own terminal window; press Cmd-T there (the Windows key and T on a PC keyboard) to start XMachTen with olvwm and an xterm. File > Close Window ends X. xinit from telnet does not work.
 Click in the QEMU window to grab the mouse; Ctrl-Alt-G (Ctrl-Option-G on a Mac) lets it go.
 CD-ROM: CD=/full/path/file.iso ./run.sh puts a CD in a drive at SCSI ID 3.

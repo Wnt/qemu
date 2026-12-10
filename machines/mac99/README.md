@@ -55,6 +55,9 @@ of [../release](../release/README.md):
 
 1. Copy the VM's disk (`cp -c`) and boot the copy with the kit's slirp
    line and `restrict=on`, never on the LAN.
+   To copy files in from a LAN host (NFS), boot it once on QEMU's default
+   slirp network (`-nic user,model=sungem`): Mac OS takes 10.0.2.15 by
+   DHCP, and gets the kit's address again at the next start.
 2. Answer MachTen's licence question (the new address), then telnet in
    as root. Clear root's shell history, `/var/log/*`, `wtmp`,
    `lastlog` and `/tmp`. Keep only `localhost` and the guest's own name

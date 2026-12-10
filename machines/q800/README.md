@@ -110,10 +110,16 @@ Mac program, on Mac OS 7.5.3.
 - X11: log in on the MachTen Console, then press Cmd-T in the MachTen
   window system (wind). `xinit` from a telnet session refuses to start.
 - Memory control panel: 32-bit addressing must stay on.
-- Making the kit: clear `/var/adm/messages` and `/etc/utmp` on the copy.
-  MachTen 2.3 has no `/dev/zero`: fill the free space with
+- Making the kit: clear `/var/adm/messages` and `/etc/utmp` on the copy:
+  slirp's DNS gives the host side (192.168.1.10) the LAN's name for this
+  computer, and login writes it there. `halt`, then zero the free HFS
+  blocks on a raw copy: `python3 -I release/hfszero.py disk.img --write`.
+  (From inside MachTen 2.3, which has no `/dev/zero`:
   `gawk 'BEGIN{s=sprintf("%c",0); for(i=0;i<16;i++) s=s s; while(1) printf "%s", s}' > /var/tmp/zero`,
-  stop it with Ctrl-C when it prints write errors, then remove the file.
+  Ctrl-C at the write errors, then remove the file.)
+- To copy files in, the kit's network reaches a LAN host through a route
+  by the slirp gateway: `route add HOST 192.168.1.1 1` (HOST is in slirp's
+  192.168.1.0/24, so the guest would otherwise look for it on the wire).
 
 ## Sony MD DATA drive
 
