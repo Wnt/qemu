@@ -209,15 +209,23 @@ static void hp300_init(MachineState *machine)
 
     /* Internal graphics: frame buffer at 0x200000, ROM and registers at
      * 0x560000. The boot ROM and HP-UX use it as the console. */
-    if (m->graphics && strcmp(m->graphics, "none")) {
+    /* gfx defaults to the 98550, as on MAME's 370, or none with
+     * -nographic */
+    if (!m->graphics) {
+        m->graphics = g_strdup(machine->enable_graphics ? "98550" : "none");
+    }
+    if (strcmp(m->graphics, "none")) {
         uint32_t model = strtoul(m->graphics, NULL, 10);
 
-        if (model != 98544 && model != 98543) {
-            error_report("hp300: gfx must be none, 98544 or 98543");
+        if (model == 98550) {
+            dev = qdev_new(TYPE_HP300_CATSEYE);
+        } else if (model == 98544 || model == 98543) {
+            dev = qdev_new(TYPE_HP300_TOPCAT);
+            qdev_prop_set_uint32(dev, "model", model);
+        } else {
+            error_report("hp300: gfx must be none, 98544, 98543 or 98550");
             exit(1);
         }
-        dev = qdev_new(TYPE_HP300_TOPCAT);
-        qdev_prop_set_uint32(dev, "model", model);
         sbd = SYS_BUS_DEVICE(dev);
         sysbus_realize_and_unref(sbd, &error_fatal);
         sysbus_mmio_map(sbd, 0, 0x200000);
@@ -264,8 +272,7 @@ static void hp300_init(MachineState *machine)
     dev = qdev_new(TYPE_HP300_SERIAL);
     qdev_prop_set_chr(dev, "chardev", serial_hd(0));
     qdev_prop_set_uint32(dev, "baudbase", 2457600 / 16);
-    qdev_prop_set_bit(dev, "remote", !m->graphics ||
-                      !strcmp(m->graphics, "none"));
+    qdev_prop_set_bit(dev, "remote", !strcmp(m->graphics, "none"));
     sbd = SYS_BUS_DEVICE(dev);
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_mmio_map(sbd, 0, hp300_sc_addr(9));
@@ -274,7 +281,7 @@ static void hp300_init(MachineState *machine)
 
 static char *hp300_get_graphics(Object *obj, Error **errp)
 {
-    return g_strdup(HP300_MACHINE(obj)->graphics ?: "none");
+    return g_strdup(HP300_MACHINE(obj)->graphics ?: "98550");
 }
 
 static void hp300_set_graphics(Object *obj, const char *value, Error **errp)
@@ -292,7 +299,8 @@ static void hp300_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "gfx", hp300_get_graphics,
                                   hp300_set_graphics);
     object_class_property_set_description(oc, "gfx",
-        "internal graphics card: none, 98544 (mono) or 98543 (colour)");
+        "internal graphics card: none, 98544 (mono), 98543 (colour) or "
+        "98550 (colour, 1280 x 1024, the default; none with -nographic)");
 
     mc->init = hp300_init;
     mc->block_default_type = IF_SCSI;

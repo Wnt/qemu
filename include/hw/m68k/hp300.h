@@ -42,6 +42,7 @@ struct HP300DMAClient {
 #define TYPE_HP300_SERIAL "hp98644"
 #define TYPE_HP300_SCSI "hp98265a"
 #define TYPE_HP300_TOPCAT "hp-topcat"
+#define TYPE_HP300_CATSEYE "hp98550"
 #define TYPE_HP300_LAN "hp98643"
 
 /* hp98620: cards call this when their DMA request lines change */

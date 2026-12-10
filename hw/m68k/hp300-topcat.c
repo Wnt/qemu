@@ -30,7 +30,7 @@
 #include "hw/m68k/hp300.h"
 #include "migration/vmstate.h"
 #include "ui/console.h"
-#include "ui/pixel_ops.h"
+#include "hp300-nereid.h"
 
 OBJECT_DECLARE_SIMPLE_TYPE(HPTopcatState, HP300_TOPCAT)
 
@@ -65,23 +65,6 @@ enum {
     TC_CURSOR_X = 0x85,
     TC_CURSOR_Y = 0x87,
     TC_CURSOR_W = 0x89,
-};
-
-/* nereid registers, as word numbers from 0x566000 */
-enum {
-    NR_BUSY = 0x01,
-    NR_A0 = 0x50,
-    NR_OVERLAY_CTL = 0x51,
-    NR_INDEX0 = 0x58,
-    NR_RED = 0x59,
-    NR_GREEN = 0x5a,
-    NR_BLUE = 0x5b,
-    NR_INDEX = 0x5c,
-    NR_PLANE_MASK = 0x5d,
-    NR_OVERLAY_INDEX = 0x5e,
-    NR_REV = 0x5f,
-    NR_WRITE_STROBE = 0x78,
-    NR_READ_STROBE = 0x7c,
 };
 
 typedef struct TopcatPlane {
@@ -138,11 +121,7 @@ struct HPTopcatState {
     uint8_t intreg;
     TopcatPlane p[TC_MAX_PLANES];
 
-    /* nereid */
-    uint8_t cmap[260][3];   /* 256 colours, then 4 for the overlay */
-    uint8_t nr_red, nr_green, nr_blue;
-    uint8_t nr_index, nr_plane_mask, nr_overlay_ctl, nr_overlay_index;
-    uint8_t nr_a0;
+    HPNereid nereid;
 
     /* display */
     unsigned long *dirty;   /* rows of the frame buffer */
@@ -515,85 +494,6 @@ static void tc_ctrl_write(HPTopcatState *s, int reg, uint16_t data)
     tc_update_irq(s);
 }
 
-static uint16_t nr_read(HPTopcatState *s, int reg)
-{
-    switch (reg & 0x7f) {
-    case NR_BUSY:
-        return 0;
-    case NR_RED:
-        return 0xff00 | s->nr_red;
-    case NR_GREEN:
-        return 0xff00 | s->nr_green;
-    case NR_BLUE:
-        return 0xff00 | s->nr_blue;
-    case NR_INDEX:
-        return 0xff00 | (uint8_t)~s->nr_index;
-    case NR_INDEX0:
-        return 0xff00 | s->nr_index;
-    case NR_OVERLAY_CTL:
-        return 0xff00 | s->nr_overlay_ctl;
-    case NR_PLANE_MASK:
-        return 0xff00 | s->nr_plane_mask;
-    case NR_A0:
-        return 0xff00 | s->nr_a0;
-    case NR_OVERLAY_INDEX:
-        return 0xff00 | s->nr_overlay_index;
-    case NR_REV:
-        return 0xff01;
-    }
-    return 0xffff;
-}
-
-static void nr_write(HPTopcatState *s, int reg, uint8_t data)
-{
-    int idx;
-
-    switch (reg & 0x7f) {
-    case NR_RED:
-        s->nr_red = data;
-        break;
-    case NR_GREEN:
-        s->nr_green = data;
-        break;
-    case NR_BLUE:
-        s->nr_blue = data;
-        break;
-    case NR_INDEX:
-        s->nr_index = ~data;
-        break;
-    case NR_INDEX0:
-        s->nr_index = data;
-        break;
-    case NR_WRITE_STROBE:
-        idx = (s->nr_overlay_index & 8) ?
-              256 + ((s->nr_overlay_index >> 1) & 3) : s->nr_index;
-        s->cmap[idx][0] = s->nr_red;
-        s->cmap[idx][1] = s->nr_green;
-        s->cmap[idx][2] = s->nr_blue;
-        s->full_update = true;
-        break;
-    case NR_READ_STROBE:
-        s->nr_red = s->cmap[s->nr_index][0];
-        s->nr_green = s->cmap[s->nr_index][1];
-        s->nr_blue = s->cmap[s->nr_index][2];
-        break;
-    case NR_PLANE_MASK:
-        s->nr_plane_mask = data;
-        s->full_update = true;
-        break;
-    case NR_OVERLAY_CTL:
-        s->nr_overlay_ctl = data;
-        s->full_update = true;
-        break;
-    case NR_A0:
-        s->nr_a0 = data;
-        break;
-    case NR_OVERLAY_INDEX:
-        s->nr_overlay_index = data;
-        break;
-    }
-}
-
 /* one 16-bit word of the ROM and register space */
 static uint16_t tc_word_read(HPTopcatState *s, hwaddr addr)
 {
@@ -604,7 +504,7 @@ static uint16_t tc_word_read(HPTopcatState *s, hwaddr addr)
         return 0xff00 | s->rom[addr >> 1];
     }
     if (addr >= 0x6000 && s->m->planes > 1) {
-        return nr_read(s, (addr - 0x6000) >> 1);
+        return nereid_read(&s->nereid, (addr - 0x6000) >> 1);
     }
     return tc_ctrl_read(s, (addr - 0x4000) >> 1);
 }
@@ -619,7 +519,7 @@ static void tc_word_write(HPTopcatState *s, hwaddr addr, uint16_t data)
         return;
     }
     if (addr >= 0x6000 && s->m->planes > 1) {
-        nr_write(s, (addr - 0x6000) >> 1, data);
+        nereid_write(&s->nereid, (addr - 0x6000) >> 1, data);
         return;
     }
     tc_ctrl_write(s, (addr - 0x4000) >> 1, data);
@@ -724,10 +624,12 @@ static bool tc_update(void *opaque)
         pal[0] = 0;
         pal[1] = 0xffffff;
     } else {
+        if (s->nereid.changed) {
+            s->nereid.changed = false;
+            s->full_update = true;
+        }
         for (int c = 0; c < 16; c++) {
-            uint8_t *rgb = s->cmap[c & s->nr_plane_mask];
-
-            pal[c] = rgb_to_pixel32(rgb[0], rgb[1], rgb[2]);
+            pal[c] = nereid_colour(&s->nereid, c, 0);
         }
     }
 
@@ -789,10 +691,7 @@ static void hp_topcat_reset(DeviceState *dev)
         s->p[i].prr = 3 << 8;       /* source */
         s->cursor_row[i] = -1;
     }
-    memset(s->cmap, 0, sizeof(s->cmap));
-    s->nr_index = s->nr_plane_mask = s->nr_overlay_ctl = 0;
-    s->nr_red = s->nr_green = s->nr_blue = 0;
-    s->nr_a0 = s->nr_overlay_index = 0;
+    nereid_reset(&s->nereid);
     s->full_update = true;
     tc_update_irq(s);
 }
@@ -891,15 +790,7 @@ static const VMStateDescription vmstate_hp_topcat = {
         VMSTATE_UINT8(intreg, HPTopcatState),
         VMSTATE_STRUCT_ARRAY(p, HPTopcatState, TC_MAX_PLANES, 1,
                              vmstate_topcat_plane, TopcatPlane),
-        VMSTATE_UINT8_2DARRAY(cmap, HPTopcatState, 260, 3),
-        VMSTATE_UINT8(nr_red, HPTopcatState),
-        VMSTATE_UINT8(nr_green, HPTopcatState),
-        VMSTATE_UINT8(nr_blue, HPTopcatState),
-        VMSTATE_UINT8(nr_index, HPTopcatState),
-        VMSTATE_UINT8(nr_plane_mask, HPTopcatState),
-        VMSTATE_UINT8(nr_overlay_ctl, HPTopcatState),
-        VMSTATE_UINT8(nr_overlay_index, HPTopcatState),
-        VMSTATE_UINT8(nr_a0, HPTopcatState),
+        VMSTATE_STRUCT(nereid, HPTopcatState, 1, vmstate_hp_nereid, HPNereid),
         VMSTATE_TIMER_PTR(vblank_timer, HPTopcatState),
         VMSTATE_END_OF_LIST()
     }
