@@ -587,8 +587,15 @@ static int step(UPI41 *u)
     case 0xf0: case 0xf1: /* MOV A,@Ri */
         u->a = u->ram[*reg(u, op & 1)];
         break;
-    case 0xf5: /* EN FLAGS */
+    case 0xf5: /* EN FLAGS: P24 is OBF from now on, P25 is IBF inverted */
         u->flags_en = true;
+        u->p2 &= ~(P2_OBF | P2_NIBF);
+        if (u->sts & STS_OBF) {
+            u->p2 |= P2_OBF;
+        }
+        if (!(u->sts & STS_IBF)) {
+            u->p2 |= P2_NIBF;
+        }
         port_w(u, 2, u->p2);
         break;
     case 0xf6: /* JC */
