@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# HP-UX 9.10 on an HP 9000/370 (hp9k370): 68030 and 68882 at 33 MHz, 32 MB RAM.
+cd "$(dirname "$0")" || exit 1
+case "$(uname -s)-$(uname -m)" in
+Darwin-arm64) q=bin/macos-arm64/qemu-system-m68k ;;
+Darwin-x86_64) q=bin/macos-x86_64/qemu-system-m68k ;;
+Linux-x86_64) q=bin/linux-x86_64/qemu-system-m68k ;;
+Linux-aarch64) q=bin/linux-aarch64/qemu-system-m68k ;;
+*) echo "No QEMU binary for $(uname -sm)" >&2; exit 1 ;;
+esac
+# The boot ROM (hp9k370.rom) and the keyboard controller's firmware
+# (1820-4784.bin) are in this folder: machines/hp300/mkrom.sh makes them.
+# The console is the 98644 serial card at select code 9, on this terminal.
+# Ctrl-A C switches to the QEMU monitor. The disk is at SCSI ID 0 on the
+# 98265A at select code 14. Log in as root, no password.
+exec "$q" \
+	-name "HP-UX 9.10 68030 HP9000/370" \
+	-M hp9k370 -m 32 -L . \
+	-display none -serial mon:stdio \
+	-drive file=hpux910.qcow2,if=none,id=hd0,format=qcow2 \
+	-device scsi-hd,scsi-id=0,drive=hd0 \
+	"$@"

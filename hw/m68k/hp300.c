@@ -1,0 +1,292 @@
+/*
+ * HP 9000/300 (68k) workstations: HP 9000/370 and 9000/380
+ *
+ * Copyright (c) 2026 LEMU contributors
+ *
+ * The board follows MAME's hp9k_3xx.cpp (BSD-3-Clause, R. Belmont) and
+ * the DIO cards of its bus/hp_dio, with the addresses of NetBSD's hp300
+ * port:
+ *
+ *   0x000000  boot ROM, 128 KB; a write to 0x1fffc sets the LEDs
+ *   0x200000  frame buffer of the internal graphics (topcat)
+ *   0x420000  8042 keyboard controller (HIL, clock)
+ *   0x470000  HP-IB, select code 7
+ *   0x500000  98620 DMA controller
+ *   0x560000  graphics ROM and registers
+ *   0x5f4000  16 bytes of RAM the boot ROM wants
+ *   0x5f8000  MC6840 timer, 250 kHz, interrupt level 6
+ *   0x600000  DIO cards, 64 KB per select code: 98644 serial at 9,
+ *             98265A SCSI at 14, 98643 LAN at 21
+ *   top       RAM, up to 0xffffffff
+ *
+ * The cards interrupt on autovectored levels 1 to 7.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "qemu/datadir.h"
+#include "qemu/error-report.h"
+#include "qemu/log.h"
+#include "qapi/error.h"
+#include "cpu.h"
+#include "hw/core/boards.h"
+#include "hw/core/irq.h"
+#include "hw/core/loader.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/sysbus.h"
+#include "hw/m68k/hp300.h"
+#include "hw/timer/mc6840.h"
+#include "hw/scsi/scsi.h"
+#include "system/system.h"
+#include "system/reset.h"
+#include "system/address-spaces.h"
+#include "system/memory.h"
+#include "chardev/char.h"
+
+#define HP300_ROM_SIZE      (128 * KiB)
+#define HP300_LED_ADDR      0x1fffc
+#define HP300_MAX_SOURCES   16
+
+typedef struct HP300ModelInfo HP300ModelInfo;
+
+#define TYPE_HP300_MACHINE MACHINE_TYPE_NAME("hp300")
+OBJECT_DECLARE_TYPE(HP300MachineState, HP300MachineClass, HP300_MACHINE)
+
+struct HP300MachineClass {
+    MachineClass parent_class;
+    const HP300ModelInfo *info;
+};
+
+struct HP300MachineState {
+    MachineState parent_obj;
+
+    M68kCPU *cpu;
+    MemoryRegion rom;
+    MemoryRegion sram;
+    qemu_irq *irq_in;
+    uint8_t levels[HP300_MAX_SOURCES];
+    int nsources;
+    uint8_t led;
+};
+
+struct HP300ModelInfo {
+    const char *name;
+    const char *desc;
+    const char *cpu;
+    const char *rom;
+};
+
+static void hp300_set_irq(void *opaque, int n, int level)
+{
+    HP300MachineState *m = opaque;
+    int src = n / HP300_IRQ_LEVELS;
+    int lvl = n % HP300_IRQ_LEVELS;
+    int ipl = 0;
+
+    if (level) {
+        m->levels[src] |= 1 << lvl;
+    } else {
+        m->levels[src] &= ~(1 << lvl);
+    }
+    for (int i = 0; i < m->nsources; i++) {
+        uint8_t l = m->levels[i] & 0xfe;
+
+        if (l) {
+            ipl = MAX(ipl, 31 - clz32(l));
+        }
+    }
+    m68k_set_irq_level(m->cpu, ipl, ipl ? 24 + ipl : 0);
+}
+
+static void hp300_connect(HP300MachineState *m, DeviceState *dev)
+{
+    int src = m->nsources++;
+
+    assert(src < HP300_MAX_SOURCES);
+    for (int i = 0; i < HP300_IRQ_LEVELS; i++) {
+        qdev_connect_gpio_out_named(dev, "irq", i,
+                                    m->irq_in[src * HP300_IRQ_LEVELS + i]);
+    }
+}
+
+static uint64_t hp300_rom_write_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return 0;
+}
+
+static void hp300_rom_write(void *opaque, hwaddr addr, uint64_t val,
+                            unsigned size)
+{
+    HP300MachineState *m = opaque;
+
+    if ((addr & ~3) == HP300_LED_ADDR) {
+        m->led = val;
+        qemu_log_mask(LOG_UNIMP, "hp300: LEDs %02x\n", m->led);
+    }
+}
+
+static const MemoryRegionOps hp300_rom_ops = {
+    .read = hp300_rom_write_read,
+    .write = hp300_rom_write,
+    .endianness = DEVICE_BIG_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
+static void hp300_cpu_reset(void *opaque)
+{
+    M68kCPU *cpu = opaque;
+    CPUState *cs = CPU(cpu);
+
+    cpu_reset(cs);
+    cpu->env.aregs[7] = ldl_phys(cs->as, 0);
+    cpu->env.pc = ldl_phys(cs->as, 4);
+}
+
+static void hp300_init(MachineState *machine)
+{
+    HP300MachineState *m = HP300_MACHINE(machine);
+    const HP300ModelInfo *info = HP300_MACHINE_GET_CLASS(m)->info;
+    MemoryRegion *sysmem = get_system_memory();
+    const char *bios = machine->firmware ?: info->rom;
+    g_autofree char *path = NULL;
+    DeviceState *dev, *dma;
+    SysBusDevice *sbd;
+    ram_addr_t ram_size = machine->ram_size;
+
+    if (ram_size > 256 * MiB || ram_size & (MiB - 1)) {
+        error_report("hp300: memory must be whole MB, at most 256 MB");
+        exit(1);
+    }
+
+    m->cpu = M68K_CPU(cpu_create(machine->cpu_type));
+    qemu_register_reset(hp300_cpu_reset, m->cpu);
+    m->irq_in = qemu_allocate_irqs(hp300_set_irq, m,
+                                   HP300_MAX_SOURCES * HP300_IRQ_LEVELS);
+
+    /* RAM ends at the top of the address space */
+    memory_region_add_subregion(sysmem, 0x100000000ULL - ram_size,
+                                machine->ram);
+
+    /* Boot ROM */
+    memory_region_init_rom_device(&m->rom, NULL, &hp300_rom_ops, m,
+                                  "hp300.rom", HP300_ROM_SIZE, &error_fatal);
+    memory_region_add_subregion(sysmem, 0, &m->rom);
+    path = qemu_find_file(QEMU_FILE_TYPE_BIOS, bios);
+    if (!path || load_image_size(path, memory_region_get_ram_ptr(&m->rom),
+                                 HP300_ROM_SIZE) != HP300_ROM_SIZE) {
+        error_report("hp300: cannot load the boot ROM %s (128 KB)", bios);
+        exit(1);
+    }
+
+    memory_region_init_ram(&m->sram, NULL, "hp300.sram", 0x1000,
+                           &error_fatal);
+    memory_region_add_subregion(sysmem, 0x5f4000, &m->sram);
+
+    /* MC6840 timer */
+    dev = qdev_new(TYPE_MC6840);
+    qdev_prop_set_uint32(dev, "clock-hz", 250000);
+    qdev_prop_set_bit(dev, "chain-o3-c2", true);
+    sbd = SYS_BUS_DEVICE(dev);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, 0x5f8000);
+    sysbus_connect_irq(sbd, 0, m->irq_in[m->nsources * HP300_IRQ_LEVELS + 6]);
+    m->nsources++;
+
+    /* Human interface: keyboard controller, HIL, clock, HP-IB */
+    dev = qdev_new(TYPE_HP300_HI);
+    qdev_prop_set_string(dev, "keyboard-rom", "1820-4784.bin");
+    sbd = SYS_BUS_DEVICE(dev);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, 0x420000);
+    sysbus_mmio_map(sbd, 1, 0x470000);
+    hp300_connect(m, dev);
+
+    /* 98620 DMA */
+    dma = qdev_new(TYPE_HP300_DMA);
+    sbd = SYS_BUS_DEVICE(dma);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, 0x500000);
+    hp300_connect(m, dma);
+
+    /* 98265A SCSI at select code 14, level 4 */
+    dev = qdev_new(TYPE_HP300_SCSI);
+    object_property_set_link(OBJECT(dev), "dma", OBJECT(dma), &error_fatal);
+    sbd = SYS_BUS_DEVICE(dev);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, hp300_sc_addr(14));
+    hp300_connect(m, dev);
+    scsi_bus_legacy_handle_cmdline(SCSI_BUS(qdev_get_child_bus(dev, "scsi.0")));
+
+    /* 98644 serial at select code 9 */
+    dev = qdev_new(TYPE_HP300_SERIAL);
+    qdev_prop_set_chr(dev, "chardev", serial_hd(0));
+    qdev_prop_set_uint32(dev, "baudbase", 2457600 / 16);
+    qdev_prop_set_bit(dev, "remote", true);
+    sbd = SYS_BUS_DEVICE(dev);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, hp300_sc_addr(9));
+    hp300_connect(m, dev);
+}
+
+static void hp300_machine_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->init = hp300_init;
+    mc->block_default_type = IF_SCSI;
+    mc->default_ram_id = "hp300.ram";
+    mc->default_ram_size = 32 * MiB;
+}
+
+static void hp300_model_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+    const HP300ModelInfo *info = data;
+
+    HP300_MACHINE_CLASS(oc)->info = info;
+    mc->desc = info->desc;
+    mc->default_cpu_type = info->cpu;
+}
+
+static const HP300ModelInfo hp300_models[] = {
+    {
+        .name = MACHINE_TYPE_NAME("hp9k370"),
+        .desc = "HP 9000/370 (68030)",
+        .cpu = M68K_CPU_TYPE_NAME("m68030"),
+        .rom = "hp9k370.rom",
+    },
+    {
+        .name = MACHINE_TYPE_NAME("hp9k380"),
+        .desc = "HP 9000/380 (68040)",
+        .cpu = M68K_CPU_TYPE_NAME("m68040"),
+        .rom = "hp9k380.rom",
+    },
+};
+
+static const TypeInfo hp300_machine_info = {
+    .name = TYPE_HP300_MACHINE,
+    .parent = TYPE_MACHINE,
+    .abstract = true,
+    .instance_size = sizeof(HP300MachineState),
+    .class_size = sizeof(HP300MachineClass),
+    .class_init = hp300_machine_class_init,
+};
+
+static void hp300_register_types(void)
+{
+    type_register_static(&hp300_machine_info);
+    for (int i = 0; i < ARRAY_SIZE(hp300_models); i++) {
+        TypeInfo ti = {
+            .name = hp300_models[i].name,
+            .parent = TYPE_HP300_MACHINE,
+            .class_init = hp300_model_class_init,
+            .class_data = &hp300_models[i],
+        };
+        type_register_static(&ti);
+    }
+}
+
+type_init(hp300_register_types)
