@@ -13,9 +13,11 @@ release tools.
 
     sh release/mkrelease.sh aux311 VMDIR STAGE/m68k aux311q800-lemu.tar.lz
 
-`VMDIR` holds the disk `root.img` (raw), the PRAM `pram-aux.img` and
-`Quadra800.rom`. The kit gets them as `aux311.qcow2`, `pram.img` and
-`Quadra800.rom`.
+`VMDIR` holds the disk `root.img` (raw), the PRAM `pram-aux.img`, the
+Portrait PRAM `pram-portrait.img` and `Quadra800.rom`. The kit gets them as
+`aux311.qcow2`, `pram.img`, `pram-portrait.img` and `Quadra800.rom`.
+`run-portrait.sh` and `run-portrait.cmd` start the kit on the Portrait
+Display.
 
 ## Files
 
@@ -23,6 +25,7 @@ release tools.
 |---|---|---|
 | `Quadra800.rom` | `-bios` | Apple's ROM of the Quadra 800, 1 MB. Not in this source tree: the kit carries it. |
 | `pram.img` | `-drive if=mtd` | The PRAM, 512 bytes. It keeps the Mac's settings, such as the start-up disk. |
+| `pram-portrait.img` | `-drive if=mtd` | The PRAM for `run-portrait.sh`: the same, set to the Portrait Display with 256 grays |
 | `aux311.qcow2` | `scsi-hd,scsi-id=0` | The disk, 2 GB, with an Apple partition map |
 
 The disk holds three partitions:
@@ -40,7 +43,10 @@ The disk holds three partitions:
   gray monitor. The Monitors control panel offers Black & White, 4, 16 and
   256 grays. A/UX runs on it as it is.
 - After a change of monitor, the Mac starts in Black & White: set the
-  depth in Monitors. Windows placed on the wide screen can open past the
+  depth in Monitors. The video record of the built-in screen is PRAM
+  bytes 72-75: `83 CF CF 00` for the 21" display with 256 colours,
+  `83 C1 C1 01` for the Portrait Display with 256 grays (byte 72 is the
+  depth, 0x80 to 0x83). Windows placed on the wide screen can open past the
   right edge of the Portrait screen: drag them in by the title bar.
 
 ## Network
