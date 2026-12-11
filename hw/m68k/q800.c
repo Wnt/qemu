@@ -243,6 +243,28 @@ static const MemoryRegionOps ramio_ops = {
     },
 };
 
+/*
+ * The CPU's RESET instruction resets the cards in the NuBus slots, as the
+ * NuBus /RESET line does. The ROM runs it at every start, also when a
+ * guest restarts without a power cycle, so a card stops its interrupts
+ * before its driver is loaded again. The built-in video (slot 9) is left
+ * alone: the ROM sets it up itself.
+ */
+static void q800_reset_insn(void *opaque, int n, int level)
+{
+    NubusBus *nubus = opaque;
+    BusChild *kid;
+
+    if (!level) {
+        return;
+    }
+    QTAILQ_FOREACH(kid, &BUS(nubus)->children, sibling) {
+        if (NUBUS_DEVICE(kid->child)->slot != 9) {
+            device_cold_reset(kid->child);
+        }
+    }
+}
+
 static void q800_machine_init(MachineState *machine)
 {
     Q800MachineState *m = Q800_MACHINE(machine);
@@ -553,6 +575,8 @@ static void q800_machine_init(MachineState *machine)
                                                  VIA2_NUBUS_IRQ_9));
 
     nubus = NUBUS_BUS(qdev_get_child_bus(dev, "nubus-bus.0"));
+    qdev_connect_gpio_out_named(DEVICE(&m->cpu), "reset-out", 0,
+                                qemu_allocate_irq(q800_reset_insn, nubus, 0));
 
     /* framebuffer in nubus slot #9 */
 
