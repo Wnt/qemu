@@ -587,6 +587,9 @@ static void q800_machine_init(MachineState *machine)
     qdev_prop_set_uint32(dev, "width", graphic_width ?: 800);
     qdev_prop_set_uint32(dev, "height", graphic_height ?: 600);
     qdev_prop_set_uint8(dev, "depth", graphic_depth ?: 8);
+    if (!m->builtin_video) {
+        qdev_prop_set_uint8(dev, "display", MACFB_DISPLAY_NONE);
+    }
     qdev_realize(dev, BUS(nubus), &error_fatal);
 
     macfb_mode = (NUBUS_MACFB(dev)->macfb).mode;
@@ -622,12 +625,14 @@ static void q800_machine_init(MachineState *machine)
         BOOTINFO1(param_ptr,
                   BI_MAC_MEMSIZE, ram_size >> 20); /* in MB */
         BOOTINFO2(param_ptr, BI_MEMCHUNK, 0, ram_size);
-        BOOTINFO1(param_ptr, BI_MAC_VADDR,
-                  VIDEO_BASE + macfb_mode->offset);
-        BOOTINFO1(param_ptr, BI_MAC_VDEPTH, macfb_mode->depth);
-        BOOTINFO1(param_ptr, BI_MAC_VDIM,
-                  (graphic_height << 16) | macfb_mode->width);
-        BOOTINFO1(param_ptr, BI_MAC_VROW, macfb_mode->stride);
+        if (macfb_mode) {
+            BOOTINFO1(param_ptr, BI_MAC_VADDR,
+                      VIDEO_BASE + macfb_mode->offset);
+            BOOTINFO1(param_ptr, BI_MAC_VDEPTH, macfb_mode->depth);
+            BOOTINFO1(param_ptr, BI_MAC_VDIM,
+                      (graphic_height << 16) | macfb_mode->width);
+            BOOTINFO1(param_ptr, BI_MAC_VROW, macfb_mode->stride);
+        }
         BOOTINFO1(param_ptr, BI_MAC_SCCBASE, SCC_BASE);
 
         memory_region_init_ram_ptr(&m->rom, NULL, "m68k_fake_mac.rom",
@@ -724,12 +729,23 @@ static void q800_set_easc(Object *obj, bool value, Error **errp)
     ms->easc = value;
 }
 
+static bool q800_get_builtin_video(Object *obj, Error **errp)
+{
+    return Q800_MACHINE(obj)->builtin_video;
+}
+
+static void q800_set_builtin_video(Object *obj, bool value, Error **errp)
+{
+    Q800_MACHINE(obj)->builtin_video = value;
+}
+
 static void q800_init(Object *obj)
 {
     Q800MachineState *ms = Q800_MACHINE(obj);
 
     /* Default to EASC */
     ms->easc = true;
+    ms->builtin_video = true;
 }
 
 static GlobalProperty hw_compat_q800[] = {
@@ -770,6 +786,12 @@ static void q800_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "easc", q800_get_easc, q800_set_easc);
     object_class_property_set_description(oc, "easc",
         "Set to off to use ASC rather than EASC");
+    object_class_property_add_bool(oc, "builtin-video",
+                                   q800_get_builtin_video,
+                                   q800_set_builtin_video);
+    object_class_property_set_description(oc, "builtin-video",
+        "Set to off for no monitor on the built-in video port: then a NuBus "
+        "video card is the only screen");
 }
 
 static const TypeInfo q800_machine_typeinfo = {
