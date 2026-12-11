@@ -40,6 +40,7 @@ blobs = [
   'vgabios-ati.bin',
   'openbios-sparc32',
   'openbios-sparc64',
+  'openbios-sun4v',
   'openbios-ppc',
   'QEMU,tcx.bin',
   'QEMU,cgthree.bin',

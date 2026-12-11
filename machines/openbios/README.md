@@ -1,7 +1,8 @@
-# OpenBIOS for sun4m and sun4u
+# OpenBIOS for sun4m, sun4u and sun4v
 
-**TL;DR** `pc-bios/openbios-sparc32` and `pc-bios/openbios-sparc64` are
-built from OpenBIOS at the commit of `roms/openbios` with the patches in
+**TL;DR** `pc-bios/openbios-sparc32`, `pc-bios/openbios-sparc64` and
+`pc-bios/openbios-sun4v` are built from OpenBIOS at the commit of
+`roms/openbios` with the patches in
 [patches/](patches). On sun4m they fix the default disk boot on the
 SPARCstation 5, Stop-A in a running guest, the boot of Solaris 2.3 and 2.4,
 the console bell under Solaris and SunOS, the sound card's interrupt on the
@@ -12,8 +13,9 @@ from the firmware, a reboot from the guest, and RAM above 4 GB.
 
 ## What the patches fix
 
-The sparc32 image has the patches whose names don't have `-sparc64-`. The
-sparc64 image has all of them.
+The sparc32 image has the patches whose names have neither `-sparc64-` nor
+`-sun4v-`. The sparc64 image has all but the `-sun4v-` ones, and the sun4v
+image only those.
 
 ### sun4m
 
@@ -64,6 +66,12 @@ sparc64 image has all of them.
 | 0041 sparc64: the bootspec of a reboot | sun4u: `reboot -- disk:b` (Solaris 8's installer), `reboot -- -s` and `reboot -- netbsd` booted the default device without the arguments |
 | 0042 sparc64: an interrupt for each port of the 8042 | sun4u, NetBSD 11.1 on a VGA console: no keyboard (`pckbc0 ... no intr 1`) once the root node has OBP's name (0039) |
 
+### sun4v
+
+| Patch | What it is |
+|---|---|
+| 0043 sun4v: the sun4v-ldom architecture | The firmware of `-M sun4v-ldom`, by Tiago Costa (gitlab.com/tdcosta100/qemu_openbios, branch `sun4v-ldom`, commit `b35594d7`). It is built alone on OpenBIOS into `pc-bios/openbios-sun4v`, as its author tested it; the sparc32 and sparc64 images don't take it |
+
 Each patch header has the details. 0018 and 0034 go with the QEMU change
 that raises the SS-5's CS4231 at SBus level 5 (`hw/sparc/sun4m.c`). One
 without the other leaves SunOS 4 and Linux without the codec's interrupt.
@@ -88,8 +96,9 @@ It clones OpenBIOS from the URL of `roms/openbios` in `.gitmodules`, checks
 out the commit `roms/openbios` points at (the submodule need not be checked
 out), applies the patches and builds in a `debian:13` container with
 `gcc-sparc64-linux-gnu`, `fcode-utils` and `xsltproc`, then writes
-`pc-bios/openbios-sparc32` and `pc-bios/openbios-sparc64` and prints their
-SHA-256. `build.sh sparc32` or `build.sh sparc64` builds one of them.
+`pc-bios/openbios-sparc32`, `pc-bios/openbios-sparc64` and
+`pc-bios/openbios-sun4v` and prints their SHA-256. `build.sh sparc32`,
+`build.sh sparc64` or `build.sh sun4v` builds one of them.
 
 - The sparc32 build takes the patches whose names don't have `-sparc64-`.
   0006, 0007, 0010, 0013, 0014 and 0017 change generic code that sparc32
@@ -98,6 +107,8 @@ SHA-256. `build.sh sparc32` or `build.sh sparc64` builds one of them.
   the script says whether the `QEMU,cgthree.bin` it makes is the same as
   `pc-bios/QEMU,cgthree.bin`. It does not write it;
   `../sun4m/cgthree/build.sh` does.
+- The sun4v build takes only the `-sun4v-` patches, on plain OpenBIOS.
+  `-M sun4v-ldom` loads `pc-bios/openbios-sun4v` as an ELF file.
 - `pc-bios/openbios-ppc` is QEMU's image and is not touched.
 - Without network in the container, give it a clone:
   `OPENBIOS_IMAGE=builder OPENBIOS_GIT=/w/openbios.git DOCKER_ARGS="-v vol:/w"`,

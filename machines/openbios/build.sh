@@ -1,11 +1,14 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Make pc-bios/openbios-sparc32 and pc-bios/openbios-sparc64 from OpenBIOS at
-# the commit of roms/openbios with the patches in patches/, in Docker.
-# usage: build.sh [sparc32|sparc64]...   (default: both)
+# Make pc-bios/openbios-sparc32, openbios-sparc64 and openbios-sun4v from
+# OpenBIOS at the commit of roms/openbios with the patches in patches/, in
+# Docker.
+# usage: build.sh [sparc32|sparc64|sun4v]...   (default: all three)
 #
-# The sparc32 build takes the patches whose names don't have -sparc64-, the
-# sparc64 build all of them. 0006, 0007, 0010, 0013, 0014 and 0017 change
+# The sparc32 build takes the patches whose names have neither -sparc64- nor
+# -sun4v-, the sparc64 build all but the -sun4v- ones, and the sun4v build
+# only the -sun4v- ones (the sun4v-ldom port, tested by its author on plain
+# OpenBIOS). 0006, 0007, 0010, 0013, 0014 and 0017 change
 # generic code that sparc32 also runs (client.fs "forth", fcode.fs
 # "instance", pathres.fs my-unit, ofmem align_ptr() and claim, the 64-bit
 # FCode table), but they were only tested on sparc64, so they are named
@@ -27,11 +30,11 @@
 #   DOCKER_ARGS     more arguments for docker run, such as a volume that
 #                   holds a clone to give as OPENBIOS_GIT
 set -e
-arches=${*:-sparc32 sparc64}
+arches=${*:-sparc32 sparc64 sun4v}
 for arch in $arches; do
     case $arch in
-    sparc32|sparc64) ;;
-    *) echo "usage: build.sh [sparc32|sparc64]..." >&2; exit 1 ;;
+    sparc32|sparc64|sun4v) ;;
+    *) echo "usage: build.sh [sparc32|sparc64|sun4v]..." >&2; exit 1 ;;
     esac
 done
 cd "$(dirname "$0")"
@@ -64,12 +67,15 @@ mkdir out
 for arch in $OPENBIOS_ARCHES; do
     git clone -q src $arch
     cd $arch
-    if [ $arch = sparc32 ]; then
-        patches=$(ls /b/patches/*.patch | grep -v -- -sparc64-)
-        cp /b/cgthree.fs drivers/cgthree.fs
-    else
-        patches=$(ls /b/patches/*.patch)
-    fi
+    case $arch in
+    sparc32)
+        patches=$(ls /b/patches/*.patch | grep -v -e -sparc64- -e -sun4v-)
+        cp /b/cgthree.fs drivers/cgthree.fs ;;
+    sparc64)
+        patches=$(ls /b/patches/*.patch | grep -v -- -sun4v-) ;;
+    sun4v)
+        patches=$(ls /b/patches/*.patch | grep -- -sun4v-) ;;
+    esac
     for p in $patches; do
         echo "$arch: applying $(basename "$p")"
         git apply "$p"
