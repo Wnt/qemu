@@ -939,6 +939,17 @@ static GlobalProperty hw_compat_sparc64[] = {
 };
 static const size_t hw_compat_sparc64_len = G_N_ELEMENTS(hw_compat_sparc64);
 
+/*
+ * Solaris 7's ata driver (sun4u, cmd646) sends IDENTIFY, reads the status
+ * but not the data, and then sends SET FEATURES or READ DMA. A real drive
+ * ends the PIO transfer and takes the command; QEMU ignored it, and every
+ * boot spent minutes in "timeout: abort request, target=0" and "Interrupt
+ * not seen after set_features" before a reset of the bus cleared DRQ.
+ */
+static GlobalProperty sun4u_ide_props[] = {
+    { "ide-hd", "cmd-during-drq", "on" },
+};
+
 static void sun4u_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -957,6 +968,8 @@ static void sun4u_class_init(ObjectClass *oc, const void *data)
     mc->no_parallel = !module_object_class_by_name(TYPE_ISA_PARALLEL);
     fwc->get_dev_path = sun4u_fw_dev_path;
     compat_props_add(mc->compat_props, hw_compat_sparc64, hw_compat_sparc64_len);
+    compat_props_add(mc->compat_props, sun4u_ide_props,
+                     G_N_ELEMENTS(sun4u_ide_props));
 
     object_class_property_add_bool(oc, "idle-halt", sun4u_get_idle_halt,
                                    sun4u_set_idle_halt);
