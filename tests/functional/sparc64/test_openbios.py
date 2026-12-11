@@ -171,6 +171,23 @@ class OpenBIOSSun4u(QemuSystemTest):
         self.assertGreaterEqual(lo, 1 << 32, out)
         self.assertEqual(lo >> 32, hi, out)
 
+    def test_release_clears_memory(self):
+        # Memory that a client releases goes back zeroed, as free RAM is
+        # after power-on: Solaris 7's 64-bit kernel takes its hme blocks
+        # from claimed memory without clearing them, and stale data the
+        # boot block left there panicked it (map_prom: mapping conflict)
+        self.boot_to_prompt()
+        self.forth('" /openprom/client-services" find-package drop value p')
+        self.forth('" cif-claim" p find-method drop value c')
+        self.forth('" cif-release" p find-method drop value r')
+        self.forth('0 4000 2000 c execute value t')
+        self.forth('t 4000 a5 fill t 4000 r execute')
+        # The same pages come back: the claim searches from the top
+        out = self.forth('0 4000 2000 c execute t = .')
+        self.assertIn(' -1 ', out)
+        out = self.forth('t x@ t 3ff8 + x@ or .')
+        self.assertRegex(out, r'or \. 0 +ok')
+
     def test_fcode_64bit_tokens(self):
         # xlsplit (token 0x251) of the 64-bit FCode extension. The stock
         # table ran the word two places further down for the tokens from

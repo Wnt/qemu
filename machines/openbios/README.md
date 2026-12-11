@@ -65,6 +65,7 @@ image only those.
 | 0039 sparc64: the root node is `SUNW,Ultra-5_10` | sun4u, Solaris 2.6: the installed system stopped with `krtld: error during initial load/link phase`. The installer adds the UltraSPARC-IIi packages by the root node's name |
 | 0041 sparc64: the bootspec of a reboot | sun4u: `reboot -- disk:b` (Solaris 8's installer), `reboot -- -s` and `reboot -- netbsd` booted the default device without the arguments |
 | 0042 sparc64: an interrupt for each port of the 8042 | sun4u, NetBSD 11.1 on a VGA console: no keyboard (`pckbc0 ... no intr 1`) once the root node has OBP's name (0039) |
+| 0044 sparc64: released memory is cleared | sun4u, Solaris 7 64-bit: `panic: map_prom: mapping conflict`. The boot block reads UFS inodes into memory it claims and releases; the kernel takes that memory for its hme blocks without clearing it and read a stale inode as a valid TTE. Free memory is now zero, as after power-on |
 
 ### sun4v
 
@@ -133,7 +134,8 @@ apply and run the tests below.
   the PCI, ebus and IDE nodes (0009, 0011), `my-unit` (0010), a start with
   8 GB and `translate` there (0013, 0015), the 64-bit FCode tokens (0017),
   no floppy node (0025), the 8042's interrupts and its `kdmouse` child
-  (0035, 0042), `aligned-allocator` (0037) and the root node's name (0039).
+  (0035, 0042), `aligned-allocator` (0037), the root node's name (0039)
+  and released memory that comes back zero (0044).
   It fails with QEMU's image too: `make check-functional-sparc64`.
 - `prom-env-test` and `boot-serial-test` (`make check-qtest-sparc` and
   `check-qtest-sparc64`) start OpenBIOS on every sun4m machine and on sun4u.
