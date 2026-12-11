@@ -241,6 +241,20 @@ class OpenBIOSSun4u(QemuSystemTest):
         self.assertRegex(props,
                          r'(?m)^interrupts +-- 8 : 00 00 00 01 00 00 00 02')
 
+    def test_power_interrupt(self):
+        # The ebus interrupt-map sends the power node (reg 14,7240,
+        # interrupt 1) to the sabre's power fail INO 0x25, which QEMU
+        # never raises. Without the entry Solaris 10 took another
+        # interrupt for the power button and powered off. Entries are 5
+        # cells: serial, keyboard, power, then the 8042's mouse port
+        self.boot_to_prompt()
+        self.forth(f'" {EBUS}" find-package drop value e')
+        self.forth('" interrupt-map" e get-package-property drop')
+        out = self.forth('value n value a n .')
+        self.assertRegex(out, r'n \. 50 +ok')
+        out = self.forth('a 28 + l@ . a 2c + l@ . a 38 + l@ .')
+        self.assertRegex(out, r'l@ \. 14 7240 25 +ok')
+
     def test_ps2_mouse_option(self):
         # Linux's i8042 probe takes the keyboard only when the 8042 has a
         # mouse child too

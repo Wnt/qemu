@@ -66,6 +66,7 @@ image only those.
 | 0041 sparc64: the bootspec of a reboot | sun4u: `reboot -- disk:b` (Solaris 8's installer), `reboot -- -s` and `reboot -- netbsd` booted the default device without the arguments |
 | 0042 sparc64: an interrupt for each port of the 8042 | sun4u, NetBSD 11.1 on a VGA console: no keyboard (`pckbc0 ... no intr 1`) once the root node has OBP's name (0039) |
 | 0044 sparc64: released memory is cleared | sun4u, Solaris 7 64-bit: `panic: map_prom: mapping conflict`. The boot block reads UFS inodes into memory it claims and releases; the kernel takes that memory for its hme blocks without clearing it and read a stale inode as a valid TTE. Free memory is now zero, as after power-on |
+| 0045 sparc64: an interrupt for the ebus power node | sun4u: the ebus `interrupt-map` had no entry for the power node. Solaris 7 did not attach its power driver (`get_intrspec: Cannot match 14.7240.1`); Solaris 10 took another interrupt for the button and asked init to power off (`Power off requested from power button or SC`). It now gets the sabre's power fail INO 0x25, as on an Ultra 5/10; QEMU never raises it |
 
 ### sun4v
 
