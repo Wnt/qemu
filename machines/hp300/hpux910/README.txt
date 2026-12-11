@@ -3,6 +3,8 @@ HP-UX 9.10 on QEMU's HP 9000/370 (68030 and 68882, 32 MB, 98550 colour graphics 
 Run ./run.sh (macOS 26+ arm64 or 13+ x86_64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64 or arm64).
 The boot ROM runs its self-test, then HP-UX boots and HP VUE shows its login in about a minute. Log in as root: there is no password, press Return.
 Installed: HP-UX 9.10 for the Series 300/400, with HP VUE 3.0 and X11R5. The disk is the plain install from archive.org (HPUX9MAME, pawlick3r, 2021), set up here for QEMU: hostname hpux68k, network, VUE at boot.
+Apps from the HP-UX 9 Application CDs (installed with update): HP C with ANSI C (cc -Aa), C++ (CC), FORTRAN (f77), Pascal (pc), COBOL (cob, then cobrun: cob -x needs the as10 assembler, which is not on the disk), the debuggers, Starbase, PHIGS, and SoftPC 3.1 (MS-DOS 5.00 in a window: run spc). X11R5 and Motif are the original ones.
+In /usr/local: the GNU for HP-UX 9.00 kit (gcc 2.95.3, gdb, GNU make, bash, Tcl/Tk 8.4, gzip, bzip2, wget and more), GNU Emacs 21.4.1, Perl 5.005_04, nedit 5.5, curl, rsync, zip, unzip and lha. PATH has them after the HP-UX tools, so make, tar and sed are HP's: /usr/local/bin/make is GNU make.
 Click in the QEMU window to grab the mouse; Ctrl-Alt-G (Ctrl-Option-G on a Mac) lets it go.
 Other consoles: GFX=98544 ./run.sh (monochrome 1024x768), GFX=98543 (4 planes) or GFX=none (no window: the console is the serial port in the terminal, and VUE does not start). Windows: set GFX=none, then run.cmd.
 MACHINE=hp9k380 ./run.sh starts the same disk on an HP 9000/380 (68040).
