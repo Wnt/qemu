@@ -53,5 +53,9 @@ too big!`).
 - 64-bit kernel: OpenBIOS patch 0044. Without it the 64-bit kernel
   panicked with `map_prom: mapping conflict`; the 32-bit one
   (`-prom-env 'boot-file=kernel/unix'`) booted.
+- Power button: OpenBIOS patch 0045 gives the power node its interrupt.
+  Without it Solaris 7 printed `get_intrspec: Cannot match 14.7240.1`,
+  and Solaris 10 (8 and 9 too, likely) asked init to power off at boot
+  (`Power off requested from power button or SC`).
 - Still logged at boot, harmless: `Out of range register specification
   from device node <8042>` and `kd_attach regs map setup 2nd failed`.
