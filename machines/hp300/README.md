@@ -2,7 +2,8 @@
 
 **TL;DR** `-M hp9k370` or `-M hp9k380` runs HP-UX 9.10 from HP's boot
 ROM, with a 98550 colour display (1280 x 1024) as the console.
-`hpux910/run.sh` starts it.
+`hpux910/run.sh` starts it. `release/mkrelease.sh` packs the
+hpux910-hp9k370-lemu kit.
 
 ## Machines
 
