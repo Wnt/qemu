@@ -2,8 +2,9 @@
 
 **TL;DR** `-M sun4u` with a patched OpenBIOS
 ([../openbios](../openbios/README.md)). LEMU fixes the interrupt status of
-the built-in IDE controller, which Solaris 10 needs. NetBSD boots from its
-CD as on QEMU.
+the built-in IDE controller, which Solaris 10 needs, and two things
+Solaris 7 needs: IDE commands while data waits, and the hme's PHY polling.
+NetBSD boots from its CD as on QEMU.
 
 ## IDE interrupt status (cmd646)
 
@@ -36,3 +37,21 @@ them; [../openbios/README.md](../openbios/README.md) lists each patch with
 the guest and the symptom it fixes. With QEMU's own image, Solaris panics
 early in boot (`no nucleus hblk8 to allocate`, `BOP_ALLOC failed` or `VAC
 too big!`).
+
+## Solaris 7
+
+- IDE: Solaris 7's `ata` driver sends IDENTIFY, reads the status but not
+  the data, then sends the next command. QEMU ignores a command while data
+  waits (DRQ), so each disk took two `timeout: abort request` messages and
+  over a minute to probe. sun4u turns on the `cmd-during-drq` property of
+  `ide-hd` (as the UnixWare 1.0 guests do on `pc`): the new command ends
+  the old transfer.
+- Network: the `hme` driver polls the PHY's status through the MIF and
+  reads it from the upper half of the MIF status register. QEMU left it
+  zero, so Solaris logged `Using Internal Transceiver` and `Link Up` every
+  38 seconds. `hw/net/sunhme.c` now puts the polled register there.
+- 64-bit kernel: OpenBIOS patch 0044. Without it the 64-bit kernel
+  panicked with `map_prom: mapping conflict`; the 32-bit one
+  (`-prom-env 'boot-file=kernel/unix'`) booted.
+- Still logged at boot, harmless: `Out of range register specification
+  from device node <8042>` and `kd_attach regs map setup 2nd failed`.
