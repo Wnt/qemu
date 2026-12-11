@@ -1701,6 +1701,16 @@ void ppc_store_dawrx1(CPUPPCState *env, uint32_t value);
 void ppc_store_msr(CPUPPCState *env, target_ulong value);
 void ppc_set_platform_le(CPUPPCState *env, bool le);
 #define PPC_FETCH_SHADOW 6
+/*
+ * The 601's instruction queue holds eight instructions, one 32-byte cache
+ * sector, and fills from the cache in a single cycle. When HID0[LM] changes,
+ * the instructions already queued still run in the old order; the switch only
+ * affects the fetch after them. A branch, sc, rfi or isync refetches and ends
+ * the window sooner. Both the PReP firmware and OS/2 pad exactly that distance
+ * with instructions encoded in the old order, followed by endian-neutral
+ * ones, so the code after the padding must already use the new order.
+ */
+#define PPC_FETCH_SHADOW_601 8
 void ppc_fetch_order_switched(CPUPPCState *env, bool old_le);
 
 /* Time-base and decrementer management */
@@ -2445,6 +2455,8 @@ void ppc_compat_add_property(Object *obj, const char *name,
 #define E500_L2CSR0_L2LFC   (1 << 10)   /* L2 cache lock flash clear */
 
 /* HID0 bits */
+/* Bit 28 in IBM numbering: LE mode (LM) on the 601, and the latch-driven
+ * endian munge on the 6xx. */
 #define HID0_6XX_LE_MUNGE   (1 << 3)
 #define HID0_DEEPNAP        (1 << 24)           /* pre-2.06 */
 #define HID0_DOZE           (1 << 23)           /* pre-2.06 */
@@ -3113,6 +3125,9 @@ static inline bool ppc_interrupts_little_endian(const PowerPCCPU *cpu, bool hv)
             ile = !!(env->spr[SPR_HID0] & HID0_HILE);
         }
 
+    } else if (env->flags & POWERPC_FLAG_601) {
+        /* The 601 has no MSR[ILE]: it is little-endian iff HID0[LM] is set */
+        ile = !!(env->spr[SPR_HID0] & HID0_6XX_LE_MUNGE);
     } else if (env->platform_le) {
         ile = true;
     } else if (pcc->lpcr_mask & LPCR_ILE) {

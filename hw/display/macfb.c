@@ -115,6 +115,11 @@ static const MacFbMode macfb_mode_table[] = {
     { MACFB_DISPLAY_APPLE_21_COLOR, 2, 0x90, 0x502, 1152, 870, 0x240, 0x80 },
     { MACFB_DISPLAY_APPLE_21_COLOR, 4, 0x90, 0x500, 1152, 870, 0x240, 0x80 },
     { MACFB_DISPLAY_APPLE_21_COLOR, 8, 0x120, 0x5ff, 1152, 870, 0x480, 0x80 },
+    /* Apple Portrait Display, values from the Quadra 800 ROM */
+    { MACFB_DISPLAY_APPLE_PORTRAIT, 1, 0x80, 0x70e, 640, 870, 0x200, 0x1000 },
+    { MACFB_DISPLAY_APPLE_PORTRAIT, 2, 0x80, 0x706, 640, 870, 0x200, 0x1000 },
+    { MACFB_DISPLAY_APPLE_PORTRAIT, 4, 0x80, 0x702, 640, 870, 0x200, 0x1000 },
+    { MACFB_DISPLAY_APPLE_PORTRAIT, 8, 0x100, 0x700, 640, 870, 0x400, 0x1000 },
 };
 
 typedef void macfb_draw_line_func(MacfbState *s, uint8_t *d, uint32_t addr,
@@ -594,6 +599,15 @@ static void macfb_ctrl_write(void *opaque,
         break;
     case DAFB_LUT ... DAFB_LUT + 3:
         s->color_palette[s->palette_current] = val & 0xff;
+        if (s->type == MACFB_DISPLAY_APPLE_PORTRAIT &&
+            s->palette_current % 3 == 2) {
+            /*
+             * The Portrait Display is a gray monitor on the blue signal:
+             * the ROM writes white as 0x00 0x00 0xff. Show blue as gray.
+             */
+            s->color_palette[s->palette_current - 2] = val & 0xff;
+            s->color_palette[s->palette_current - 1] = val & 0xff;
+        }
         s->palette_current = (s->palette_current + 1) %
                              ARRAY_SIZE(s->color_palette);
         if (s->palette_current % 3) {
@@ -649,6 +663,9 @@ static bool macfb_common_realize(DeviceState *dev, MacfbState *s, Error **errp)
 
     if (s->width == 1152 && s->height == 870) {
         s->type = MACFB_DISPLAY_APPLE_21_COLOR;
+    }
+    if (s->width == 640 && s->height == 870) {
+        s->type = MACFB_DISPLAY_APPLE_PORTRAIT;
     }
 
     s->mode = macfb_find_mode(s->type, s->width, s->height, s->depth);

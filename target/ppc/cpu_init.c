@@ -3290,7 +3290,7 @@ static void register_601_sprs(CPUPPCState *env)
                  0x00000000);
     spr_register(env, SPR_HID0, "HID0",
                  SPR_NOACCESS, SPR_NOACCESS,
-                 &spr_read_generic, &spr_write_generic,
+                 &spr_read_generic, &spr_write_601_hid0,
                  0x80010080);
     spr_register(env, SPR_HID1, "HID1",
                  SPR_NOACCESS, SPR_NOACCESS,
@@ -7578,8 +7578,13 @@ static void ppc_disas_set_info(const CPUState *cs, disassemble_info *info)
     const PowerPCCPU *cpu = POWERPC_CPU(cs);
     const CPUPPCState *env = &cpu->env;
 
-    info->endian = ppc_env_is_little_endian(env) ? BFD_ENDIAN_LITTLE
-                                                 : BFD_ENDIAN_BIG;
+    /*
+     * Follow the fetch order rather than the data endianness: while a fetch
+     * shadow lasts after a mode switch the two differ, and what runs is
+     * what this disassembles.
+     */
+    info->endian = (env->hflags & (1 << HFLAGS_LE)) ? BFD_ENDIAN_LITTLE
+                                                    : BFD_ENDIAN_BIG;
     info->mach = env->bfd_mach;
     if (!env->bfd_mach) {
 #ifdef TARGET_PPC64

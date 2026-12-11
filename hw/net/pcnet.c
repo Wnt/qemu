@@ -1097,6 +1097,25 @@ ssize_t pcnet_receive(NetClientState *nc, const uint8_t *buf, size_t size_)
                 src[size + 2] = 0;
                 src[size + 3] = 0;
                 size += 4;
+            } else if (s->lance_loop) {
+                /*
+                 * The FCS as it goes on the wire: the chip's own, or the
+                 * last 4 bytes of what was sent
+                 */
+                uint32_t fcs = ~0;
+                uint8_t *p = src;
+
+                memmove(src, buf, size);    /* buf is usually s->buffer */
+                if (s->looptest == PCNET_LOOPTEST_CRC) {
+                    while (p != &src[size])
+                        CRC(fcs, *p++);
+                    stl_le_p(p, ~fcs);
+                    size += 4;
+                } else if (size >= 4) {
+                    while (p != &src[size - 4])
+                        CRC(fcs, *p++);
+                    crc_err = ldl_le_p(p) != ~fcs;
+                }
             } else if (s->looptest == PCNET_LOOPTEST_CRC ||
                        !CSR_DXMTFCS(s) || size < MIN_BUF_SIZE+4) {
                 uint32_t fcs = ~0;
@@ -1279,8 +1298,25 @@ txagain:
         if (CSR_LOOP(s)) {
             if (BCR_SWSTYLE(s) == 1)
                 add_crc = !GET_FIELD(tmd.status, TMDS, NOFCS);
+            else if (s->lance_loop && !CSR_DXMTFCS(s))
+                add_crc = 1;
             s->looptest = add_crc ? PCNET_LOOPTEST_CRC : PCNET_LOOPTEST_NOCRC;
-            qemu_receive_packet(qemu_get_queue(s->nic), s->buffer, s->xmit_pos);
+            if (s->lance_loop && (s->csr[15] & 0x0010)) {
+                /* COLL: every try collides; after 16 the chip gives up */
+                SET_FIELD(&tmd.misc, TMDM, RTRY, 1);
+                SET_FIELD(&tmd.status, TMDS, ERR, 1);
+            } else if (s->lance_loop) {
+                /* qemu_receive_packet pads unless the NIC says not to */
+                NetClientState *nc = qemu_get_queue(s->nic);
+                bool pad = nc->do_not_pad;
+
+                nc->do_not_pad = true;
+                qemu_receive_packet(nc, s->buffer, s->xmit_pos);
+                nc->do_not_pad = pad;
+            } else {
+                qemu_receive_packet(qemu_get_queue(s->nic), s->buffer,
+                                    s->xmit_pos);
+            }
             s->looptest = 0;
         } else {
             if (s->nic) {

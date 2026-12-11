@@ -10,7 +10,8 @@
  * optionally after a level indexed by the function code, with short
  * (4-byte) or long (8-byte) descriptors; a page descriptor above the
  * last level ends the walk early, and an indirect descriptor at the last
- * level points at the page descriptor. Written from the MC68030 User's
+ * level points at the page descriptor (by an address in bits 31-2, with
+ * no status bits: HP-UX uses them). Written from the MC68030 User's
  * Manual, chapter 9.
  *
  * QEMU's TLB caches the translations, so PFLUSH and changes to the
@@ -234,6 +235,39 @@ static uint16_t mmu030_walk(CPUM68KState *env, uint32_t addr, int access_type,
             mmusr |= MMUSR_I;
             goto done;
         }
+        if (dt != DT_PAGE && l == nlevels - 1) {
+            /*
+             * Indirect: the descriptor holds only the address of the page
+             * descriptor (bits 31-2) and its size (DT); no U or WP bits
+             */
+            int psize = dt == DT_LONG ? 8 : 4;
+            uint32_t pa = (size == 8 ? d1 : d0) & 0xFFFFFFFC;
+
+            *desc = pa;
+            if (!mmu030_read(env, pa, &d0) ||
+                (psize == 8 && !mmu030_read(env, pa + 4, &d1))) {
+                mmusr |= MMUSR_B | MMUSR_I;
+                goto done;
+            }
+            if ((d0 & 3) != DT_PAGE) {
+                mmusr |= MMUSR_I;
+                goto done;
+            }
+            wp |= d0 & DESC_WP;
+            if (psize == 8) {
+                sonly |= d0 & DESC_S;
+            }
+            if (update && !(d0 & DESC_U)) {
+                mmu030_write(env, pa, d0 | DESC_U);
+                d0 |= DESC_U;
+            }
+            page = psize == 8 ? d1 : d0;
+            ci = d0 & DESC_CI;
+            modified = d0 & DESC_M;
+            page_desc_addr = pa;
+            dt = DT_PAGE;
+            break;
+        }
         wp |= d0 & DESC_WP;
         if (size == 8) {
             sonly |= d0 & DESC_S;
@@ -254,35 +288,6 @@ static uint16_t mmu030_walk(CPUM68KState *env, uint32_t addr, int access_type,
             break;
         }
         table = (size == 8 ? d1 : d0) & 0xFFFFFFF0;
-        if (l == nlevels - 1) {
-            /* indirect: the descriptor points at the page descriptor */
-            int psize = dt == DT_LONG ? 8 : 4;
-
-            *desc = table;
-            if (!mmu030_read(env, table, &d0) ||
-                (psize == 8 && !mmu030_read(env, table + 4, &d1))) {
-                mmusr |= MMUSR_B | MMUSR_I;
-                goto done;
-            }
-            if ((d0 & 3) != DT_PAGE) {
-                mmusr |= MMUSR_I;
-                goto done;
-            }
-            wp |= d0 & DESC_WP;
-            if (psize == 8) {
-                sonly |= d0 & DESC_S;
-            }
-            if (update && !(d0 & DESC_U)) {
-                mmu030_write(env, table, d0 | DESC_U);
-                d0 |= DESC_U;
-            }
-            page = psize == 8 ? d1 : d0;
-            ci = d0 & DESC_CI;
-            modified = d0 & DESC_M;
-            page_desc_addr = table;
-            dt = DT_PAGE;
-            break;
-        }
     }
 
     if (dt == DT_INVALID) {
@@ -457,6 +462,17 @@ bool m68k_mmu030_tlb_fill(CPUState *cs, vaddr address, int size,
         return false;
     }
 
+    if (qemu_loglevel_mask(CPU_LOG_MMU)) {
+        uint16_t mmusr;
+        uint32_t desc;
+
+        mmusr = mmu030_walk(env, address, access_type, 7, false, &phys, &prot,
+                            &page_size, &desc);
+        qemu_log("mmu030: fault %08x type %x pc %08x mmusr %04x desc %08x "
+                 "tc %08x crp %016" PRIx64 " srp %016" PRIx64 "\n",
+                 (uint32_t)address, access_type, env->pc, mmusr, desc,
+                 env->mmu030.tc, env->mmu030.crp, env->mmu030.srp);
+    }
     m68k_mmu030_fault_ssw(env, address, size, qemu_access_type, mmu_idx);
     cs->exception_index = EXCP_ACCESS;
     cpu_loop_exit_restore(cs, retaddr);

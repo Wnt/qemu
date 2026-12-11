@@ -13,9 +13,11 @@ release tools.
 
     sh release/mkrelease.sh aux311 VMDIR STAGE/m68k aux311q800-lemu.tar.lz
 
-`VMDIR` holds the disk `root.img` (raw), the PRAM `pram-aux.img` and
-`Quadra800.rom`. The kit gets them as `aux311.qcow2`, `pram.img` and
-`Quadra800.rom`.
+`VMDIR` holds the disk `root.img` (raw), the PRAM `pram-aux.img`, the
+Portrait PRAM `pram-portrait.img` and `Quadra800.rom`. The kit gets them as
+`aux311.qcow2`, `pram.img`, `pram-portrait.img` and `Quadra800.rom`.
+`run-portrait.sh` and `run-portrait.cmd` start the kit on the Portrait
+Display.
 
 ## Files
 
@@ -23,6 +25,7 @@ release tools.
 |---|---|---|
 | `Quadra800.rom` | `-bios` | Apple's ROM of the Quadra 800, 1 MB. Not in this source tree: the kit carries it. |
 | `pram.img` | `-drive if=mtd` | The PRAM, 512 bytes. It keeps the Mac's settings, such as the start-up disk. |
+| `pram-portrait.img` | `-drive if=mtd` | The PRAM for `run-portrait.sh`: the same, set to the Portrait Display with 256 grays |
 | `aux311.qcow2` | `scsi-hd,scsi-id=0` | The disk, 2 GB, with an Apple partition map |
 
 The disk holds three partitions:
@@ -32,6 +35,19 @@ The disk holds three partitions:
 | MacOS | Apple_HFS | 488 MB | Mac OS 7 with A/UX Startup, which boots A/UX |
 | Swap | Apple_UNIX_SVR2 | 133 MB | A/UX swap |
 | UNIX Root&Usr slice 0 | Apple_UNIX_SVR2 | 1427 MB | `/`, a 4.2 BSD file system: 8 KB blocks, 1 KB fragments |
+
+## Screen
+
+- `-g 1152x870x8`: the Apple 21" Color Display, 256 colours (the kit's).
+- `-g 640x870xN`, N = 1, 2, 4 or 8: the Apple Portrait Display, an upright
+  gray monitor. The Monitors control panel offers Black & White, 4, 16 and
+  256 grays. A/UX runs on it as it is.
+- After a change of monitor, the Mac starts in Black & White: set the
+  depth in Monitors. The video record of the built-in screen is PRAM
+  bytes 72-75: `83 CF CF 00` for the 21" display with 256 colours,
+  `83 C1 C1 01` for the Portrait Display with 256 grays (byte 72 is the
+  depth, 0x80 to 0x83). Windows placed on the wide screen can open past the
+  right edge of the Portrait screen: drag them in by the title bar.
 
 ## Network
 
@@ -90,6 +106,36 @@ is the same, with Archaic in `/usr/local/bin`):
    A fill from inside A/UX misses the free fragments of partly used
    blocks, with the old data of deleted files in them.
 4. Scan the raw image for the LAN's addresses and names, then pack.
+
+## MachTen 2.3 kit
+
+[machten23/run.sh](machten23/run.sh) and [run.cmd](machten23/run.cmd) start
+the kit `machten23q800-lemu` (see [README.txt](machten23/README.txt)):
+Tenon's Professional MachTen 2.3, 4.3BSD on a Mach kernel that runs as a
+Mac program, on Mac OS 7.5.3.
+
+    sh release/mkrelease.sh machten23 VMDIR STAGE/m68k machten23q800-lemu.tar.lz
+
+`VMDIR` holds the disk `disk.img` (raw, one HFS volume), the PRAM
+`pram.img` and `Quadra800.rom`.
+
+- MachTen keeps its UNIX files on the HFS volume. It has the fixed
+  address 192.168.1.23, so the kit gives slirp that network, as for A/UX.
+- Mac OS 7.5.3 starts MachTen from Startup Items. `halt` as root quits
+  MachTen and shuts Mac OS down, and QEMU exits.
+- X11: log in on the MachTen Console, then press Cmd-T in the MachTen
+  window system (wind). `xinit` from a telnet session refuses to start.
+- Memory control panel: 32-bit addressing must stay on.
+- Making the kit: clear `/var/adm/messages` and `/etc/utmp` on the copy:
+  slirp's DNS gives the host side (192.168.1.10) the LAN's name for this
+  computer, and login writes it there. `halt`, then zero the free HFS
+  blocks on a raw copy: `python3 -I release/hfszero.py disk.img --write`.
+  (From inside MachTen 2.3, which has no `/dev/zero`:
+  `gawk 'BEGIN{s=sprintf("%c",0); for(i=0;i<16;i++) s=s s; while(1) printf "%s", s}' > /var/tmp/zero`,
+  Ctrl-C at the write errors, then remove the file.)
+- To copy files in, the kit's network reaches a LAN host through a route
+  by the slirp gateway: `route add HOST 192.168.1.1 1` (HOST is in slirp's
+  192.168.1.0/24, so the guest would otherwise look for it on the wire).
 
 ## Sony MD DATA drive
 

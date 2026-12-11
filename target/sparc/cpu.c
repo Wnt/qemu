@@ -62,6 +62,7 @@ static void sparc_cpu_reset_hold(Object *obj, ResetType type)
     env->psret = 0;
     env->psrs = 1;
     env->psrps = 1;
+    env->ifetch_hold_valid = false;
 #endif
 #ifdef TARGET_SPARC64
     env->pstate = PS_PRIV | PS_RED | PS_PEF;
@@ -448,7 +449,9 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_sfsr_mask = 0xffffffff,
         .mmu_trcr_mask = 0xffffffff,
         .nwindows = 8,
-        .features = CPU_DEFAULT_FEATURES,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_BUSERR_ACCESS_EXC |
+                    CPU_FEATURE_BOOT_MODE_IFETCH | CPU_FEATURE_SBUF_DIAG |
+                    CPU_FEATURE_CACHE_DIAG,
     },
     {
         .name = "TI-SuperSparc-50", /* STP1020PGA */
@@ -461,7 +464,9 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_sfsr_mask = 0xffffffff,
         .mmu_trcr_mask = 0xffffffff,
         .nwindows = 8,
-        .features = CPU_DEFAULT_FEATURES,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_BUSERR_ACCESS_EXC |
+                    CPU_FEATURE_BOOT_MODE_IFETCH | CPU_FEATURE_SBUF_DIAG |
+                    CPU_FEATURE_CACHE_DIAG,
     },
     {
         .name = "TI-SuperSparc-51",
@@ -475,7 +480,9 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_trcr_mask = 0xffffffff,
         .mxcc_version = 0x00000104,
         .nwindows = 8,
-        .features = CPU_DEFAULT_FEATURES,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_BUSERR_ACCESS_EXC |
+                    CPU_FEATURE_BOOT_MODE_IFETCH | CPU_FEATURE_SBUF_DIAG |
+                    CPU_FEATURE_CACHE_DIAG,
     },
     {
         .name = "TI-SuperSparc-60", /* STP1020APGA */
@@ -488,7 +495,9 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_sfsr_mask = 0xffffffff,
         .mmu_trcr_mask = 0xffffffff,
         .nwindows = 8,
-        .features = CPU_DEFAULT_FEATURES,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_BUSERR_ACCESS_EXC |
+                    CPU_FEATURE_BOOT_MODE_IFETCH | CPU_FEATURE_SBUF_DIAG |
+                    CPU_FEATURE_CACHE_DIAG,
     },
     {
         .name = "TI-SuperSparc-61",
@@ -502,7 +511,9 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_trcr_mask = 0xffffffff,
         .mxcc_version = 0x00000104,
         .nwindows = 8,
-        .features = CPU_DEFAULT_FEATURES,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_BUSERR_ACCESS_EXC |
+                    CPU_FEATURE_BOOT_MODE_IFETCH | CPU_FEATURE_SBUF_DIAG |
+                    CPU_FEATURE_CACHE_DIAG,
     },
     {
         .name = "TI-SuperSparc-II",
@@ -516,7 +527,9 @@ static const sparc_def_t sparc_defs[] = {
         .mmu_trcr_mask = 0xffffffff,
         .mxcc_version = 0x00000104,
         .nwindows = 8,
-        .features = CPU_DEFAULT_FEATURES,
+        .features = CPU_DEFAULT_FEATURES | CPU_FEATURE_BUSERR_ACCESS_EXC |
+                    CPU_FEATURE_BOOT_MODE_IFETCH | CPU_FEATURE_SBUF_DIAG |
+                    CPU_FEATURE_CACHE_DIAG,
     },
     {
         .name = "LEON2",
@@ -567,6 +580,10 @@ static const char * const feature_name[] = {
     [CPU_FEATURE_BIT_MUL] = "mul",
     [CPU_FEATURE_BIT_DIV] = "div",
     [CPU_FEATURE_BIT_FSMULD] = "fsmuld",
+    [CPU_FEATURE_BIT_BUSERR_ACCESS_EXC] = "buserr-access-exc",
+    [CPU_FEATURE_BIT_BOOT_MODE_IFETCH] = "boot-mode-ifetch",
+    [CPU_FEATURE_BIT_SBUF_DIAG] = "sbuf-diag",
+    [CPU_FEATURE_BIT_CACHE_DIAG] = "cache-diag",
 #endif
 };
 
@@ -752,6 +769,9 @@ static TCGTBCPUState sparc_get_tb_cpu_state(CPUState *cs)
     if (env->fsr_qne) {
         flags |= TB_FLAG_FSR_QNE;
     }
+    if (env->fp_pending) {
+        flags |= TB_FLAG_FP_PENDING;
+    }
 #endif /* !CONFIG_USER_ONLY */
 #endif /* TARGET_SPARC64 */
 
@@ -805,6 +825,14 @@ static int sparc_cpu_mmu_index(CPUState *cs, bool ifetch)
 
 #ifndef TARGET_SPARC64
     if ((env->mmuregs[0] & MMU_E) == 0) { /* MMU disabled */
+        return MMU_PHYS_IDX;
+    } else if (ifetch && (env->def.features & CPU_FEATURE_BOOT_MODE_IFETCH) &&
+               (env->mmuregs[0] & env->def.mmu_bm)) {
+        /*
+         * SuperSPARC boot mode: instruction fetches go to the boot PROM
+         * whether the MMU is enabled or not (get_physical_address() maps
+         * them there); data accesses are translated as usual.
+         */
         return MMU_PHYS_IDX;
     } else {
         return env->psrs;
@@ -996,6 +1024,14 @@ static const Property sparc_cpu_properties[] = {
                     CPU_FEATURE_BIT_DIV, false),
     DEFINE_PROP_BIT("fsmuld",   SPARCCPU, env.def.features,
                     CPU_FEATURE_BIT_FSMULD, false),
+    DEFINE_PROP_BIT("buserr-access-exc", SPARCCPU, env.def.features,
+                    CPU_FEATURE_BIT_BUSERR_ACCESS_EXC, false),
+    DEFINE_PROP_BIT("boot-mode-ifetch", SPARCCPU, env.def.features,
+                    CPU_FEATURE_BIT_BOOT_MODE_IFETCH, false),
+    DEFINE_PROP_BIT("sbuf-diag", SPARCCPU, env.def.features,
+                    CPU_FEATURE_BIT_SBUF_DIAG, false),
+    DEFINE_PROP_BIT("cache-diag", SPARCCPU, env.def.features,
+                    CPU_FEATURE_BIT_CACHE_DIAG, false),
 #endif
     DEFINE_PROP_UNSIGNED("iu-version", SPARCCPU, env.def.iu_version, 0,
                          qdev_prop_uint64, target_ulong),

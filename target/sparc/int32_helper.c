@@ -127,7 +127,14 @@ void sparc_cpu_do_interrupt(CPUState *cs)
         }
         return;
     }
-    if (intno == TT_FP_EXCP) {
+    if (intno == TT_FP_EXCP && env->fp_deferred_trap) {
+        /*
+         * The trap deferred from an IEEE 754 exception, taken by the
+         * next floating-point instruction (helper_fp_deferred_trap).
+         * The FQ holds the FPop; pc is the trapping instruction.
+         */
+        env->fp_deferred_trap = 0;
+    } else if (intno == TT_FP_EXCP) {
         /*
          * The sparc32 fpu has three states related to exception handling.
          * The FPop that signals an exception transitions from fp_execute
@@ -138,9 +145,11 @@ void sparc_cpu_do_interrupt(CPUState *cs)
          * illegal FPop while in fp_exception state.  Here we are to
          * re-enter fp_exception_pending state without queuing the insn.
          *
-         * We do not model the fp_exception_pending state, but instead
-         * skip directly to fp_exception state.  We advance pc/npc to
-         * mimic delayed trap delivery as if by the subsequent insn.
+         * IEEE 754 exceptions go through fp_exception_pending (above).
+         * For the other FPop exceptions (unimplemented_FPop,
+         * invalid_fp_register) and sequence_error we skip directly to
+         * fp_exception state.  We advance pc/npc to mimic delayed trap
+         * delivery as if by the subsequent insn.
          */
         if (!env->fsr_qne) {
             MemOpIdx oi = make_memop_idx(MO_BEUL, cpu_mmu_index(cs, true));

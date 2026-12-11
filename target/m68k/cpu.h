@@ -188,6 +188,9 @@ struct ArchCPU {
 
     /* M68K_FEATURE_FPU_PACKED: on, off, or as the model has it */
     OnOffAuto packed_decimal;
+
+    /* The RESET instruction pulses this line; a board resets its devices */
+    qemu_irq reset_out;
 };
 
 /*

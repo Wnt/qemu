@@ -4,6 +4,7 @@
 #include "hw/scsi/scsi.h"
 #include "hw/core/sysbus.h"
 #include "qemu/fifo8.h"
+#include "qemu/timer.h"
 #include "qom/object.h"
 
 /* esp.c */
@@ -30,6 +31,9 @@ struct ESPState {
     uint8_t wregs[ESP_REGS];
     qemu_irq irq;
     qemu_irq drq_irq;
+    QEMUTimer *irq_timer;
+    int64_t irq_latency_ns;
+    bool irq_pending;
     bool drq_state;
     uint8_t chip_id;
     bool tchi_written;
@@ -87,6 +91,7 @@ struct SysBusESPState {
     MemoryRegion iomem;
     MemoryRegion pdma;
     uint32_t it_shift;
+    uint32_t irq_latency_us;
     ESPState esp;
 };
 

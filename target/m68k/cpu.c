@@ -266,6 +266,15 @@ static ObjectClass *m68k_cpu_class_by_name(const char *cpu_model)
     return oc;
 }
 
+static void m68k_cpu_instance_init(Object *obj)
+{
+#ifndef CONFIG_USER_ONLY
+    M68kCPU *cpu = M68K_CPU(obj);
+
+    qdev_init_gpio_out_named(DEVICE(obj), &cpu->reset_out, "reset-out", 1);
+#endif
+}
+
 static void m5206_cpu_initfn(Object *obj)
 {
     CPUM68KState *env = cpu_env(CPU(obj));
@@ -824,6 +833,7 @@ static const TypeInfo m68k_cpus_type_infos[] = {
     { /* base class should be registered first */
         .name = TYPE_M68K_CPU,
         .parent = TYPE_CPU,
+        .instance_init = m68k_cpu_instance_init,
         .instance_size = sizeof(M68kCPU),
         .instance_align = __alignof(M68kCPU),
         .abstract = true,

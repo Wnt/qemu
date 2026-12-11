@@ -74,6 +74,14 @@ struct PCNetState_st {
     /* STOP clears TXON, as on the chip; the DE422 self-test checks it */
     bool stop_clears_txon;
     /*
+     * Loopback as the LANCE does it: the FCS is added unless DXMTFCS is
+     * set (with SWSTYLE 0 QEMU otherwise adds it only for ADD_FCS), as
+     * it goes on the wire, and a short frame comes back as short as it
+     * went; COLL (forced collision) ends in a retry error. HP's 98643
+     * self-test checks all three.
+     */
+    bool lance_loop;
+    /*
      * Am79C971 (PCnet-FAST) instead of the Am79C970A: its part ID, a
      * serial EEPROM the driver can read through BCR19, and an MII PHY
      * (National DP83840) behind BCR32-34. AIX's IBM 10/100 Mbps driver

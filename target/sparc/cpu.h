@@ -446,6 +446,14 @@ struct CPUArchState {
      * packaged into the double-word with which it is stored.
      */
     uint32_t fsr_qne;                /* qne */
+    /*
+     * fp_exception_pending state: an FPop raised an enabled IEEE 754
+     * exception.  fq already holds it; the next floating-point
+     * instruction takes the fp_exception trap.
+     */
+    uint32_t fp_pending;
+    /* The fp_exception being raised is that deferred trap. */
+    uint32_t fp_deferred_trap;
     union {
         uint64_t d;
         struct {
@@ -505,6 +513,37 @@ struct CPUArchState {
     uint32_t mmubpctrv, mmubpctrc, mmubpctrs;
     uint64_t mmubpaction;
     uint64_t mmubpregs[4];
+    /*
+     * SuperSPARC store buffer diagnostic registers (CPU_FEATURE_SBUF_DIAG):
+     * the eight tags (ASI 0x30) and data doublewords (ASI 0x31) and the
+     * control register (ASI 0x32). Only kept for the guest to read back;
+     * QEMU has no store buffer behind them.
+     */
+    uint64_t sbuf_tag[8];
+    uint64_t sbuf_data[8];
+    uint32_t sbuf_ctrl;
+    /*
+     * SuperSPARC (TMS390Z50) cache tag and data RAMs as the diagnostic
+     * ASIs 0x0c-0x0f see them (CPU_FEATURE_CACHE_DIAG): the I-cache has 5
+     * ways of 64 sets with 64-byte lines, the D-cache 4 ways of 128 sets
+     * with 32-byte lines; each line has a set tag and a physical tag.
+     * Indexed [way][set] (and [doubleword]). Only kept for the guest to
+     * read back; QEMU doesn't cache through them.
+     */
+#define SPARC_ICACHE_WAYS   5
+#define SPARC_ICACHE_SETS   64
+#define SPARC_ICACHE_DWORDS 8
+#define SPARC_DCACHE_WAYS   4
+#define SPARC_DCACHE_SETS   128
+#define SPARC_DCACHE_DWORDS 4
+    uint64_t icache_stag[SPARC_ICACHE_WAYS * SPARC_ICACHE_SETS];
+    uint64_t icache_ptag[SPARC_ICACHE_WAYS * SPARC_ICACHE_SETS];
+    uint64_t icache_data[SPARC_ICACHE_WAYS * SPARC_ICACHE_SETS *
+                         SPARC_ICACHE_DWORDS];
+    uint64_t dcache_stag[SPARC_DCACHE_WAYS * SPARC_DCACHE_SETS];
+    uint64_t dcache_ptag[SPARC_DCACHE_WAYS * SPARC_DCACHE_SETS];
+    uint64_t dcache_data[SPARC_DCACHE_WAYS * SPARC_DCACHE_SETS *
+                         SPARC_DCACHE_DWORDS];
     uint64_t prom_addr;
     /*
      * The TLB holds an entry that sparc_cpu_tlb_fill made for a failed
@@ -512,6 +551,18 @@ struct CPUArchState {
      * overridden. A change of MMU_NF flushes the TLB only while this is set.
      */
     bool mmu_nf_entries;
+    /*
+     * The translation of the page the CPU was executing from when it last
+     * changed the context register, made in the old context: instruction
+     * fetches that go on in that page with traps disabled use it if the
+     * new context doesn't map the page (see sparc_cpu_tlb_fill).
+     */
+    bool ifetch_hold_valid;
+    int ifetch_hold_mmu_idx;
+    target_ulong ifetch_hold_vaddr;
+    uint64_t ifetch_hold_paddr;
+    int ifetch_hold_prot;
+    uint8_t ifetch_hold_lg_page_size;
     /* Halt in the idle loop of SunOS 4.1.4, see sunos_idle.c */
     bool sunos_idle;
     int64_t sunos_idle_since;   /* when the loop first found no work */
@@ -558,6 +609,16 @@ struct CPUArchState {
     /* Interrupt vector registers */
     uint64_t ivec_status;
     uint64_t ivec_data[3];
+#if !defined(CONFIG_USER_ONLY)
+    /* Halt in the idle loop of a sun4u guest, see sparc64_idle.c */
+    bool idle_halt;
+    int64_t idle_halt_since;    /* when the loop first found no work */
+    int64_t idle_halt_last;     /* when the loop last found no work */
+    bool idle_halted;           /* halted there (SPARC64_IDLE_NO_POLL) */
+#endif
+/* What helper_sparc64_idle() is told about the kernel (sparc64_idle.c) */
+#define SPARC64_IDLE_TL1        1   /* it runs its idle loop at TL 1 */
+#define SPARC64_IDLE_NO_POLL    2   /* its loop has polled before the call */
     uint32_t softint;
 #define SOFTINT_TIMER   1
 #define SOFTINT_STIMER  (1 << 16)
@@ -626,6 +687,7 @@ target_ulong mmu_probe(CPUSPARCState *env, target_ulong address, int mmulev);
 void dump_mmu(CPUSPARCState *env);
 
 #if !defined(TARGET_SPARC64) && !defined(CONFIG_USER_ONLY)
+void sparc_hold_ifetch_page(CPUSPARCState *env);
 int sparc_cpu_memory_rw_debug(CPUState *cpu, vaddr addr,
                               uint8_t *buf, size_t len, bool is_write);
 #endif
@@ -768,6 +830,7 @@ trap_state* cpu_tsptr(CPUSPARCState* env);
 #define TB_FLAG_SUPER        (1 << 6)
 #define TB_FLAG_HYPER        (1 << 7)
 #define TB_FLAG_FSR_QNE      (1 << 8)
+#define TB_FLAG_FP_PENDING   (1 << 9)
 #define TB_FLAG_ASI_SHIFT    24
 
 static inline bool tb_fpu_enabled(int tb_flags)

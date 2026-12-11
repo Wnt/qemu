@@ -33,6 +33,8 @@
 #include "trace.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
+#include "hw/core/qdev-properties.h"
 
 /*
  * On Sparc32, this is the ESP (NCR53C90) part of chip STP2000 (Master I/O),
@@ -44,17 +46,56 @@
  * On Macintosh Quadra it is a NCR53C96.
  */
 
+static void esp_assert_irq(ESPState *s)
+{
+    s->rregs[ESP_RSTAT] |= STAT_INT;
+    qemu_irq_raise(s->irq);
+    trace_esp_raise_irq();
+}
+
+/*
+ * A command runs to its end in the register write that starts it. With
+ * irq_latency_ns the interrupt (STAT_INT and the line, one signal on the
+ * chip) comes that much later, as from a real target, which takes
+ * milliseconds to seek and answer: a guest driver may rely on not seeing the
+ * end of a command while the thread that started it still holds its locks.
+ * The interrupt register and the bus phase are set at once, so a driver
+ * that polls the interrupt register sees no change. Off (0) by default:
+ * NeXTSTEP 3.3 and OPENSTEP 4.2 on sun4m need 500 us, and every interrupt
+ * coming later slows the disk for everything else.
+ */
 static void esp_raise_irq(ESPState *s)
 {
-    if (!(s->rregs[ESP_RSTAT] & STAT_INT)) {
-        s->rregs[ESP_RSTAT] |= STAT_INT;
-        qemu_irq_raise(s->irq);
-        trace_esp_raise_irq();
+    if (s->rregs[ESP_RSTAT] & STAT_INT || s->irq_pending) {
+        return;
+    }
+    if (s->irq_latency_ns) {
+        s->irq_pending = true;
+        trace_esp_raise_irq_delayed(s->irq_latency_ns);
+        timer_mod(s->irq_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->irq_latency_ns);
+        return;
+    }
+    esp_assert_irq(s);
+}
+
+static void esp_irq_timer_cb(void *opaque)
+{
+    ESPState *s = opaque;
+
+    if (s->irq_pending) {
+        s->irq_pending = false;
+        esp_assert_irq(s);
     }
 }
 
 static void esp_lower_irq(ESPState *s)
 {
+    /* Reading the interrupt register before the latency is up takes it */
+    if (s->irq_pending) {
+        s->irq_pending = false;
+        timer_del(s->irq_timer);
+    }
     if (s->rregs[ESP_RSTAT] & STAT_INT) {
         s->rregs[ESP_RSTAT] &= ~STAT_INT;
         qemu_irq_lower(s->irq);
@@ -1126,6 +1167,8 @@ static void handle_ti(ESPState *s)
 
 void esp_hard_reset(ESPState *s)
 {
+    s->irq_pending = false;
+    timer_del(s->irq_timer);
     memset(s->rregs, 0, ESP_REGS);
     memset(s->wregs, 0, ESP_REGS);
     s->tchi_written = 0;
@@ -1459,6 +1502,37 @@ static int esp_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static bool esp_irq_pending_needed(void *opaque)
+{
+    ESPState *s = ESP(opaque);
+
+    return s->irq_pending;
+}
+
+static int esp_irq_pending_post_load(void *opaque, int version_id)
+{
+    ESPState *s = ESP(opaque);
+
+    /* The timer isn't migrated: the interrupt comes a whole latency later */
+    if (s->irq_pending) {
+        timer_mod(s->irq_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->irq_latency_ns);
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_esp_irq_pending = {
+    .name = "esp/irq_pending",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = esp_irq_pending_needed,
+    .post_load = esp_irq_pending_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(irq_pending, ESPState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 const VMStateDescription vmstate_esp = {
     .name = "esp",
     .version_id = 8,
@@ -1495,6 +1569,10 @@ const VMStateDescription vmstate_esp = {
         VMSTATE_BOOL(drq_state, ESPState),
         VMSTATE_UINT8_TEST(asc_mode, ESPState, esp_is_version_8),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_esp_irq_pending,
+        NULL
     },
 };
 
@@ -1627,6 +1705,7 @@ static void sysbus_esp_realize(DeviceState *dev, Error **errp)
     sysbus_init_irq(sbd, &s->irq);
     sysbus_init_irq(sbd, &s->drq_irq);
     assert(sysbus->it_shift != -1);
+    s->irq_latency_ns = (int64_t)sysbus->irq_latency_us * SCALE_US;
 
     s->chip_id = TCHI_FAS100A;
     memory_region_init_io(&sysbus->iomem, OBJECT(sysbus), &sysbus_esp_mem_ops,
@@ -1656,6 +1735,11 @@ static void sysbus_esp_init(Object *obj)
     object_initialize_child(obj, "esp", &sysbus->esp, TYPE_ESP);
 }
 
+static const Property sysbus_esp_properties[] = {
+    /* How long after an event its interrupt comes, 0 = at once */
+    DEFINE_PROP_UINT32("irq-latency-us", SysBusESPState, irq_latency_us, 0),
+};
+
 static const VMStateDescription vmstate_sysbus_esp_scsi = {
     .name = "sysbusespscsi",
     .version_id = 2,
@@ -1675,6 +1759,7 @@ static void sysbus_esp_class_init(ObjectClass *klass, const void *data)
     dc->realize = sysbus_esp_realize;
     device_class_set_legacy_reset(dc, sysbus_esp_hard_reset);
     dc->vmsd = &vmstate_sysbus_esp_scsi;
+    device_class_set_props(dc, sysbus_esp_properties);
     set_bit(DEVICE_CATEGORY_STORAGE, dc->categories);
 }
 
@@ -1684,6 +1769,7 @@ static void esp_finalize(Object *obj)
 
     fifo8_destroy(&s->fifo);
     fifo8_destroy(&s->cmdfifo);
+    timer_free(s->irq_timer);
 }
 
 static void esp_init(Object *obj)
@@ -1692,6 +1778,7 @@ static void esp_init(Object *obj)
 
     fifo8_create(&s->fifo, ESP_FIFO_SZ);
     fifo8_create(&s->cmdfifo, ESP_CMDFIFO_SZ);
+    s->irq_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, esp_irq_timer_cb, s);
 }
 
 static void esp_class_init(ObjectClass *klass, const void *data)

@@ -194,10 +194,28 @@ static uint8_t kbd_pending(KBDState *s)
     }
 }
 
+/*
+ * The bytes that can go to the output buffer now. While the keyboard's
+ * reply is held (kbd-reply-us), only the keyboard's bytes wait: the mouse
+ * answers on its own line. Otherwise a mouse command sent just after a
+ * keyboard command gets the keyboard's ACK first, and drivers that poll
+ * for the mouse's ACK without looking at KBD_STAT_MOUSE_OBF take it
+ * (INTERACTIVE UNIX 3.0 and 4.0: "Unable to open mouse device").
+ */
+static uint8_t kbd_ready(KBDState *s)
+{
+    uint8_t pending = kbd_pending(s);
+
+    if (s->reply_timer && timer_pending(s->reply_timer)) {
+        pending &= ~KBD_PENDING_KBD;
+    }
+    return pending;
+}
+
 /* update irq and KBD_STAT_[MOUSE_]OBF */
 static void kbd_update_irq(KBDState *s)
 {
-    uint8_t pending = kbd_pending(s);
+    uint8_t pending = kbd_ready(s);
 
     s->status &= ~(KBD_STAT_OBF | KBD_STAT_MOUSE_OBF);
     s->outport &= ~(KBD_OUT_OBF | KBD_OUT_MOUSE_OBF);
@@ -234,11 +252,8 @@ static void kbd_safe_update_irq(KBDState *s)
     if (s->throttle_timer && timer_pending(s->throttle_timer)) {
         return;
     }
-    /* the keyboard has not answered yet; the timer calls kbd_update_irq() */
-    if (s->reply_timer && timer_pending(s->reply_timer)) {
-        return;
-    }
-    if (kbd_pending(s)) {
+    /* kbd_ready() leaves out the keyboard's bytes until it has answered */
+    if (kbd_ready(s)) {
         kbd_update_irq(s);
     }
 }
@@ -271,9 +286,21 @@ static void kbd_throttle_timeout(void *opaque)
 {
     KBDState *s = opaque;
 
+    if (s->mouse_throttle) {
+        ps2_mouse_flush_motion(&s->ps2mouse);
+    }
     if (kbd_pending(s)) {
         kbd_update_irq(s);
     }
+}
+
+/*
+ * The keyboard has answered. Its bytes go out when the output buffer is
+ * empty: a mouse byte the host has not read yet stays in it.
+ */
+static void kbd_reply_timeout(void *opaque)
+{
+    kbd_safe_update_irq(opaque);
 }
 
 static uint64_t kbd_read_status(void *opaque, hwaddr addr,
@@ -462,6 +489,18 @@ static uint64_t kbd_read_data(void *opaque, hwaddr addr,
             }
             s->obdata = ps2_read_data(PS2_DEVICE(&s->ps2kbd));
         } else if (s->obsrc & KBD_OBSRC_MOUSE) {
+            /*
+             * A real mouse needs about a millisecond per byte on the serial
+             * line. Do not make the next byte (and its IRQ12) available the
+             * instant this one is read: guests whose mouse interrupt
+             * handler is not re-entrant (OPENSTEP's) take the next
+             * interrupt in the middle of the previous one and lose their
+             * place in the packet for good.
+             */
+            if (s->throttle_timer && s->mouse_throttle) {
+                timer_mod(s->throttle_timer,
+                          qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + 1000);
+            }
             s->obdata = ps2_read_data(PS2_DEVICE(&s->ps2mouse));
         } else if (s->obsrc & KBD_OBSRC_CTRL) {
             s->obdata = kbd_dequeue(s);
@@ -967,16 +1006,18 @@ static void i8042_realizefn(DeviceState *dev, Error **errp)
                           qdev_get_gpio_in_named(dev, "ps2-mouse-input-irq",
                                                  0));
 
-    if (isa_s->kbd_throttle && !isa_s->kbd.extended_state) {
-        warn_report(TYPE_I8042 ": can't enable kbd-throttle without"
-                    " extended-state, disabling kbd-throttle");
-    } else if (isa_s->kbd_throttle) {
+    if ((isa_s->kbd_throttle || isa_s->mouse_throttle) &&
+        !isa_s->kbd.extended_state) {
+        warn_report(TYPE_I8042 ": can't enable kbd-throttle/mouse-throttle"
+                    " without extended-state, disabling them");
+    } else if (isa_s->kbd_throttle || isa_s->mouse_throttle) {
         s->throttle_timer = timer_new_us(QEMU_CLOCK_VIRTUAL,
                                          kbd_throttle_timeout, s);
+        s->mouse_throttle = isa_s->mouse_throttle;
     }
     if (s->reply_us) {
         s->reply_timer = timer_new_us(QEMU_CLOCK_VIRTUAL,
-                                      kbd_throttle_timeout, s);
+                                      kbd_reply_timeout, s);
     }
 }
 
@@ -1022,6 +1063,7 @@ static const Property i8042_properties[] = {
     DEFINE_PROP_UINT32("kbd-reply-us", ISAKBDState, kbd.reply_us, 0),
     DEFINE_PROP_UINT8("reset-mode", ISAKBDState, kbd.reset_mode,
                       KBD_MODE_KBD_INT | KBD_MODE_MOUSE_INT),
+    DEFINE_PROP_BOOL("mouse-throttle", ISAKBDState, mouse_throttle, false),
     DEFINE_PROP_UINT8("kbd-irq", ISAKBDState, kbd_irq, 1),
     DEFINE_PROP_UINT8("mouse-irq", ISAKBDState, mouse_irq, 12),
 };
