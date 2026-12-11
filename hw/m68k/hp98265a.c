@@ -50,6 +50,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(HP98265AState, HP300_SCSI)
 
 #define SCTL_INT_ENABLE     0x01
 #define SCTL_DIAG_MODE      0x20
+#define SCTL_CONTROL_RESET  0x40
 #define SCTL_RESET_DISABLE  0x80
 
 #define SCMD_TERM_MODE      0x01
@@ -540,6 +541,23 @@ static void spc_select(HP98265AState *s)
               (int64_t)(((s->tc & ~0xff) + 15) * 2) * 125);
 }
 
+/*
+ * SCTL's control reset stops the command the SPC runs and empties the
+ * FIFO; the connection, the phase and TC stay. After a short data-in
+ * phase HP-UX writes SCMD back (a transfer, which meets the status
+ * phase), gives a control reset and goes on by hand without clearing
+ * INTS: the service request of the stopped transfer must go too, or
+ * HP-UX resets the bus when the target lets go.
+ */
+static void spc_control_reset(HP98265AState *s)
+{
+    s->xfer = false;
+    s->fifo_head = s->fifo_count = 0;
+    s->ssts &= ~(SSTS_SPC_BUSY | SSTS_XFER_IN_PROG);
+    s->ints &= ~INTS_SERVICE_REQ;
+    card_update_dma(s);
+}
+
 static void spc_reset(HP98265AState *s)
 {
     s->bdid = 0;
@@ -682,6 +700,16 @@ static uint8_t spc_read(HP98265AState *s, int reg)
         spc_step(s);
         return s->dreg;
     case SPC_TEMP:
+        /*
+         * While REQ is on in an input phase the target's byte is on the
+         * bus: drivers read it before they raise ACK (NetBSD's spc for
+         * status and messages, HP-UX's polled code after a bus reset).
+         */
+        if ((s->ssts & SSTS_INIT_CONNECTED) && !s->xfer &&
+            s->tstate == T_PHASE && s->t_ready && !s->ack &&
+            (s->t_phase & PSNS_IO)) {
+            s->temp = target_peek(s);
+        }
         return s->temp;
     case SPC_TCH:
         return s->tc >> 16;
@@ -702,6 +730,9 @@ static void spc_write(HP98265AState *s, int reg, uint8_t val)
         s->bdid = val & 7;
         break;
     case SPC_SCTL:
+        if (val & SCTL_CONTROL_RESET) {
+            spc_control_reset(s);
+        }
         s->sctl = val;
         card_update_irq(s);
         break;
