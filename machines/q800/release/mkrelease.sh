@@ -3,8 +3,9 @@
 # Pack a Quadra 800 kit: the disk, the PRAM and the ROM, run.sh, run.cmd, README.txt and
 # qemu-system-m68k for macOS, Linux and Windows.
 # aux311: A/UX 3.1.1 on the Quadra 800. VMDIR holds the disk root.img, the PRAM
-# pram-aux.img, the PRAM of the Portrait Display pram-portrait.img (for run-portrait.sh)
-# and Apple's ROM Quadra800.rom, as the user's VM folder does.
+# pram-aux.img, the PRAM of the Portrait Display pram-portrait.img (for run-portrait.sh),
+# the PRAM of the NuBus card pram-hires.img (for run-hires.sh) and Apple's ROM
+# Quadra800.rom.
 # machten23: Professional MachTen 2.3 on Mac OS 7.5.3. VMDIR holds the disk disk.img,
 # the PRAM pram.img and Quadra800.rom, as the user's VM folder does.
 # VMDIR is only read. The pack converts the disk to qcow2, which leaves out the zeroed
@@ -18,7 +19,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../../.." && pwd)
 os=$1 vm=$2 bin=$3
 case $os in
-aux311) disk=root.img pram=pram-aux.img extra=pram-portrait.img ;;
+aux311) disk=root.img pram=pram-aux.img extra="pram-portrait.img pram-hires.img" ;;
 machten23) disk=disk.img pram=pram.img extra= ;;
 *) echo "unknown OS: $os" >&2; exit 1 ;;
 esac
@@ -51,7 +52,7 @@ for f in $extra; do
 done
 cp "$here/../$os/run.sh" "$here/../$os/README.txt" "$r/"
 sed 's/$/\r/' "$here/../$os/run.cmd" > "$r/run.cmd"
-# a second screen, such as run-portrait.sh and run-portrait.cmd
+# other screens: run-portrait.sh, run-hires.sh and their .cmd
 for f in "$here/../$os"/run-*.sh; do
     [ -f "$f" ] || continue
     cp "$f" "$r/"
