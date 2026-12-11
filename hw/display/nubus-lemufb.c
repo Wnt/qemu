@@ -36,6 +36,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(NubusLemuFbState, NUBUS_LEMUFB)
 #define LFB_REGS_OFS    0x00F00000
 #define LFB_GAMMA_OFS   0x00F01000
 #define LFB_VRAM_MAX    LFB_REGS_OFS
+/*
+ * VRAM past the end of the screen. QuickDraw reads and writes back the long
+ * after the right edge of a row, also on the last row.
+ */
+#define LFB_VRAM_SPARE  (64 * KiB)
 #define LFB_NUM_DEPTHS  6
 
 #define LFB_ID          0x00
@@ -713,7 +718,8 @@ static void lfb_realize(DeviceState *dev, Error **errp)
     /* Depths whose screen fits the VRAM and QuickDraw's row limit */
     for (i = 0; i < LFB_NUM_DEPTHS; i++) {
         if (lfb_rowbytes(s, i) >= 0x4000 ||
-            (uint64_t)lfb_rowbytes(s, i) * s->height > LFB_VRAM_MAX) {
+            (uint64_t)lfb_rowbytes(s, i) * s->height + LFB_VRAM_SPARE >
+            LFB_VRAM_MAX) {
             break;
         }
     }
@@ -724,7 +730,7 @@ static void lfb_realize(DeviceState *dev, Error **errp)
         return;
     }
     s->vram_size = ROUND_UP(lfb_rowbytes(s, s->num_depths - 1) * s->height,
-                            64 * KiB);
+                            64 * KiB) + LFB_VRAM_SPARE;
     s->default_mode = LFB_VIDEO_SRSRC;
 
     lfb_parent_realize(dev, errp);
