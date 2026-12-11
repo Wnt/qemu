@@ -48,6 +48,21 @@ The disk holds three partitions:
   `83 C1 C1 01` for the Portrait Display with 256 grays (byte 72 is the
   depth, 0x80 to 0x83). Windows placed on the wide screen can open past the
   right edge of the Portrait screen: drag them in by the title bar.
+- `-M q800,builtin-video=off -device nubus-lemufb,width=W,height=H`: LEMU's
+  own NuBus video card in slot C (hw/display/nubus-lemufb.c), W and H 64 to
+  4096 (W a multiple of 8). It offers 1, 2, 4 and 8 bits with a colour table
+  and 16 and 32 bits direct, as far as its 15 MB of VRAM and QuickDraw's row
+  limit (16 KB) allow. builtin-video=off leaves the built-in video with no
+  monitor (it senses none), so the card is the only screen. Mac OS 7.5.3
+  and A/UX 3.1.1 run on it. The kit's run-hires.sh starts it at 1600x1200
+  with millions of colours.
+- The card keeps its depth in slot C's PRAM, bytes 94-96: `4C 46` (its
+  board id, 'LF') and the depth, 0x80 (1 bit) to 0x85 (32 bits). With no
+  monitor on the built-in video, bytes 72-75 are `00 A0 A0 07`.
+- With the built-in video on, the card is a second screen. Mac OS uses
+  both. A/UX draws windows on it but not the pointer: in Monitors, drag the
+  menu bar to the card, then Special > Logout, and A/UX runs on the card.
+  In A/UX a change in Monitors takes effect after Logout.
 
 ## Network
 
