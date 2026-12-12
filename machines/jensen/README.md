@@ -21,7 +21,7 @@ and OpenVMS AXP V1.5-1H1. Windows 2000 dropped the Jensen.
 |---|---|
 | `s3-928=on` | the S3 86C928 card instead of plain VGA |
 | `s3-vram-mb=4` | S3 video memory, 2 (default) or 4 MB; 1280x1024 with 65536 colours needs 4 |
-| `s3-romfile=fw/928-n9.bin` | the card's video BIOS (Number Nine) |
+| `s3-romfile=fw/9gxe-dec.bin` | the card's video BIOS: the first 32 KB of the DEC #9GXE EPROM (DEC part 30-41800-01, BIOS 1.15.15s). It has no 1280x1024 mode with 65536 colours, so NT 3.51 and 4.0 run 1280x1024 with 256 colours |
 | `rtc-ram-file=rtc.bin` | keeps the 66 bytes of battery-backed RAM in a file |
 | `keyboard-locked=on` | the front panel key lock |
 | `nt-idle=off` | let NT's idle loop spin; by default QEMU halts the CPU while NT is idle, so an idle VM uses about 2% of a host core |

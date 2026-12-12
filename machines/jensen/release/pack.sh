@@ -4,7 +4,7 @@
 # run.sh, run.cmd and README.txt from ../GUEST, the binaries from BINDIR
 # usage: pack.sh nt31|nt40|nt351|vms15 VMDIR BINDIR OUT.tar.lz
 #   VMDIR   holds GUEST.qcow2, feprom0.bin, feprom1.bin, rtc.bin,
-#           fw/jensen-v2.2.bin and, for NT, fw/928-n9.bin; it is only read
+#           fw/jensen-v2.2.bin and, for NT, fw/9gxe-dec.bin; it is only read
 #   BINDIR  the OUT folder of the build scripts
 set -e
 [ $# -eq 4 ] || { echo "usage: $0 nt31|nt40|nt351|vms15 VMDIR BINDIR OUT.tar.lz" >&2; exit 1; }
@@ -13,7 +13,7 @@ top=$(cd "$here/../../.." && pwd)
 g=$1 vm=$2 bin=$3
 [ -f "$here/../$g/run.sh" ] || { echo "$0: no guest $g in $here/.." >&2; exit 1; }
 fw=fw/jensen-v2.2.bin
-case $g in nt*) fw="$fw fw/928-n9.bin" ;; esac
+case $g in nt*) fw="$fw fw/9gxe-dec.bin" ;; esac
 for f in $g.qcow2 feprom0.bin feprom1.bin rtc.bin $fw; do
     [ -f "$vm/$f" ] || { echo "$0: no $vm/$f" >&2; exit 1; }
 done
