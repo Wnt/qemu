@@ -1411,6 +1411,9 @@ static void sun4m_hw_init(MachineState *machine)
         object_property_set_link(OBJECT(dev), "iommu", OBJECT(iommu),
                                  &error_abort);
         s = SYS_BUS_DEVICE(dev);
+        if (machine->audiodev) {
+            qdev_prop_set_string(dev, "audiodev", machine->audiodev);
+        }
         sysbus_realize_and_unref(s, &error_fatal);
         sysbus_mmio_map_overlap(s, 0, hwdef->dbri_base + 0x10000, -1000);
         sysbus_connect_irq(s, 0, qdev_get_gpio_in(sbus5_orgate, 1));
