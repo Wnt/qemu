@@ -1159,6 +1159,8 @@ static void jensen_class_init(ObjectClass *oc, const void *data)
         { "mc146818rtc", "pf-without-pie", "on" },
         { "mc146818rtc", "lost_tick_policy", "slew" },
         { "i8042", "selftest-reply-first", "on" },
+        /* The VL82C106's two UARTs are 16C450s, without FIFOs. */
+        { "serial", "fifo", "off" },
     };
     MachineClass *mc = MACHINE_CLASS(oc);
 
