@@ -27,6 +27,7 @@ OpenVMS AXP V1.5-1H1 and DEC OSF/1 V2.0. Windows 2000 dropped the Jensen.
 | `rtc-ram-file=rtc.bin` | keeps the 66 bytes of battery-backed RAM in a file |
 | `keyboard-locked=on` | the front panel key lock |
 | `nt-idle=off` | let NT's idle loop spin; by default QEMU halts the CPU while NT is idle, so an idle VM uses about 2% of a host core |
+| `osf-idle=off` | the same for DEC OSF/1's idle loop |
 | `board-id=off` | no system board EISA ID at port 0xc80; OpenVMS needs it off, else it reads slot 0's configuration and crashes (INVEXCEPTN) |
 
 ## Files

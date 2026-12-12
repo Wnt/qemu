@@ -312,6 +312,8 @@ struct ArchCPU {
 
     /* Halt in the Windows NT idle loop, set by the board (nt_idle.c) */
     bool nt_idle;
+    /* Halt in the DEC OSF/1 idle loop, set by the board (nt_idle.c) */
+    bool osf_idle;
     int64_t nt_idle_since;
     int64_t nt_idle_last;
 };

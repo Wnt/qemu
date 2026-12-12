@@ -83,6 +83,7 @@ struct JensenMachineState {
     bool keyboard_locked;
     bool board_id_on;
     bool nt_idle;
+    bool osf_idle;
     bool s3_928;
     bool qvision;
     uint32_t qvision_slot;
@@ -838,6 +839,7 @@ static void jensen_init(MachineState *machine)
     s->cpu = ALPHA_CPU(object_new(machine->cpu_type));
     qdev_connect_clock_in(DEVICE(s->cpu), "cpu-refclk", refclk);
     s->cpu->nt_idle = s->nt_idle;
+    s->cpu->osf_idle = s->osf_idle;
     qdev_realize_and_unref(DEVICE(s->cpu), NULL, &error_fatal);
     memory_region_add_subregion(get_system_memory(), 0, machine->ram);
 
@@ -1085,6 +1087,16 @@ static void jensen_set_nt_idle(Object *obj, bool value, Error **errp)
     JENSEN_MACHINE(obj)->nt_idle = value;
 }
 
+static bool jensen_get_osf_idle(Object *obj, Error **errp)
+{
+    return JENSEN_MACHINE(obj)->osf_idle;
+}
+
+static void jensen_set_osf_idle(Object *obj, bool value, Error **errp)
+{
+    JENSEN_MACHINE(obj)->osf_idle = value;
+}
+
 static bool jensen_get_qvision(Object *obj, Error **errp)
 {
     return JENSEN_MACHINE(obj)->qvision;
@@ -1179,6 +1191,7 @@ static void jensen_instance_init(Object *obj)
     JENSEN_MACHINE(obj)->s3_vram_mb = 2;
     JENSEN_MACHINE(obj)->qvision_slot = 1;
     JENSEN_MACHINE(obj)->nt_idle = true;
+    JENSEN_MACHINE(obj)->osf_idle = true;
     JENSEN_MACHINE(obj)->board_id_on = true;
 }
 
@@ -1259,6 +1272,11 @@ static void jensen_class_init(ObjectClass *oc, const void *data)
                                    jensen_set_nt_idle);
     object_class_property_set_description(oc, "nt-idle",
         "Halt the CPU in the Windows NT idle loop instead of spinning "
+        "(default: on)");
+    object_class_property_add_bool(oc, "osf-idle", jensen_get_osf_idle,
+                                   jensen_set_osf_idle);
+    object_class_property_set_description(oc, "osf-idle",
+        "Halt the CPU in the DEC OSF/1 idle loop instead of spinning "
         "(default: on)");
     object_class_property_add_str(oc, "rtc-ram-file", jensen_get_rtc_ram_file,
                                   jensen_set_rtc_ram_file);
