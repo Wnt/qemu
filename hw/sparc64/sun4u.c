@@ -41,6 +41,8 @@
 #include "hw/rtc/m48t59.h"
 #include "migration/vmstate.h"
 #include "hw/input/i8042.h"
+#include "chardev/char.h"
+#include "chardev/sunkbd.h"
 #include "hw/block/fdc.h"
 #include "net/net.h"
 #include "qemu/timer.h"
@@ -72,6 +74,8 @@
 #define FW_CFG_SPARC64_WIDTH (FW_CFG_ARCH_LOCAL + 0x00)
 #define FW_CFG_SPARC64_HEIGHT (FW_CFG_ARCH_LOCAL + 0x01)
 #define FW_CFG_SPARC64_DEPTH (FW_CFG_ARCH_LOCAL + 0x02)
+/* 1: a Sun keyboard and mouse on the ebus, see ebus_su_input() (LEMU) */
+#define FW_CFG_SPARC64_SUN_KEYBOARD (FW_CFG_ARCH_LOCAL + 0x03)
 
 #define IVEC_MAX             0x40
 
@@ -89,6 +93,7 @@ struct EbusState {
     qemu_irq *isa_irqs_in;
     qemu_irq isa_irqs_out[ISA_NUM_IRQS];
     uint64_t console_serial_base;
+    bool sun_keyboard;
     MemoryRegion bar0;
     MemoryRegion bar1;
 };
@@ -105,6 +110,7 @@ const char *fw_cfg_arch_key_name(uint16_t key)
         {FW_CFG_SPARC64_WIDTH, "width"},
         {FW_CFG_SPARC64_HEIGHT, "height"},
         {FW_CFG_SPARC64_DEPTH, "depth"},
+        {FW_CFG_SPARC64_SUN_KEYBOARD, "sun-keyboard"},
     };
 
     for (size_t i = 0; i < ARRAY_SIZE(fw_cfg_arch_wellknown_keys); i++) {
@@ -394,6 +400,30 @@ static void ebus_isa_irq_handler(void *opaque, int n, int level)
 }
 
 /* EBUS (Eight bit bus) bridge */
+/*
+ * sun-keyboard: a Sun type 5 keyboard and a Sun mouse on two 16550s of
+ * the ebus, "su" ports, as on an Ultra 5/10, instead of the PS/2 8042.
+ * Solaris takes them as its console keyboard and mouse: its su driver
+ * drives a port with a "keyboard" or "mouse" property, and Solaris 8 has
+ * no driver for the 8042. They take ttyc's and ttyd's ports, and the
+ * 8042's interrupts (the sabre's INOs 0x29 and 0x2a, those of the
+ * keyboard and the mouse on an Ultra 5/10). fw_cfg tells OpenBIOS.
+ */
+#define SUN4U_SU_KBD 2  /* ISA serial index: ttya and ttyb come first */
+
+static void ebus_su_input(ISABus *bus, int index, uint32_t iobase,
+                          uint32_t irq, const char *chr_type)
+{
+    ISADevice *isa = isa_new(TYPE_ISA_SERIAL);
+    Chardev *chr = qemu_chardev_new(NULL, chr_type, NULL, NULL, &error_fatal);
+
+    qdev_prop_set_uint32(DEVICE(isa), "index", index);
+    qdev_prop_set_uint32(DEVICE(isa), "iobase", iobase);
+    qdev_prop_set_uint32(DEVICE(isa), "irq", irq);
+    qdev_prop_set_chr(DEVICE(isa), "chardev", chr);
+    isa_realize_and_unref(isa, bus, &error_fatal);
+}
+
 static void ebus_realize(PCIDevice *pci_dev, Error **errp)
 {
     EbusState *s = EBUS(pci_dev);
@@ -423,13 +453,20 @@ static void ebus_realize(PCIDevice *pci_dev, Error **errp)
                        0, NULL, 115200, serial_hd(i), DEVICE_BIG_ENDIAN);
         i++;
     }
-    serial_hds_isa_init(s->isa_bus, i, MAX_ISA_SERIAL_PORTS);
+    serial_hds_isa_init(s->isa_bus, i,
+                        s->sun_keyboard ? SUN4U_SU_KBD : MAX_ISA_SERIAL_PORTS);
 
     /* Parallel ports */
     parallel_hds_isa_init(s->isa_bus, MAX_PARALLEL_PORTS);
 
     /* Keyboard */
-    isa_create_simple(s->isa_bus, TYPE_I8042);
+    if (s->sun_keyboard) {
+        ebus_su_input(s->isa_bus, SUN4U_SU_KBD, 0x3e8, 1, TYPE_CHARDEV_SUNKBD);
+        ebus_su_input(s->isa_bus, SUN4U_SU_KBD + 1, 0x2e8, 12,
+                      TYPE_CHARDEV_SUNMOUSE);
+    } else {
+        isa_create_simple(s->isa_bus, TYPE_I8042);
+    }
 
     /* Floppy */
     for (i = 0; i < MAX_FD; i++) {
@@ -472,6 +509,7 @@ static void ebus_realize(PCIDevice *pci_dev, Error **errp)
 static const Property ebus_properties[] = {
     DEFINE_PROP_UINT64("console-serial-base", EbusState,
                        console_serial_base, 0),
+    DEFINE_PROP_BOOL("sun-keyboard", EbusState, sun_keyboard, false),
 };
 
 static void ebus_class_init(ObjectClass *klass, const void *data)
@@ -642,6 +680,19 @@ static const TypeInfo ram_info = {
     .class_init    = ram_class_init,
 };
 
+/* A Sun keyboard and mouse instead of the 8042, see ebus_su_input() */
+static bool sun4u_sun_keyboard;
+
+static bool sun4u_get_sun_keyboard(Object *obj, Error **errp)
+{
+    return sun4u_sun_keyboard;
+}
+
+static void sun4u_set_sun_keyboard(Object *obj, bool value, Error **errp)
+{
+    sun4u_sun_keyboard = value;
+}
+
 /* Halt the CPU in the guest's idle loop, see target/sparc/sparc64_idle.c */
 static bool sun4u_idle_halt = true;
 
@@ -721,6 +772,7 @@ static void sun4uv_init(MemoryRegion *address_space_mem,
     ebus = pci_new_multifunction(PCI_DEVFN(1, 0), TYPE_EBUS);
     qdev_prop_set_uint64(DEVICE(ebus), "console-serial-base",
                          hwdef->console_serial_base);
+    qdev_prop_set_bit(DEVICE(ebus), "sun-keyboard", sun4u_sun_keyboard);
     pci_realize_and_unref(ebus, pci_busA, &error_fatal);
 
     /* Wire up "well-known" ISA IRQs to PBM legacy obio IRQs */
@@ -862,6 +914,7 @@ static void sun4uv_init(MemoryRegion *address_space_mem,
     fw_cfg_add_i16(fw_cfg, FW_CFG_SPARC64_WIDTH, graphic_width);
     fw_cfg_add_i16(fw_cfg, FW_CFG_SPARC64_HEIGHT, graphic_height);
     fw_cfg_add_i16(fw_cfg, FW_CFG_SPARC64_DEPTH, graphic_depth);
+    fw_cfg_add_i16(fw_cfg, FW_CFG_SPARC64_SUN_KEYBOARD, sun4u_sun_keyboard);
     fw_cfg_build_hwcap_list(fw_cfg, cpu);
 
     qemu_register_boot_set(fw_cfg_boot_set, fw_cfg);
@@ -986,6 +1039,13 @@ static void sun4u_class_init(ObjectClass *oc, const void *data)
         "Halt the CPU while a known guest kernel (NetBSD, OpenBSD, Solaris, "
         "illumos, Linux 3.2 and later) is idle, instead of spinning "
         "(default: on)");
+
+    object_class_property_add_bool(oc, "sun-keyboard", sun4u_get_sun_keyboard,
+                                   sun4u_set_sun_keyboard);
+    object_class_property_set_description(oc, "sun-keyboard",
+        "A Sun type 5 keyboard and a Sun mouse on two serial ports of the "
+        "ebus, as on an Ultra 5/10, instead of the PS/2 8042: the console "
+        "keyboard of Solaris (default: off)");
 }
 
 static const TypeInfo sun4u_type = {
