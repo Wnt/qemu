@@ -9,12 +9,13 @@ With it, an AI agent can work a VM like a person at the keyboard:
 - change CDs and floppies, and copy files in and out on them
 - power the VM on and off, and take snapshots
 
-It works on macOS and Linux.
+It works on macOS, Linux and Windows (Windows 10 1803 or later).
 
 ## How it works
 
 - **Every LEMU VM offers MCP.** It is on by default (`-mcp on`). The VM
   opens a socket in `/tmp/lemu-$UID/`, a folder only your user can open.
+  On Windows the folder is `%LOCALAPPDATA%\lemu`.
 - **`lemu-mcp` is the bridge.** It is the one MCP server your agent starts.
   It finds all running VMs and passes each tool call to the VM you name.
 - **VMs can come and go.** `lemu-mcp` keeps running.
@@ -30,9 +31,11 @@ It works on macOS and Linux.
    - Claude Code:
      `claude mcp add lemu -s user -- /path/to/qemu-system-ppc -mcp-bridge`
      or `claude mcp add lemu -s user -- /path/to/build/tools/lemu-mcp/lemu-mcp`
+   - Claude Code on Windows:
+     `claude mcp add lemu -s user -- C:\path\to\qemu-system-ppc.exe -mcp-bridge`
    - Other MCP clients: add a stdio server with that command.
-3. Start a VM from a shell, for example a kit's `./run.sh`. Add
-   `-name myvm` to give it a short name.
+3. Start a VM from a shell, for example a kit's `./run.sh` (`run.cmd` on
+   Windows). Add `-name myvm` to give it a short name.
 4. In the agent: run `vm-list`, then `vm-info` and `screenshot`.
 
 **Headless works.** Start the VM with `-display none` and the agent still
@@ -446,7 +449,8 @@ paused VM records nothing. Two options leave the waiting out:
 
 - **A VM is missing from `vm-list`.** It was started with `-mcp off` or
   under `-qtest`, or by another user. Each VM writes
-  `/tmp/lemu-$UID/<pid>.json`; check that the file is there.
+  `/tmp/lemu-$UID/<pid>.json` (`%LOCALAPPDATA%\lemu\<pid>.json` on
+  Windows); check that the file is there.
 - **A new tool is missing.** The agent gets its tool list once, when it
   starts `lemu-mcp`: the tools that `lemu-mcp` was built with, plus any
   other tools of the first VM it finds. After you rebuild, start a new
@@ -454,7 +458,8 @@ paused VM records nothing. Two options leave the waiting out:
   and options with an error until you restart it.
 - **Your own socket.** `-mcp unix:vm.mcp,server=on,wait=off` gives a VM its
   own socket instead of the default one. `lemu-mcp` still finds it. On
-  macOS, Unix socket paths must stay under about 104 bytes.
+  macOS, Unix socket paths must stay under about 104 bytes, and on
+  Windows under 108.
 - **"Another one may have it".** A VM takes one MCP client at a time:
   the first `lemu-mcp` that uses it, or a script on its socket. Others
   wait, and their calls fail after 5 s, with the call not run.
