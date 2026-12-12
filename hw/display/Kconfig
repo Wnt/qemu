@@ -163,6 +163,10 @@ config ATI_VGA
     select BITBANG_I2C
     select DDC
 
+config ATI_RAGE_PRO
+    bool
+    depends on PCI
+
 config S3_VGA
     bool
     default y if PCI_DEVICES

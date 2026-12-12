@@ -740,6 +740,15 @@ static void sun4uv_init(MemoryRegion *address_space_mem,
         pci_create_simple(pci_busA, PCI_DEVFN(2, 0), "VGA");
         vga_interface_created = true;
         break;
+    case VGA_ATI:
+        /*
+         * -vga ati: the Ultra 5/10's own graphics, an ATI Rage Pro at the
+         * place it has there (/pci@1f,0/pci@1,1/SUNW,m64B@2). Its FCode
+         * comes in its expansion ROM.
+         */
+        pci_create_simple(pci_busA, PCI_DEVFN(2, 0), "ati-rage-pro");
+        vga_interface_created = true;
+        break;
     case VGA_NONE:
         break;
     default:
