@@ -222,6 +222,63 @@ GString *mcp_unescape(const char *text)
     return s;
 }
 
+#ifdef _WIN32
+
+/*
+ * Not %TEMP%: an MSYS2 shell points that at its own /tmp, and a VM
+ * started there would hide from a bridge started elsewhere.  Like
+ * every folder in the profile, only the user (and the administrators)
+ * may open it.
+ */
+char *mcp_registry_dir(void)
+{
+    const char *base = g_getenv("LOCALAPPDATA");
+
+    if (!base || !*base) {
+        base = g_get_user_cache_dir();
+    }
+    return g_build_filename(base, "lemu", NULL);
+}
+
+bool mcp_pid_exists(int64_t pid)
+{
+    HANDLE h;
+    DWORD code;
+    bool alive;
+
+    if (pid <= 0 || pid > UINT32_MAX) {
+        return false;
+    }
+    h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) {
+        /* another user's process: it exists */
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    /* a process that ended stays openable while a handle to it is open */
+    alive = !GetExitCodeProcess(h, &code) || code == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+}
+
+#else
+
+char *mcp_registry_dir(void)
+{
+    /* QEMU uses /tmp itself, not $TMPDIR */
+    return g_strdup_printf("/tmp/lemu-%u", (unsigned)getuid());
+}
+
+bool mcp_pid_exists(int64_t pid)
+{
+    if (pid <= 0 || pid > INT_MAX) {
+        return false;
+    }
+    /* signal 0 only checks that the process exists */
+    return kill(pid, 0) == 0 || errno != ESRCH;
+}
+
+#endif
+
 const char *mcp_meta_protocol(QDict *params)
 {
     QDict *meta = params ? qdict_get_qdict(params, "_meta") : NULL;

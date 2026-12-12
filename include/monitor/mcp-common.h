@@ -52,10 +52,19 @@ const char *mcp_meta_protocol(QDict *params);
 GString *mcp_unescape(const char *text);
 
 /*
+ * The folder where VMs register, for VMs and the bridge alike:
+ * /tmp/lemu-$UID, or %LOCALAPPDATA%\lemu on Windows.  Free it.
+ */
+char *mcp_registry_dir(void);
+
+/* Whether process @pid exists (on POSIX it may be a zombie) */
+bool mcp_pid_exists(int64_t pid);
+
+/*
  * The lemu-mcp bridge: an MCP server on stdin and stdout for all running
  * VMs.  It is its own program, and every system emulator also runs it
  * when its first option is -mcp-bridge, so the kits need no extra file.
- * @cmd is how to start the bridge, for the usage text.  Not on Windows.
+ * @cmd is how to start the bridge, for the usage text.
  */
 int lemu_mcp_main(int argc, char **argv, const char *cmd);
 

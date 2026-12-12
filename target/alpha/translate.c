@@ -4034,6 +4034,69 @@ static void gen_nt_idle(DisasContext *s, CPUAlphaState *env, vaddr pc,
     gen_helper_nt_idle(tcg_env, tcg_constant_i32(dpc), tcg_constant_i32(insn),
                        tcg_constant_i32(list));
 }
+
+/*
+ * DEC OSF/1 spins in idle_thread() too: it calls a hook while a flag is
+ * set, then checks the next thread, two run queue counts and a context
+ * switch flag. The masks skip the registers and branch offsets;
+ * gen_osf_idle() checks that each branch tests the word just loaded.
+ */
+#define OSF_IDLE_HOOK       0xa0000000      /* ldl ra,0(rb) */
+#define OSF_IDLE_HOOK_MASK  0xfc00ffff
+static const uint32_t osf20_idle_loop[][2] = {
+    { 0xa0000000, 0xfc00ffff },     /* loop: ldl t6,0(s5)   hook flag */
+    { 0xe4000001, 0xfc1fffff },     /* beq   t6,1f */
+    { 0xd3400000, 0xffe00000 },     /* bsr   ra,hook */
+    { 0xa4000000, 0xfc00ffff },     /* 1: ldq t7,0(s2)      next thread */
+    { 0xf4000000, 0xfc000000 },     /* bne   t7,out */
+    { 0xa0000000, 0xfc00ffff },     /* ldl   t8,0(s4)       run queue */
+    { 0xf4000000, 0xfc000000 },     /* bne   t8,out */
+    { 0xa0000000, 0xfc00ffff },     /* ldl   t9,0(s0)       run queue */
+    { 0xf4000000, 0xfc000000 },     /* bne   t9,out */
+    { 0xa0000000, 0xfc00ffff },     /* ldl   t10,0(s3)      csw needed */
+    { 0xe4000000, 0xfc000000 },     /* beq   t10,loop */
+};
+
+/* The loads in osf20_idle_loop, each followed by its branch */
+static const int osf_idle_loads[] = { 0, 3, 5, 7, 9 };
+
+/* At the head of the OSF/1 idle loop, let helper_osf_idle() halt */
+static void gen_osf_idle(DisasContext *s, CPUAlphaState *env, vaddr pc)
+{
+    uint32_t w[ARRAY_SIZE(osf20_idle_loop)];
+    vaddr out = pc + 4 * ARRAY_SIZE(osf20_idle_loop);
+    int i;
+
+    if (tb_page_addr0(s->base.tb) == -1 ||
+        !nt_idle_match(s, env, pc, osf20_idle_loop,
+                       ARRAY_SIZE(osf20_idle_loop))) {
+        return;
+    }
+    for (i = 0; i < ARRAY_SIZE(w); i++) {
+        w[i] = translator_ldl_end(env, &s->base, pc + 4 * i, MO_LE);
+    }
+    /* Each branch tests the word just loaded; the bne's leave to out */
+    for (i = 0; i < ARRAY_SIZE(osf_idle_loads); i++) {
+        int ld = osf_idle_loads[i];
+
+        if (extract32(w[ld], 21, 5) != extract32(w[ld + 1], 21, 5)) {
+            return;
+        }
+        if (ld >= 3 && ld < 9 &&
+            nt_idle_target(s, env, pc + 4 * (ld + 1)) != out) {
+            return;
+        }
+    }
+    if (nt_idle_target(s, env, pc + 40) != pc) {
+        return;
+    }
+    if (tb_cflags(s->base.tb) & CF_USE_ICOUNT) {
+        translator_io_start(&s->base);
+    }
+    gen_helper_osf_idle(tcg_env, tcg_constant_i32(w[0]),
+                        tcg_constant_i32(w[3]), tcg_constant_i32(w[5]),
+                        tcg_constant_i32(w[7]), tcg_constant_i32(w[9]));
+}
 #endif
 
 static void alpha_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
@@ -4061,6 +4124,9 @@ static void alpha_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     dc->nt_idle = cpu->nt_idle && !dc->pal_mode &&
                   dc->normal_mmu_idx == AlphaMMUIdx_Kernel &&
                   !(tb_cflags(dc->base.tb) & CF_SINGLE_STEP);
+    dc->osf_idle = cpu->osf_idle && !dc->pal_mode &&
+                   dc->normal_mmu_idx == AlphaMMUIdx_Kernel &&
+                   !(tb_cflags(dc->base.tb) & CF_SINGLE_STEP);
 
     /* Bound the number of insns to execute to those left on the page.  */
     bound = -(dc->base.pc_first | TARGET_PAGE_MASK) / 4;
@@ -4100,6 +4166,10 @@ static void alpha_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
 #ifndef CONFIG_USER_ONLY
     if (s->nt_idle && (insn == NT_IDLE_DI || insn == NT_IDLE_NEXT)) {
         gen_nt_idle(s, env, pc, insn);
+    }
+    if (s->osf_idle && (insn & OSF_IDLE_HOOK_MASK) == OSF_IDLE_HOOK &&
+        pc == s->base.pc_first) {
+        gen_osf_idle(s, env, pc);
     }
 #endif
 

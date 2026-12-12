@@ -5127,7 +5127,8 @@ SRST
     look at the screen and drive the keyboard and mouse.  By default
     lemu opens ``/tmp/lemu-$UID/<pid>.sock`` and describes the VM in
     ``/tmp/lemu-$UID/<pid>.json``; the directory is only open to the
-    user.  ``-mcp off`` turns this off.  ``-mcp dev`` uses the given
+    user.  On Windows the directory is ``%LOCALAPPDATA%\lemu``.
+    ``-mcp off`` turns this off.  ``-mcp dev`` uses the given
     character device instead of the default socket, for example::
 
         -mcp unix:vm.mcp,server=on,wait=off
@@ -5137,7 +5138,7 @@ SRST
 ``-mcp-bridge``
     As the first option, this runs the ``lemu-mcp`` bridge instead of a
     VM: one MCP server on stdin and stdout for all running VMs, the
-    program an agent starts.  Not on Windows.
+    program an agent starts.
 ERST
 
 DEF("mon", HAS_ARG, QEMU_OPTION_mon, \

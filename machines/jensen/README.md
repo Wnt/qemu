@@ -5,7 +5,7 @@ interrupt and DMA controller, an Adaptec AHA-1742 SCSI adapter, an
 S3 86C928 video card with a Bt485 RAMDAC and, if you add it, a DEC DE422
 network card. It runs the DEC V2.2 firmware
 (ARC 4.31 and the SRM console), Windows NT 3.1, 3.51 and 4.0 for Alpha,
-and OpenVMS AXP V1.5-1H1. Windows 2000 dropped the Jensen.
+OpenVMS AXP V1.5-1H1 and DEC OSF/1 V2.0. Windows 2000 dropped the Jensen.
 
 | Folder | What |
 |---|---|
@@ -20,11 +20,14 @@ and OpenVMS AXP V1.5-1H1. Windows 2000 dropped the Jensen.
 | Option | What it does |
 |---|---|
 | `s3-928=on` | the S3 86C928 card instead of plain VGA |
+| `qvision=on` | the Compaq QVision 1024/E card instead (see below); not with `s3-928` |
+| `qvision-slot=1` | the QVision's EISA slot, 1 (default) to 6 |
 | `s3-vram-mb=4` | S3 video memory, 2 (default) or 4 MB; 1280x1024 with 65536 colours needs 4 |
-| `s3-romfile=fw/928-n9.bin` | the card's video BIOS (Number Nine) |
+| `s3-romfile=fw/9gxe-dec.bin` | the card's video BIOS: the first 32 KB of the DEC #9GXE EPROM (DEC part 30-41800-01, BIOS 1.15.15s). It has no 1280x1024 mode with 65536 colours, so NT 3.51 and 4.0 run 1280x1024 with 256 colours |
 | `rtc-ram-file=rtc.bin` | keeps the 66 bytes of battery-backed RAM in a file |
 | `keyboard-locked=on` | the front panel key lock |
 | `nt-idle=off` | let NT's idle loop spin; by default QEMU halts the CPU while NT is idle, so an idle VM uses about 2% of a host core |
+| `osf-idle=off` | the same for DEC OSF/1's idle loop |
 | `board-id=off` | no system board EISA ID at port 0xc80; OpenVMS needs it off, else it reads slot 0's configuration and crashes (INVEXCEPTN) |
 
 ## Files
@@ -94,3 +97,36 @@ ECU floppy `ecu18nt.img` (ECU V1.8) has its file, `!DEC4220.CFG`:
    (IRQ 5, memory D0000, 64 KB), then save and exit.
 
 The configuration is kept in feprom1.
+
+## Graphics: QVision 1024/E
+
+`-M jensen,qvision=on` puts a Compaq QVision 1024/E (EISA ID CPQ3011,
+Triton ASIC, 1 MB) in EISA slot 1: a VGA with a 1024x768 mode at 8 bits
+per pixel, a linear frame buffer, a BitBLT and line engine and a Bt484
+RAMDAC with a hardware cursor. It is the only card that DEC OSF/1 V2.0
+and V3.0 drive on the Jensen, at 1024x768 only. The firmware runs the
+plain VGA BIOS (`vgabios.bin`) for it: the Cirrus BIOS sets no mode on
+a chip that is not a Cirrus, and the ECU then hangs with the screen
+unchanged.
+
+The EISA configuration must list the card. The ECU floppy has its file,
+`ACPQ3011.CFG`: in `runecu` the ECU finds "COMPAQ QVision 1024/E Video
+Controller for Alpha AXP" in slot 1. Set its video interrupt to
+Disabled and keep the frame buffer at 4M. After the save the firmware
+asks for a power cycle: quit QEMU and start it again.
+
+## DEC OSF/1
+
+DEC OSF/1 V2.0 installs from its CD and boots from the SRM console
+(`b dka0`). It needs:
+
+- On the CD: the same RRD42 options as OpenVMS (above), but without
+  `quirk_mode_page_rw_error_vms`.
+- A disk of 2 GB or more for the default layout (on 1 GB /usr does
+  not fit).
+- `qvision=on` and the QVision in the EISA configuration, for X. The
+  kernel needs `controller vga0 at * slot ? vector vgaintr`,
+  `pseudo-device ws` and `pseudo-device xcons` in its configuration.
+- The serial ports are 16450s: the machine turns off the FIFO of the
+  serial device, else OSF/1's serial console is garbled.
+- Its network card is the DE422 (`ln0`).

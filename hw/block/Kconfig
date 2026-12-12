@@ -46,3 +46,6 @@ config UPD72065
 
 config HD63463
     bool
+
+config SUN4V_VDISK
+    bool
