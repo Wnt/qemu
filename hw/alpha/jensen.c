@@ -84,6 +84,8 @@ struct JensenMachineState {
     bool board_id_on;
     bool nt_idle;
     bool s3_928;
+    bool qvision;
+    uint32_t qvision_slot;
     uint32_t s3_vram_mb;
     char *s3_romfile;
     PFlashCFI01 *flash[2];
@@ -930,8 +932,16 @@ static void jensen_init(MachineState *machine)
         error_report("s3-romfile requires s3-928=on");
         exit(EXIT_FAILURE);
     }
+    if (s->qvision && s->s3_928) {
+        error_report("qvision and s3-928 are both VGA cards: choose one");
+        exit(EXIT_FAILURE);
+    }
     if (machine->enable_graphics) {
-        if (s->s3_928) {
+        if (s->qvision) {
+            vga = isa_new("jensen-qvision");
+            qdev_prop_set_uint32(DEVICE(vga), "slot", s->qvision_slot);
+            isa_realize_and_unref(vga, bus, &error_fatal);
+        } else if (s->s3_928) {
             vga = isa_new("jensen-s3-928");
             qdev_prop_set_uint32(DEVICE(vga), "vram-size-mb", s->s3_vram_mb);
             isa_realize_and_unref(vga, bus, &error_fatal);
@@ -940,7 +950,8 @@ static void jensen_init(MachineState *machine)
         }
     }
     if (vga) {
-        const char *vga_bios = !s->s3_928 && vga_interface_type == VGA_CIRRUS ?
+        const char *vga_bios = !s->s3_928 && !s->qvision &&
+                               vga_interface_type == VGA_CIRRUS ?
                                "vgabios-cirrus.bin" : "vgabios.bin";
 
         if (s->s3_928 && s->s3_romfile) {
@@ -1074,6 +1085,39 @@ static void jensen_set_nt_idle(Object *obj, bool value, Error **errp)
     JENSEN_MACHINE(obj)->nt_idle = value;
 }
 
+static bool jensen_get_qvision(Object *obj, Error **errp)
+{
+    return JENSEN_MACHINE(obj)->qvision;
+}
+
+static void jensen_set_qvision(Object *obj, bool value, Error **errp)
+{
+    JENSEN_MACHINE(obj)->qvision = value;
+}
+
+static void jensen_get_qvision_slot(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
+{
+    uint32_t value = JENSEN_MACHINE(obj)->qvision_slot;
+
+    visit_type_uint32(v, name, &value, errp);
+}
+
+static void jensen_set_qvision_slot(Object *obj, Visitor *v, const char *name,
+                                    void *opaque, Error **errp)
+{
+    uint32_t value;
+
+    if (!visit_type_uint32(v, name, &value, errp)) {
+        return;
+    }
+    if (value < 1 || value > 6) {
+        error_setg(errp, "qvision-slot must be 1..6");
+        return;
+    }
+    JENSEN_MACHINE(obj)->qvision_slot = value;
+}
+
 static bool jensen_get_s3_928(Object *obj, Error **errp)
 {
     return JENSEN_MACHINE(obj)->s3_928;
@@ -1133,6 +1177,7 @@ static void jensen_set_s3_romfile(Object *obj, const char *value, Error **errp)
 static void jensen_instance_init(Object *obj)
 {
     JENSEN_MACHINE(obj)->s3_vram_mb = 2;
+    JENSEN_MACHINE(obj)->qvision_slot = 1;
     JENSEN_MACHINE(obj)->nt_idle = true;
     JENSEN_MACHINE(obj)->board_id_on = true;
 }
@@ -1177,6 +1222,15 @@ static void jensen_class_init(ObjectClass *oc, const void *data)
     mc->no_floppy = false;
     mc->no_parallel = true;
     mc->lost_tick_slew = true;
+    object_class_property_add_bool(oc, "qvision", jensen_get_qvision,
+                                   jensen_set_qvision);
+    object_class_property_set_description(oc, "qvision",
+        "Compaq QVision 1024/E EISA graphics, 1024x768x8 (default: off)");
+    object_class_property_add(oc, "qvision-slot", "uint32", &uint32_type_info,
+                              jensen_get_qvision_slot, jensen_set_qvision_slot,
+                              NULL, NULL);
+    object_class_property_set_description(oc, "qvision-slot",
+        "EISA slot of the QVision: 1 (default) to 6");
     object_class_property_add_bool(oc, "s3-928", jensen_get_s3_928,
                                    jensen_set_s3_928);
     object_class_property_set_description(oc, "s3-928",
