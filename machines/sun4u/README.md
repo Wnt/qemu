@@ -67,10 +67,11 @@ too big!`).
   Ultra 5/10 has it: `/pci@1f,0/pci@1,1/SUNW,m64B@2`. Its expansion ROM
   holds FCode ([m64](m64/README.md)); OpenBIOS patch 0046 runs it, so the
   OpenBIOS console shows on the card at 1152x900.
-- Solaris 8 and 9 have the `m64` driver (`SUNWm64`, `SUNWm64x`,
-  `SUNWm64xr`, `SUNWm64cf`, `SUNWm64w`), but install it only when the card
-  is there. On a disk installed without it, add them from the install DVD
-  with `pkgadd`, then `touch /reconfigure` and reboot:
+- Solaris 7 11/99, 8 and 9 have the `m64` driver (`SUNWm64`, `SUNWm64x`,
+  `SUNWm64xr`, `SUNWm64cf`, `SUNWm64w`). Solaris 7 installs it always,
+  Solaris 8 and 9 only when the card is there. On a disk installed
+  without it, add them from the install DVD with `pkgadd`, then
+  `touch /reconfigure` and reboot:
   `m64#0: 1152x900, 4M mappable` and `/dev/fbs/m640`.
 - Keyboard and mouse: `-M sun4u,sun-keyboard=on` puts a Sun type 5
   keyboard and a Sun mouse on two 16550 `su` ports of the ebus, as on an
@@ -78,12 +79,12 @@ too big!`).
   0047). Solaris takes them as its console keyboard and mouse, and Xsun
   uses them. Leave out USB mice then: a USB mouse takes the host's mouse.
 - Console: with `-vga ati` and `sun-keyboard=on` it is on the card: the
-  `ok` prompt, the boot messages, the console login, then CDE. Solaris 7
-  gets it too, without the m64 driver. Without `sun-keyboard`, keep the
-  console on ttya (`-prom-env input-device=ttya -prom-env
-  output-device=ttya`): Solaris 8 looks for the console keyboard on the
-  8042, has no driver for it (`consconfig_util_openvp failed: err 6`), and
-  panics when a USB keyboard attaches later.
+  `ok` prompt, the boot messages, the console login, then CDE. Without
+  `sun-keyboard`, keep the console on ttya (`-prom-env
+  input-device=ttya -prom-env output-device=ttya`): Solaris 8 looks for
+  the console keyboard on the 8042, has no driver for it
+  (`consconfig_util_openvp failed: err 6`), and panics when a USB keyboard
+  attaches later.
 - USB instead, with the console on ttya:
   `-device pci-ohci,id=usb -device usb-kbd,bus=usb.0 -device usb-mouse,bus=usb.0`.
   Solaris attaches USB devices only on a reconfigure boot, so a boot
@@ -99,6 +100,6 @@ too big!`).
   when `prtconf` shows a `usb` node, makes `/dev/fb` and copies an
   `Xservers.m64` to `Xservers`; otherwise it removes both, and dtlogin
   stays off as without the card.
-- Tested: Solaris 8 2/04 and Solaris 9 9/05 HW to the CDE desktop, 8 bit,
-  1152x900, with the Sun keyboard and mouse and with USB ones. Solaris 7
-  11/99: the console on the card with the Sun keyboard.
+- Tested: Solaris 7 11/99, 8 2/04 and 9 9/05 HW to the CDE desktop, 8 bit,
+  1152x900, with the console on the card and the Sun keyboard and mouse;
+  Solaris 8 and 9 also with USB ones.
