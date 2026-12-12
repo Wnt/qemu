@@ -1008,13 +1008,13 @@ static bool coroutine_fn pointer_co_await_tick(QemuPointer *p,
 }
 
 /*
- * Push the pointer into the bottom-right corner until the card's cursor
- * stays put, so a guest that scales mouse motion down gets there too.
- * @cs is where the cursor ends.
+ * Push the pointer into the bottom-right corner (@dir 1) or the top-left
+ * one (@dir -1) until the card's cursor stays put, so a guest that scales
+ * mouse motion down gets there too.  @cs is where the cursor ends.
  */
 static bool coroutine_fn pointer_co_corner_cursor(QemuPointer *p,
                                                   QemuInputCtx *ctx,
-                                                  int w, int h,
+                                                  int w, int h, int dir,
                                                   const QemuPointerOpts *o,
                                                   QemuCursorState *cs,
                                                   Error **errp)
@@ -1026,7 +1026,7 @@ static bool coroutine_fn pointer_co_corner_cursor(QemuPointer *p,
         QemuInputBatch *b = qemu_input_batch_new(p->con);
         QemuCursorState old = *cs;
 
-        pointer_add_homing(b, w, h, 1, 1.0, o->step_delay_ms);
+        pointer_add_homing(b, w, h, dir, 1.0, o->step_delay_ms);
         if (!qemu_input_co_run(ctx, b, errp)) {
             return false;
         }
@@ -1041,20 +1041,10 @@ static bool coroutine_fn pointer_co_corner_cursor(QemuPointer *p,
     return true;
 }
 
-/*
- * Learn the hotspot of the cursor image in the bottom-right corner:
- * guests clamp the hotspot to the last pixel, so there it shows how far
- * the hotspot is from the image's corner.
- */
-static bool coroutine_fn pointer_co_home_hot(QemuPointer *p, QemuInputCtx *ctx,
-                                             int w, int h,
-                                             const QemuPointerOpts *o,
-                                             QemuCursorState *cs,
-                                             PointerHot *hot, Error **errp)
+/* The hotspot of @cs, seen in the bottom-right corner of a @w x @h screen */
+static void pointer_corner_hot(const QemuCursorState *cs, int w, int h,
+                               PointerHot *hot)
 {
-    if (!pointer_co_corner_cursor(p, ctx, w, h, o, cs, errp)) {
-        return false;
-    }
     hot->shape = cs->shape;
     hot->x = (w - 1) - cs->x;
     hot->y = (h - 1) - cs->y;
@@ -1062,7 +1052,57 @@ static bool coroutine_fn pointer_co_home_hot(QemuPointer *p, QemuInputCtx *ctx,
         hot->y < 0 || hot->y >= MAX(cs->h, 1)) {
         hot->x = hot->y = 0;
     }
-    pointer_hot_set(p, hot, "bottom-right corner");
+}
+
+/*
+ * Learn the hotspot of the cursor image in the bottom-right corner:
+ * guests clamp the hotspot to the last pixel, so there it shows how far
+ * the hotspot is from the image's corner.
+ *
+ * A guest that keeps the whole image on the screen (Solaris's m64
+ * driver at the bottom) leaves the image's last row or column on the
+ * edge, whatever the hotspot: there the corner shows nothing.  Then the
+ * top-left corner does, if the guest lets the image go past the screen
+ * there by the hotspot, as cards with an offset into the image do; else
+ * the hotspot is taken as 0 on that axis.  If the top-left corner has
+ * another image, only that image's hotspot is learnt, and the pointer
+ * stays there: the closed loop measures the other image on the way.
+ */
+static bool coroutine_fn pointer_co_home_hot(QemuPointer *p, QemuInputCtx *ctx,
+                                             int w, int h,
+                                             const QemuPointerOpts *o,
+                                             QemuCursorState *cs,
+                                             PointerHot *hot, Error **errp)
+{
+    QemuCursorState tl;
+    bool edge_x, edge_y;
+
+    if (!pointer_co_corner_cursor(p, ctx, w, h, 1, o, cs, errp)) {
+        return false;
+    }
+    pointer_corner_hot(cs, w, h, hot);
+    edge_x = cs->w > 1 && cs->x + cs->w == w;
+    edge_y = cs->h > 1 && cs->y + cs->h == h;
+    if (!edge_x && !edge_y) {
+        pointer_hot_set(p, hot, "bottom-right corner");
+        return true;
+    }
+
+    if (!pointer_co_corner_cursor(p, ctx, w, h, -1, o, &tl, errp)) {
+        return false;
+    }
+    if (tl.shape != cs->shape) {
+        hot->shape = tl.shape;
+        edge_x = edge_y = true;
+    }
+    if (edge_x) {
+        hot->x = tl.x < 0 && -tl.x < MAX(tl.w, 1) ? -tl.x : 0;
+    }
+    if (edge_y) {
+        hot->y = tl.y < 0 && -tl.y < MAX(tl.h, 1) ? -tl.y : 0;
+    }
+    *cs = tl;
+    pointer_hot_set(p, hot, "top-left corner");
     return true;
 }
 

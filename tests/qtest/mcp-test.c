@@ -413,6 +413,8 @@ typedef struct FakeGuest {
     bool caret;                 /* it blinks with every mouse packet */
     bool caret_on;
     bool hw;                    /* an ATI card's hardware cursor instead */
+    bool clamp;                 /* hw: keep the image on the screen's bottom */
+    bool one_image;             /* hw: the arrow everywhere */
     QPCIBar mmio;
     uint32_t img;               /* hw: the cursor image shown */
     double fx, fy;              /* the hotspot */
@@ -453,7 +455,9 @@ static void fake_hw_cursor(FakeGuest *g)
     int x = px - 2, y = py - 1;
     int xoff, yoff;
 
-    if (px >= BORDER_X && px < BORDER_X + BORDER_W) {
+    if (g->one_image) {
+        /* the arrow */
+    } else if (px >= BORDER_X && px < BORDER_X + BORDER_W) {
         img = ATI_IMG_RESIZE;
         x = px - 10;
         y = py - 6;
@@ -465,6 +469,9 @@ static void fake_hw_cursor(FakeGuest *g)
         img = ATI_IMG_TEXT;
         x = px - 17;
         y = py - 16;
+    }
+    if (g->clamp) {
+        y = MIN(y, SCR_H - 64);
     }
     xoff = MAX(0, -x);
     yoff = MAX(0, -y);
@@ -809,6 +816,36 @@ static void test_pointer_hw_cursor(void)
     fake_move(&g, 636, 100, 0, NULL);
     fake_move(&g, 400, 120, 0, NULL);
     fake_move(&g, 634, 60, 0, NULL);
+    screen_free(&g.s);
+}
+
+/*
+ * A guest that keeps the whole cursor image on the screen at the bottom,
+ * as Solaris's m64 driver does: in the bottom-right corner the image's
+ * last row is on the edge, whatever the hotspot, so homing must measure
+ * the hotspot in the top-left corner.  First with one image everywhere,
+ * then with the text cursor in the bottom-right corner and the arrow in
+ * the top-left one.  Targets stay above the rows where the image stops.
+ */
+static void test_pointer_hw_cursor_clamped(void)
+{
+    FakeGuest g;
+
+    fake_init_hw(&g, 1, 4);
+    g.clamp = g.one_image = true;
+    fake_move(&g, 100, 300, 0, "homed first");
+    fake_move(&g, 500, 200, 0, NULL);
+    fake_move(&g, 20, 10, 0, NULL);
+    fake_move(&g, 600, 410, 0, NULL);
+    screen_free(&g.s);
+
+    fake_init_hw(&g, 1, 4);
+    g.clamp = true;
+    fake_move(&g, 100, 300, 0, "homed first");
+    fake_move(&g, 500, 200, 0, NULL);
+    fake_move(&g, 20, 10, 0, NULL);
+    fake_move(&g, 600, 400, 0, NULL);
+    fake_move(&g, 330, 400, 0, NULL);
     screen_free(&g.s);
 }
 
@@ -5349,6 +5386,8 @@ int main(int argc, char **argv)
     qtest_add_func("/mcp/pointer/natural", test_pointer_natural);
     if (qtest_has_device("ati-vga")) {
         qtest_add_func("/mcp/pointer/hw-cursor", test_pointer_hw_cursor);
+        qtest_add_func("/mcp/pointer/hw-cursor-clamped",
+                       test_pointer_hw_cursor_clamped);
         qtest_add_func("/mcp/pointer/natural-hw", test_pointer_natural_hw);
     }
     qtest_add_func("/mcp/record", test_record);
