@@ -4,7 +4,8 @@
 ([../openbios](../openbios/README.md)). LEMU fixes the interrupt status of
 the built-in IDE controller, which Solaris 10 needs, and two things
 Solaris 7 needs: IDE commands while data waits, and the hme's PHY polling.
-NetBSD boots from its CD as on QEMU.
+`-vga ati` gives the Ultra 5/10's own graphics (an ATI Rage Pro, Solaris
+`m64`), with CDE. NetBSD boots from its CD as on QEMU.
 
 ## IDE interrupt status (cmd646)
 
@@ -59,3 +60,29 @@ too big!`).
   (`Power off requested from power button or SC`).
 - Still logged at boot, harmless: `Out of range register specification
   from device node <8042>` and `kd_attach regs map setup 2nd failed`.
+
+## Graphics (`-vga ati`)
+
+- `-vga ati` puts an ATI Rage Pro (`hw/display/ati_rage_pro.c`) where the
+  Ultra 5/10 has it: `/pci@1f,0/pci@1,1/SUNW,m64B@2`. Its expansion ROM
+  holds FCode ([m64](m64/README.md)); OpenBIOS patch 0046 runs it, so the
+  OpenBIOS console shows on the card at 1152x900.
+- Solaris 8 and 9 have the `m64` driver (`SUNWm64`, `SUNWm64x`,
+  `SUNWm64xr`, `SUNWm64cf`, `SUNWm64w`), but install it only when the card
+  is there. On a disk installed without it, add them from the install DVD
+  with `pkgadd`, then `touch /reconfigure` and reboot:
+  `m64#0: 1152x900, 4M mappable` and `/dev/fbs/m640`.
+- Keyboard and mouse: there is no Sun keyboard. Solaris 8 SPARC has no
+  driver for the 8042, but has one for USB:
+  `-device pci-ohci,id=usb -device usb-kbd,bus=usb.0 -device usb-mouse,bus=usb.0`.
+  Solaris attaches USB devices only on a reconfigure boot, so make it do
+  that before dtlogin each boot, in `/etc/rc2.d/S98usbinput`:
+  `devfsadm -i ohci; devfsadm -i hid`.
+- Console: keep it on the serial port
+  (`-prom-env input-device=ttya -prom-env output-device=ttya`). With the
+  console on the card, Solaris looks for the console keyboard on the 8042
+  and fails (`consconfig_util_openvp failed`), and dtlogin does not start.
+- CDE on the card: in `/etc/dt/config/Xservers`,
+  `:0 Local local_uid@none root /usr/openwin/bin/Xsun :0 -dev /dev/fbs/m640 -nobanner`.
+  To log in as root there, comment out `CONSOLE=` in `/etc/default/login`.
+- Tested: Solaris 8 2/04 to the CDE desktop, 8 bit, 1152x900.
