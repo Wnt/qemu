@@ -75,14 +75,21 @@ too big!`).
 - Keyboard and mouse: there is no Sun keyboard. Solaris 8 SPARC has no
   driver for the 8042, but has one for USB:
   `-device pci-ohci,id=usb -device usb-kbd,bus=usb.0 -device usb-mouse,bus=usb.0`.
-  Solaris attaches USB devices only on a reconfigure boot, so make it do
-  that before dtlogin each boot, in `/etc/rc2.d/S98usbinput`:
-  `devfsadm -i ohci; devfsadm -i hid`.
+  Solaris attaches USB devices only on a reconfigure boot, so a boot
+  script has to do it before dtlogin: `devfsadm -i ohci; devfsadm -i hid`.
 - Console: keep it on the serial port
   (`-prom-env input-device=ttya -prom-env output-device=ttya`). With the
   console on the card, Solaris looks for the console keyboard on the 8042
   and fails (`consconfig_util_openvp failed`), and dtlogin does not start.
-- CDE on the card: in `/etc/dt/config/Xservers`,
-  `:0 Local local_uid@none root /usr/openwin/bin/Xsun :0 -dev /dev/fbs/m640 -nobanner`.
-  To log in as root there, comment out `CONSOLE=` in `/etc/default/login`.
-- Tested: Solaris 8 2/04 to the CDE desktop, 8 bit, 1152x900.
+- CDE on the card: `/etc/dt/config/Xservers` with
+  `:0 Local local_uid@console root /usr/openwin/bin/Xsun :0 -dev /dev/fbs/m640 -nobanner`.
+  `@console` lets root log in there with `CONSOLE=/dev/console` kept in
+  `/etc/default/login`.
+- The same disk with and without the card: the reconfigure boot with the
+  card makes `/dev/fb`, and dtlogin starts X whenever `/dev/fb` is there.
+  A boot script such as `/etc/rc2.d/S98lemugfx` handles both: if
+  `prtconf -D` shows `driver name: m64`, it attaches the USB devices,
+  makes `/dev/fb` and copies an `Xservers.m64` to `Xservers`; otherwise it
+  removes both, and dtlogin stays off as without the card.
+- Tested: Solaris 8 2/04 and Solaris 9 9/05 HW to the CDE desktop, 8 bit,
+  1152x900.
