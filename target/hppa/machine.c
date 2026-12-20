@@ -19,6 +19,7 @@
 
 #include "qemu/osdep.h"
 #include "cpu.h"
+#include "qemu/timer.h"
 #include "migration/qemu-file-types.h"
 #include "migration/vmstate.h"
 
@@ -222,9 +223,27 @@ static const VMStateField vmstate_cpu_fields[] = {
     VMSTATE_END_OF_LIST()
 };
 
+/*
+ * The interval timer's deadline lives in cr[CR_IT] (absolute, virtual clock)
+ * and is migrated, but the QEMUTimer that delivers it is not. Without
+ * re-arming it here, a loadvm into a fresh QEMU never raises the next clock
+ * interrupt: the guest's clock stops, and so does everything that sleeps,
+ * times out or is scheduled on a tick.
+ */
+static int hppa_cpu_post_load(void *opaque, int version_id)
+{
+    HPPACPU *cpu = opaque;
+
+    if (cpu->alarm_timer) {
+        timer_mod(cpu->alarm_timer, cpu->env.cr[CR_IT]);
+    }
+    return 0;
+}
+
 const VMStateDescription vmstate_hppa_cpu = {
     .name = "cpu",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = hppa_cpu_post_load,
     .fields = vmstate_cpu_fields,
 };
