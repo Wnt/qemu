@@ -19,6 +19,7 @@
 
 #include "qemu/osdep.h"
 #include "cpu.h"
+#include "qemu/timer.h"
 #include "migration/qemu-file-types.h"
 #include "migration/cpu.h"
 #include "migration/vmstate.h"

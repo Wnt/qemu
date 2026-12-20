@@ -283,10 +283,24 @@ static const MemoryRegionOps dino_chip_ops = {
     },
 };
 
+/*
+ * The GSC->PCI forwarding windows are memory regions derived from io_control
+ * and io_addr_en. Migrating the two registers is not enough: without this
+ * hook a loadvm into a freshly started QEMU leaves every PCI MMIO BAR (the
+ * lsi53c895a SCSI controller, the tulip NIC) unmapped from the CPU's view, so
+ * the guest's register writes vanish and its disk and network silently stop.
+ */
+static int dino_post_load(void *opaque, int version_id)
+{
+    gsc_to_pci_forwarding(opaque);
+    return 0;
+}
+
 static const VMStateDescription vmstate_dino = {
     .name = "Dino",
     .version_id = 2,
     .minimum_version_id = 1,
+    .post_load = dino_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(iar0, DinoState),
         VMSTATE_UINT32(iar1, DinoState),
