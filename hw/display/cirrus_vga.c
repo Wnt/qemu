@@ -3085,7 +3085,17 @@ void cirrus_init_common(CirrusVGAState *s, Object *owner,
                                         0x000a0000,
                                         &s->low_mem_container,
                                         1);
-    memory_region_set_coalescing(&s->low_mem);
+    /*
+     * Coalesce the legacy VGA window, but NOT the BitBLT MMIO registers at
+     * 0xb8000-0xb80ff (offset 0x18000).  A coalesced write to BLT DEST ADDR
+     * (autostart) or BLT STATUS (start) is only queued under KVM; the
+     * CPU-to-video source data the driver writes next goes to the still
+     * directly-mapped linear VRAM without an exit and is lost, and the blit
+     * then starts on the next flush and waits forever for that data with
+     * GR31 BUSY set (Windows 95 cirrusmm.drv spins on it).
+     */
+    memory_region_add_coalescing(&s->low_mem, 0, 0x18000);
+    memory_region_add_coalescing(&s->low_mem, 0x18100, 0x20000 - 0x18100);
 
     /* I/O handler for LFB */
     memory_region_init_io(&s->cirrus_linear_io, owner, &cirrus_linear_io_ops, s,
