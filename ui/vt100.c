@@ -651,6 +651,13 @@ static void vt100_putchar(QemuVT100 *vt, uint8_t ch)
         case '\a':  /* alert aka. bell */
             /* TODO: has to be implemented */
             break;
+        case 0:
+        case 127:
+            /*
+             * Fill characters: a VT100 ignores them.  Old systems send many
+             * NULs after a slow command, such as clear screen, as a pause.
+             */
+            break;
         case 14:
             /* SO (shift out), character set 1 (ignored) */
             break;
