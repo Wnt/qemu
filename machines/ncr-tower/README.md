@@ -88,6 +88,10 @@ Only HI86 was tried.
   device files: `/etc/mknod /dev/rfd71 c 7 7` and `/dev/fd71 b 2 7`. The
   second hard disk is `/dev/dsk/1s1`, `b 2 5`.
 - `/etc/shutdown` ends with "You may halt the system". Then quit QEMU.
+- Without an operator: "Additional Error Logging Facilities" (`sa`, System
+  Reconfiguration, Update Operating System Software, internal update
+  directory) links a kernel that goes to multi-user mode by itself, unless
+  `manual=on`, and that has a fault light: `qom-get /machine fault-light`.
 - Power failure: `system_powerdown` in the monitor takes the power away and
   `system_reset` brings it back. The RAM has a battery, so UNIX says "Power
   Recovery # 1 in progress" and all programs go on. To quit QEMU between the

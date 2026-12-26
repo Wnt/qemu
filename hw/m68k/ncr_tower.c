@@ -21,8 +21,8 @@
  *   c00000-c07fff  the PROM
  *   e00000         the context, in bits 8-12
  *   e00040         where a bus time-out happened (memory status)
- *   e00080         bit 2: there is a cache; bit 9: the MANUAL switch;
- *                  the low byte writes the lamp
+ *   e00080         read: bit 1, the AUTO/MANUAL switch is on AUTO; bit 2,
+ *                  there is a cache.  Write: bit 7, the fault light
  *   e000c0         the cache control
  *   e00100         NEC 7201
  *   e00140         Am9513
@@ -146,6 +146,7 @@ struct TowerState {
     uint16_t page[TOWER_GROUPS * 16];
     uint8_t context;
     uint16_t cache_control;
+    bool fault_light;
     bool ecc_test;          /* writes to the RAM get wrong check bits */
     bool irq[IRQ_COUNT];
     Notifier powerdown;
@@ -392,7 +393,7 @@ static uint64_t tower_board_read(void *opaque, hwaddr addr, unsigned size)
     case 0x00:
         return s->context;
     case 0x81:
-        return s->manual ? 0x02 : 0;
+        return s->manual ? 0 : 0x02;
     case 0xc0:
         return s->cache_control;
     case 0x180:
@@ -416,6 +417,12 @@ static void tower_board_write(void *opaque, hwaddr addr, uint64_t val,
             trace_tower_context(val);
             s->context = val;
             tlb_flush(CPU(s->cpu));
+        }
+        break;
+    case 0x81:
+        if (s->fault_light != !!(val & 0x80)) {
+            s->fault_light = val & 0x80;
+            trace_tower_fault_light(s->fault_light);
         }
         break;
     case 0xc0:
@@ -982,6 +989,7 @@ static void tower_reset(MachineState *machine, ResetType type)
     cpu_reset(cs);
     s->cache_control = 0;
     s->line_length = 0;
+    s->fault_light = false;
     s->ecc_test = false;
     s->irq[IRQ_ECC] = false;
     s->irq[IRQ_POWER] = false;
@@ -1027,6 +1035,7 @@ static const VMStateDescription vmstate_tower = {
         VMSTATE_UINT16_ARRAY(page, TowerState, TOWER_GROUPS * 16),
         VMSTATE_UINT8(context, TowerState),
         VMSTATE_UINT16(cache_control, TowerState),
+        VMSTATE_BOOL(fault_light, TowerState),
         VMSTATE_BOOL(ecc_test, TowerState),
         VMSTATE_BOOL_ARRAY(irq, TowerState, IRQ_COUNT),
         VMSTATE_BOOL(reboot, TowerState),
@@ -1158,6 +1167,11 @@ static void tower_set_manual(Object *obj, bool value, Error **errp)
     TOWER_MACHINE(obj)->manual = value;
 }
 
+static bool tower_get_fault_light(Object *obj, Error **errp)
+{
+    return TOWER_MACHINE(obj)->fault_light;
+}
+
 static char *tower_get_kernel_path(Object *obj, Error **errp)
 {
     return g_strdup(TOWER_MACHINE(obj)->kernel_path);
@@ -1206,6 +1220,10 @@ static void tower_class_init(ObjectClass *oc, const void *data)
                                    tower_set_manual);
     object_class_property_set_description(oc, "manual",
         "the AUTO/MANUAL switch at the back is on MANUAL");
+    object_class_property_add_bool(oc, "fault-light", tower_get_fault_light,
+                                   NULL);
+    object_class_property_set_description(oc, "fault-light",
+        "the fault light: an operator should look at the console");
     object_class_property_add_str(oc, "kernel-path", tower_get_kernel_path,
                                   tower_set_kernel_path);
     object_class_property_set_description(oc, "kernel-path",
