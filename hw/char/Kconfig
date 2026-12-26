@@ -111,3 +111,6 @@ config MOS6551
 
 config SUN_BPP
     bool
+
+config UPD7201
+    bool
