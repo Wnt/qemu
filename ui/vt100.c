@@ -633,6 +633,8 @@ static void vt100_putchar(QemuVT100 *vt, uint8_t ch)
             vt->x = 0;
             break;
         case '\n':  /* newline */
+        case '\v':  /* vertical tab and form feed do the same on a VT100 */
+        case '\f':
             vt100_put_lf(vt);
             break;
         case '\b':  /* backspace */
