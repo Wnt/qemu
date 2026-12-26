@@ -88,6 +88,15 @@ Only HI86 was tried.
   device files: `/etc/mknod /dev/rfd71 c 7 7` and `/dev/fd71 b 2 7`. The
   second hard disk is `/dev/dsk/1s1`, `b 2 5`.
 - `/etc/shutdown` ends with "You may halt the system". Then quit QEMU.
+- Power failure: `system_powerdown` in the monitor takes the power away and
+  `system_reset` brings it back. The RAM has a battery, so UNIX says "Power
+  Recovery # 1 in progress" and all programs go on. To quit QEMU between the
+  two, keep the RAM in a file, and start QEMU again with the same options:
+
+      -object memory-backend-file,id=ram,size=4M,mem-path=ram.img,share=on \
+      -M tower1632,memory-backend=ram -m 4
+
+  Delete `ram.img` for a cold start.
 - The clock: UNIX takes the time from the disk when it starts, and reads the
   clock chip only after a power failure. Set it with `date MMDDhhmmYY`. The
   year is 19YY.
@@ -123,12 +132,18 @@ Found out the hard way:
 - The uPD7201's interrupt pending bit must not show a request that came
   after the read of the vector: the driver's interrupt routine would then
   loop for ever.
+- After a power failure the kernel makes an ECC error on purpose: its
+  interrupt, level 1, comes when the CPU is back at level 0, and there the
+  kernel does its recovery.
+- The in-service diagnostics (login `ncrm`) check the ECC of the hard disk:
+  they write a sector with a wrong ECC, and the controller must correct it.
 - Port A has a carrier only with both DCD and the SYNC input.
 
 ## Not emulated
 
 - The PROM's start-up menu and its tests; diskettes 24 and 25 are not tried.
-- ECC errors, the cache, power fail and the warm restart after it.
+- ECC errors of the RAM, except the one that the kernel makes itself after a
+  power failure. The cache.
 - The other Multibus boards: tape, SCSI, the 8-port serial board, Ethernet.
   So there is no network; files go in and out on floppies or a serial port.
 - Bad blocks: the list is stored, but no block is replaced.
