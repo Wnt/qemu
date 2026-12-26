@@ -15,8 +15,9 @@ answers the calls that the loader and the kernel make to the PROM.
         -drive file=ncrunix301.img,format=raw,if=ide -drive if=floppy \
         -display none -serial mon:stdio
 
-`ncrunix301/run.sh` does the same. The console is the terminal; Ctrl-A C
-switches to the QEMU monitor. Log in as `root`, no password.
+`ncrunix301/run.sh`, the start script of the kit, does the same with a qcow2
+disk, and `release/mkrelease.sh` packs the kit. The console is the terminal;
+Ctrl-A C switches to the QEMU monitor. Log in as `root`, no password.
 
 ## Options
 
