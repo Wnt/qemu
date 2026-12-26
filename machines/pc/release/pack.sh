@@ -1,15 +1,16 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Pack a PC kit: the disks and firmware from VMDIR, run.sh, run.cmd and
-# README.txt from ../GUEST, the binaries from BINDIR
-# usage: pack.sh nt31|nt351|nt40|aix13|aix13tcf|dellunix|dellunix221|dellunix221apps|dgux|mpras|sinixz|unixware10|xenix234|ix20|isc22|isc30|isc40|isc41|icldrsnx|qnx221|qnx425|vms923|sol7|sol8|sol9|sol10|sol11 VMDIR BINDIR OUT.tar.lz
+# README.txt from ../GUEST (ptx413: ../../sequent/ptx413), the binaries from
+# BINDIR
+# usage: pack.sh nt31|nt351|nt40|aix13|aix13tcf|dellunix|dellunix221|dellunix221apps|dgux|mpras|sinixz|unixware10|xenix234|ix20|isc22|isc30|isc40|isc41|icldrsnx|qnx221|qnx425|vms923|sol7|sol8|sol9|sol10|sol11|ptx413 VMDIR BINDIR OUT.tar.lz
 #   VMDIR   holds disk/DISK.qcow2 for each disk of the guest (GUEST.qcow2;
 #           aix13tcf: site1.qcow2 and site2.qcow2) and fw/928-n9.bin, for
 #           nt351 also fw/bios-nt351.bin (dellunix: fw/s3t64vp.bin only, the
 #           S3 Trio64V+ video BIOS; nt31: fw/bios-nt31.bin too; nt40: no fw/;
 #           dgux: fw/NCR307-810.BIN only, and the DG/UX install CD's .iso;
 #           sinixz: fw/aha1540b320_330.bin only; unixware10, xenix234, ix20,
-#           isc22, isc30, isc40, isc41, icldrsnx, qnx221, qnx425 and sol7 to sol11, mpras: no fw/; vms923: no fw/,
+#           isc22, isc30, isc40, isc41, icldrsnx, qnx221, qnx425, ptx413 and sol7 to sol11, mpras: no fw/; vms923: no fw/,
 #           and nvram.fd, the OVMF variables); it is only read
 #   BINDIR  STAGE/i386 of ../../release/stage.sh (vms923, sol10, sol11: STAGE/x86_64)
 # nt31 makes nt31x86-lemu, nt351 nt351x86-lemu, nt40 nt40x86-lemu, aix13 makes aix13ps2-lemu (AIX PS/2 1.3),
@@ -35,15 +36,17 @@
 # kit, not for osarchive: VSI software and community licences),
 # sol7, sol8, sol9 make sol7-x86-lemu, sol8-x86-lemu, sol9-x86-lemu (Solaris 7,
 # 8, 9 for x86, 32-bit), sol10 makes sol10-x86-lemu (Solaris 10, 64-bit),
-# sol11 makes sol11-x86-lemu (Solaris 11.4, q35).
+# sol11 makes sol11-x86-lemu (Solaris 11.4, q35),
+# ptx413 makes dynixptx413x86-lemu (Sequent DYNIX/ptx V4.1.3, sequent-els).
 set -e
-[ $# -eq 4 ] || { echo "usage: $0 nt31|nt351|nt40|aix13|aix13tcf|dellunix|dellunix221|dellunix221apps|dgux|mpras|sinixz|unixware10|xenix234|ix20|isc22|isc30|isc40|isc41|icldrsnx|qnx221|qnx425|vms923|sol7|sol8|sol9|sol10|sol11 VMDIR BINDIR OUT.tar.lz" >&2; exit 1; }
+[ $# -eq 4 ] || { echo "usage: $0 nt31|nt351|nt40|aix13|aix13tcf|dellunix|dellunix221|dellunix221apps|dgux|mpras|sinixz|unixware10|xenix234|ix20|isc22|isc30|isc40|isc41|icldrsnx|qnx221|qnx425|vms923|sol7|sol8|sol9|sol10|sol11|ptx413 VMDIR BINDIR OUT.tar.lz" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../../.." && pwd)
-g=$1 vm=$2 bin=$3 files= bz2=
+g=$1 vm=$2 bin=$3 files= bz2= src=$here/../$1 more=
 # disks: VMDIR/disk/DISK.qcow2 each; fw: files from VMDIR/fw;
 # roms: files from pc-bios that QEMU looks up by name;
-# files: from VMDIR into the kit's folder
+# files: from VMDIR into the kit's folder;
+# src: the folder with run.sh, run.cmd, README.txt and the files in more
 case $g in
 nt31) k=nt31x86-lemu disks=nt31 fw="bios-nt31.bin 928-n9.bin" roms= ;;
 nt351) k=nt351x86-lemu disks=nt351 fw="bios-nt351.bin 928-n9.bin" roms= ;;
@@ -82,9 +85,12 @@ vms923) k=vms923x86-lemu disks=vms923 fw= roms="efi-e1000.rom vgabios-stdvga.bin
 sol7|sol8|sol9) k=$g-x86-lemu disks=$g fw= roms="bios-256k.bin vgabios-cirrus.bin pxe-eepro100.rom" ;;
 sol10) k=sol10-x86-lemu disks=sol10 fw= roms="bios-256k.bin vgabios-stdvga.bin efi-e1000.rom" ;;
 sol11) k=sol11-x86-lemu disks=sol11 fw= roms="bios-256k.bin vgabios-stdvga.bin efi-e1000.rom" ;;
+# sequent-els has no firmware; the ISA VGA loads vgabios.bin
+ptx413) k=dynixptx413x86-lemu disks=dynixptx fw= roms=vgabios.bin
+    src=$here/../../sequent/ptx413 more=desktop.sh ;;
 *) echo "$0: no guest $g" >&2; exit 1 ;;
 esac
-[ -f "$here/../$g/run.sh" ] || { echo "$0: no guest $g in $here/.." >&2; exit 1; }
+[ -f "$src/run.sh" ] || { echo "$0: no $src/run.sh" >&2; exit 1; }
 for f in $(for x in $disks; do echo disk/$x.qcow2; done) \
          $(for x in $fw; do echo fw/$x; done) $files; do
     [ -f "$vm/$f" ] || { echo "$0: no $vm/$f" >&2; exit 1; }
@@ -112,8 +118,9 @@ if [ -n "$fw" ]; then
     chmod 644 "$r"/fw/*
 fi
 for x in $files; do cp "$vm/$x" "$r/"; chmod 644 "$r/$x"; done
-cp "$here/../$g/run.sh" "$here/../$g/README.txt" "$r/"
-sed 's/$/\r/' "$here/../$g/run.cmd" > "$r/run.cmd"
+cp "$src/run.sh" "$src/README.txt" "$r/"
+for x in $more; do cp "$src/$x" "$r/"; done
+sed 's/$/\r/' "$src/run.cmd" > "$r/run.cmd"
 cp "$top/COPYING" "$top/COPYING.LIB" "$r/bin/"
 find "$top/pc-bios/keymaps" -type f ! -name meson.build \
     -exec cp {} "$r/bin/share/qemu/keymaps/" \;

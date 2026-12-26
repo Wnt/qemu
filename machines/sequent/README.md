@@ -18,6 +18,10 @@ There is no firmware: no dump of it is known. The machine itself loads `/unix`
 (or `/eisa_unix`) from the root file system at each reset, as Sequent's `/boot`
 does. So a kernel that was linked in the guest starts with `init 6`.
 
+The kit `dynixptx413x86-lemu.tar.lz` has an installed disk. `ptx413/` holds its
+`run.sh`, `run.cmd`, `desktop.sh` and `README.txt`; `../pc/release/pack.sh ptx413`
+packs it.
+
 ## Machine options
 
 | Option | Default | Use |
@@ -71,10 +75,13 @@ other slice has a file system yet. Then `/loadtape`: root `ad0s2`, no VTOC, usr
 
 `xdm` runs in the guest once ptx/WINDOWS is installed. With an X server on the
 LAN and a bridged guest: `Xephyr :1 -screen 1152x900 -query GUEST`. Through QEMU's
-NAT, forward the port and tell the server its own address:
+NAT, forward the port and let the server listen on TCP:
 
-    -nic user,model=wd8003,hostfwd=udp:127.0.0.1:10177-:177
-    Xephyr :1 -screen 1152x900 -listen tcp -from HOST_IP -port 10177 -query 127.0.0.1
+    -nic user,model=wd8003,hostfwd=udp:127.0.0.1:23413-:177
+    Xephyr :1 -screen 1152x900 -listen tcp -port 23413 -query 127.0.0.1
+
+`xdm` connects back to the host's own network address, so the host needs one.
+Do not give Xephyr `-from`: it then sends nothing to 127.0.0.1.
 
 The root menu is on the middle mouse button.
 
@@ -88,6 +95,7 @@ The root menu is on the middle mouse button.
 - "Bad 'usrlimit' password": without Sequent's license code there is one login
   at a time. The xterms of an `xdm` session start only while nobody is logged in
   on the console.
-- `root` can log in on the console only.
+- `root` can log in on the console only. `xdm` refuses it too: in the kit, two
+  bytes of `/usr/bin/X11/xdm` are changed (0x75 to 0xeb at 64456 and 65486).
 - "Halted." after `init 0`: quit QEMU, or press Enter twice to start again.
 - `ftpd` fails in passive mode ("Can't open passive connection"). Use active mode.

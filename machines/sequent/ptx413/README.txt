@@ -1,0 +1,33 @@
+Sequent DYNIX/ptx V4.1.3 (Sequent Computer Systems, 1996: UNIX System V Release 4 for Intel servers) on LEMU's Sequent EISA machine (486, 64 MB, SCSI disk and tape, VGA text console, WD8013EBT Ethernet)
+
+Run ./run.sh (macOS 26+ arm64 or 13+ x86_64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64 or arm64).
+The window is the console. It boots to "Console Login:". Log in as root, password root. A second user is sequent, password sequent.
+One login at a time: this copy has no Sequent license code. Log out on the console before you log in on the desktop or over telnet. If not, the desktop says "No ptys left" and telnet closes.
+
+Desktop (Motif): Sequent shipped X programs and xdm for PTX, but no X server and no mouse driver, so the desktop needs an X server on your computer.
+- macOS: install XQuartz. Linux: install Xephyr (Debian and Ubuntu: xserver-xephyr, Fedora: xorg-x11-server-Xephyr). The text looks better with the old X fonts (Debian and Ubuntu: xfonts-75dpi and xfonts-100dpi).
+- Start run.sh, wait for "Console Login:", then run ./desktop.sh. SIZE=1600x1100 ./desktop.sh makes it bigger.
+- Any mouse button on the background opens the menu: terminal, Emacs, Mosaic, tools, games, Motif demos. Log Out in the menu, then OK, ends the session.
+- PTX connects back to the X server at your computer's own network address, so the computer must be on a network, and its firewall must let the X server listen.
+- Windows: not tested. An X server with XDMCP, such as VcXsrv, can do it: vcxsrv.exe :1 -screen 0 1152x900 -listen tcp -port 23413 -query 127.0.0.1
+
+The disk is a new install of 2026 from Sequent's tapes:
+- DYNIX/ptx V4.1.3 with the C compiler, ptx/LAN V4.1.1, ptx/TCP/IP V4.2.0, ptx/WINDOWS V4.0.3 (X11R5, Motif 1.2, xdm), ptx/WINDOWS Contributed V4.0.3 (Mosaic, xfig, tgif, games), Public Software V4.1.3 (less and GNU Emacs 18.57, compiled here), Encryption V4.1.3.
+- Not installed: ptx/NFS V4.0.1. Its driver is too old for this kernel.
+Changed Sequent files:
+- /usr/bin/X11/xdm: 2 bytes, so that root can log in on the desktop. The original is xdm.orig.
+- /unix: linked again with the network driver. The original is /unix.base.
+- /usr/admin.ptx/etc/base.dir: .mwmrc has a bigger menu (the original is mwmrc.orig), .xsession a blue background.
+- /etc/inittab: no second login on the first serial port.
+Nothing on the disk was changed for the emulator. The machine puts a hlt into the idle loop of the kernel in memory, so an idle VM uses about 2% of a host core.
+
+Network: QEMU user mode NAT. PTX is 10.0.2.15 (host name dynixptx); this computer is 10.0.2.2. telnet localhost 23413 reaches PTX; the port listens on this computer only. Log in as sequent there, then su: root can log in only on the console and the desktop.
+Network files: /etc/hosts, /etc/net_conf/iftab, /etc/net_conf/routetab, /etc/resolv.conf.
+Tape: type change t0 FILE.tap raw in the terminal where run.sh runs (the QEMU monitor). In PTX it is /dev/rmt/tm0.
+In a terminal @ deletes the whole line. A line can have 256 characters at most.
+The clock shows 28 years back: 2026 is 1998, with the same weekdays. PTX takes only the years 1970 to 1999. The time zone is US Pacific: change it in /etc/TIMEZONE.
+Shut down as root with cd /; init 0. Quit QEMU when the screen says "Halted."
+macOS: if the binary is blocked, run xattr -cr . in this folder.
+
+AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-i386" -mcp-bridge (on an Intel Mac bin/macos-x86_64, on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard and serial ports of the running VM. See MCP.md in the QEMU source.
+QEMU source: https://github.com/tenox7/lemu branch master (GPLv2, see bin/COPYING). qemu-system-i386 --version names the commit. The Sequent machine is in hw/i386/sequent.c and hw/misc/sequent_slic.c; the SLIC, the memory layout and the tape commands come from the MAME driver of https://github.com/ajfa/mame-dynix-ptx.
