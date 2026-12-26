@@ -670,6 +670,51 @@ static uint32_t u3_agp_pci_host_config_read(PCIDevice *d, uint32_t addr,
     return pci_default_read_config(d, addr, len);
 }
 
+static void u3_agp_gart_from_config(PCIDevice *d)
+{
+    UNINHostState *s = U3_AGP_HOST_BRIDGE(pci_get_bus(d)->qbus.parent);
+
+    s->gart_base = pci_get_long(d->config + U3_CFG_GART_BASE);
+    s->agp_base = pci_get_long(d->config + U3_CFG_AGP_BASE);
+    s->gart_ctrl = pci_get_long(d->config + U3_CFG_GART_CTRL);
+    s->gart_dummy = pci_get_long(d->config + U3_CFG_DUMMY_PAGE);
+}
+
+/* kernel-hive: the U3 host bridges carry their config space in a snapshot */
+#define VMSTATE_BARE_PCI_DEVICE {               \
+    .name   = "pci",                            \
+    .size   = sizeof(PCIDevice),                \
+    .vmsd   = &vmstate_pci_device,              \
+    .flags  = VMS_STRUCT,                       \
+}
+
+static int u3_agp_post_load(void *opaque, int version_id)
+{
+    u3_agp_gart_from_config(opaque);
+    return 0;
+}
+
+static const VMStateDescription vmstate_u3_agp = {
+    .name = "u3-agp",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = u3_agp_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BARE_PCI_DEVICE,
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_u3_ht = {
+    .name = "u3-ht",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BARE_PCI_DEVICE,
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void u3_agp_pci_host_config_write(PCIDevice *d, uint32_t addr,
                                          uint32_t val, int len)
 {
@@ -680,10 +725,7 @@ static void u3_agp_pci_host_config_write(PCIDevice *d, uint32_t addr,
                         U3_CFG_DUMMY_PAGE + 4 - U3_CFG_GART_BASE)) {
         return;
     }
-    s->gart_base = pci_get_long(d->config + U3_CFG_GART_BASE);
-    s->agp_base = pci_get_long(d->config + U3_CFG_AGP_BASE);
-    s->gart_ctrl = pci_get_long(d->config + U3_CFG_GART_CTRL);
-    s->gart_dummy = pci_get_long(d->config + U3_CFG_DUMMY_PAGE);
+    u3_agp_gart_from_config(d);
     trace_u3_agp_gart_cfg(s->gart_base, s->agp_base, s->gart_ctrl,
                           s->gart_dummy);
     /* Nothing caches translations, so an invalidate completes at once */
@@ -744,6 +786,7 @@ static void u3_agp_pci_host_class_init(ObjectClass *klass, const void *data)
     k->config_write = u3_agp_pci_host_config_write;
     k->vendor_id = PCI_VENDOR_ID_APPLE;
     k->device_id = PCI_DEVICE_ID_APPLE_U3_AGP;
+    dc->vmsd = &vmstate_u3_agp;
     k->revision  = 0x00;
     k->class_id  = PCI_CLASS_BRIDGE_HOST;
     /*
@@ -772,6 +815,7 @@ static void u3_ht_pci_host_class_init(ObjectClass *klass, const void *data)
     k->realize   = u3_ht_pci_host_realize;
     k->vendor_id = PCI_VENDOR_ID_APPLE;
     k->device_id = PCI_DEVICE_ID_APPLE_U3_HT;
+    dc->vmsd = &vmstate_u3_ht;
     k->revision  = 0x00;
     k->class_id  = PCI_CLASS_BRIDGE_HOST;
     dc->user_creatable = false;

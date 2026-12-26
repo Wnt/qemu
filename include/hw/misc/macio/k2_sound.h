@@ -67,6 +67,8 @@ typedef struct K2SoundState {
     bool legacy_prebuffer;
 } K2SoundState;
 
+extern const VMStateDescription vmstate_k2_sound;
+
 void k2_sound_init(K2SoundState *s, DeviceState *owner, MemoryRegion *bar);
 void k2_sound_register_dma(K2SoundState *s, void *dbdma,
                            qemu_irq tx_irq, qemu_irq rx_irq);

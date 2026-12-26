@@ -14,6 +14,7 @@
 #include "hw/misc/macio/tas3004.h"
 #include "hw/ppc/mac_dbdma.h"
 #include "system/dma.h"
+#include "migration/vmstate.h"
 #include "qemu/bswap.h"
 #include "trace.h"
 
@@ -440,6 +441,42 @@ void k2_sound_register_dma(K2SoundState *s, void *dbdma,
     DBDMA_register_channel(dbdma, K2_I2S_DMA_IN_OFFSET >> DBDMA_CHANNEL_SHIFT,
                            rx_irq, k2_i2s_dma_rw, k2_i2s_dma_flush, s);
 }
+
+/*
+ * kernel-hive: feature control and I2S registers in a snapshot. Sound that was
+ * playing is not carried: take the snapshot while the guest is silent.
+ */
+static int k2_sound_post_load(void *opaque, int version_id)
+{
+    K2SoundState *s = opaque;
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        timer_del(s->dir[i].timer);
+        s->dir[i].pending = NULL;
+        s->dir[i].deadline_ns = 0;
+    }
+    s->fifo_rptr = s->fifo_wptr = s->fifo_count = 0;
+    s->last_push_ns = 0;
+    s->prebuffering = true;
+    return 0;
+}
+
+const VMStateDescription vmstate_k2_sound = {
+    .name = "k2-sound",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = k2_sound_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(fcr, K2SoundState, K2_FCR_COUNT),
+        VMSTATE_UINT32(intr_ctl, K2SoundState),
+        VMSTATE_UINT32(serial_format, K2SoundState),
+        VMSTATE_UINT32(data_word_sizes, K2SoundState),
+        VMSTATE_UINT64(walk_frames, K2SoundState),
+        VMSTATE_UINT32(frame_count_bias, K2SoundState),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 void k2_sound_reset(K2SoundState *s)
 {

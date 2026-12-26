@@ -317,13 +317,14 @@ static int cpu_post_load(void *opaque, int version_id)
          */
         cpu_ppc_store_decr(env, env->spr[SPR_DECR]);
         /*
-         * Edge triggered (G3, G4): a decrementer that ran out before the
+         * Edge triggered (G3, G4, G5): a decrementer that ran out before the
          * snapshot may have had its interrupt still pending, and that is not in
          * the stream. The guest would wait for it for ever: no clock, no
          * timers. One interrupt too many is harmless, the handler looks at the
          * timebase.
          */
-        if (env->mmu_model == POWERPC_MMU_32B &&
+        if ((env->mmu_model == POWERPC_MMU_32B ||
+             env->mmu_model == POWERPC_MMU_64B) &&
             (int32_t)env->spr[SPR_DECR] < 0) {
             ppc_set_irq(cpu, PPC_INTERRUPT_DECR, 1);
         }

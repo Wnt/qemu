@@ -456,6 +456,23 @@ static void macio_oldworld_class_init(ObjectClass *oc, const void *data)
     dc->vmsd = &vmstate_macio_oldworld;
 }
 
+static bool macio_newworld_k2_needed(void *opaque)
+{
+    return ((NewWorldMacIOState *)opaque)->k2;
+}
+
+static const VMStateDescription vmstate_macio_newworld_k2 = {
+    .name = "macio-newworld/k2",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = macio_newworld_k2_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT(sound, NewWorldMacIOState, 1, vmstate_k2_sound,
+                       K2SoundState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_macio_newworld = {
     .name = "macio-newworld",
     .version_id = 0,
@@ -463,6 +480,10 @@ static const VMStateDescription vmstate_macio_newworld = {
     .fields = (const VMStateField[]) {
         VMSTATE_PCI_DEVICE(parent_obj.parent, NewWorldMacIOState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_macio_newworld_k2,
+        NULL
     }
 };
 
