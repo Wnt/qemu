@@ -2,6 +2,7 @@ NCR UNIX SVR4 MP-RAS 3.02.05 (NCR/Teradata, 2009: UNIX System V Release 4.0 for 
 
 Run ./run.sh (macOS 26+ arm64 or 13+ x86_64, Linux x86_64/aarch64 with glibc 2.34+ and X11/XWayland) or run.cmd (Windows 10+ x64 or arm64).
 The boot menu waits 10 seconds, then MP-RAS boots to the graphical login. Log in as root, password root.
+CPUs: one. ./run.sh -smp 4 (run.cmd -smp 4) starts it with four: MP-RAS finds them by itself. pinfo lists them, offline N and online N switch one off and on.
 X: X.org 6.8.2, 1024x768 with 24-bit colour, Motif window manager (mwm). Hold the right mouse button on the background for the menu: terminal, Archaic, SimCity, tools; Log out ends it. /.xsession and /.mwmrc set this up.
 UnixWare desktop: useradd -m NAME, passwd NAME, /usr/X/adm/dtadduser -m NAME, then log in as NAME.
 The disk is a new install of 2026 from the MP-RAS 3.02.05 Core CD (August 2009):
@@ -16,6 +17,8 @@ Changed for QEMU:
 - The UPS driver and service are off. BDEV_RESERVE, CDEV_RESERVE and FMOD_RESERVE are higher, for the many drivers.
 - /usr/lib/libOlit.so.1: three bytes. With an X server that has key code 255, a loop over the key codes never ended, and the UnixWare desktop crashed. libOlit.so.1.orig is the old one.
 - /etc/X11/xdm: Xsession lets X11R5 programs of this machine in (xhost +local:), GiveConsole makes a missing ~/.Xauthority, without which xdm ended a user's first session; the time zone for the login clock.
+- /opt/vmf/bin/vmf_mount (VM&F, a second copy of the system on another disk): it mounted VxFS with nolog, which the VxFS driver of the base system does not take. Now it does not use nolog. vmf_mount.orig is the old one.
+- The terminal type xterm: F1 to F4 are what xterm sends, so they work in sysadm and the other menu tools.
 - /etc/default/login: the CONSOLE line is off, so root can log in on the serial port and over telnet.
 - /etc/X11/xorg.conf: 1024x768, 24-bit. /etc/profile: /usr/local/bin and the X11 programs are in PATH.
 The installer of MP-RAS takes only NCR and Teradata servers. For a new install in QEMU, make /usr/sbin/machinetype print 3520 for -C and -M in the shell that the installer opens, then press Ctrl-D. The disk must be 8 GB or more.
@@ -29,4 +32,4 @@ Shut down as root with cd /; shutdown -y -g0 -i0. Quit QEMU when the screen says
 macOS: if the binary is blocked, run xattr -cr . in this folder.
 
 AI agents (macOS, Linux): in this folder, claude mcp add lemu -s user -- "$PWD/bin/macos-arm64/qemu-system-i386" -mcp-bridge (on an Intel Mac bin/macos-x86_64, on Linux bin/linux-x86_64 or bin/linux-aarch64) lets an agent such as Claude Code see the screen and use the keyboard, mouse and serial ports of the running VM. See MCP.md in the QEMU source.
-QEMU source: https://github.com/tenox7/lemu branch master (GPLv2, see bin/COPYING). qemu-system-i386 --version names the commit. LEMU changed for this kit: the local APIC takes a byte write to its EOI register, which MP-RAS uses; dma-busy, a disk that shows BSY during DMA; the e1000 ignores the data bits when the guest writes its EEPROM register.
+QEMU source: https://github.com/tenox7/lemu branch master (GPLv2, see bin/COPYING). qemu-system-i386 --version names the commit. LEMU changed for this kit: the local APIC takes a byte write to its EOI register, and gives the right byte to a byte read, which MP-RAS needs to start more than one CPU; dma-busy, a disk that shows BSY during DMA; the e1000 ignores the data bits when the guest writes its EEPROM register.
