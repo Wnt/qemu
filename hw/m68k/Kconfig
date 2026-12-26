@@ -23,6 +23,14 @@ config NEXTCUBE
     select ADB
     select OR_IRQ
 
+config NCR_TOWER
+    bool
+    default y
+    depends on M68K
+    select AM9513
+    select MM58167
+    select UPD7201
+
 config LISA
     bool
     default y
