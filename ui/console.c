@@ -947,6 +947,19 @@ void qemu_console_text_resize(QemuConsole *con, int w, int h)
     }
 }
 
+bool qemu_console_window(QemuConsole *con, bool raise, QemuConsoleWindow *win)
+{
+    DisplayChangeListener *dcl;
+
+    QLIST_FOREACH(dcl, &con->ds->listeners, next) {
+        if (dcl->con == con && dcl->ops->dpy_window &&
+            dcl->ops->dpy_window(dcl, raise, win)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void qemu_console_set_mouse(QemuConsole *c, int x, int y, bool on)
 {
     QemuGraphicConsole *con = QEMU_GRAPHIC_CONSOLE(c);

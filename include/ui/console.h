@@ -173,6 +173,15 @@ typedef struct DisplayScanout {
 typedef struct DisplayState DisplayState;
 typedef struct DisplayGLCtx DisplayGLCtx;
 
+/* The window on the host that shows a console */
+typedef struct QemuConsoleWindow {
+    const char *title;          /* the display's: copy it to keep it */
+    int x, y, w, h;             /* on the host's desktop, without its frame */
+    bool hidden;
+    bool minimized;
+    bool focused;               /* it has the host's keyboard */
+} QemuConsoleWindow;
+
 typedef struct DisplayChangeListenerOps {
     const char *dpy_name;
 
@@ -205,6 +214,9 @@ typedef struct DisplayChangeListenerOps {
     /* optional */
     void (*dpy_cursor_define)(DisplayChangeListener *dcl,
                               QEMUCursor *cursor);
+    /* optional: see qemu_console_window(); false if it has no window */
+    bool (*dpy_window)(DisplayChangeListener *dcl, bool raise,
+                       QemuConsoleWindow *win);
 
     /* required if GL */
     void (*dpy_gl_scanout_disable)(DisplayChangeListener *dcl);
@@ -420,6 +432,12 @@ bool qemu_console_is_graphic(QemuConsole *con);
 bool qemu_console_is_fixedsize(QemuConsole *con);
 bool qemu_console_is_gl_blocked(QemuConsole *con);
 char *qemu_console_get_label(QemuConsole *con);
+/*
+ * Fill @win with the state of the window on the host that shows @con, and
+ * bring it to the front first if @raise. The host may take a moment to do
+ * that. Returns false if no display has a window for @con.
+ */
+bool qemu_console_window(QemuConsole *con, bool raise, QemuConsoleWindow *win);
 /*
  * The start of a display window's title: "LEMU/<ui> <width>x<height>
  * <target>", such as "LEMU/SDL 1024x768 alpha". A size of 0 leaves the

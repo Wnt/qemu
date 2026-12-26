@@ -68,6 +68,7 @@ only when exactly one VM is running and you started it.
 | `serial-connect` | Open a telnet session to the guest and use it like a serial port |
 | `media` | List, insert or eject CDs and floppies; put host files on a new one, or copy the files off a floppy |
 | `vm-power` | Pause, resume, reset, power down or quit |
+| `vm-window` | Bring the VM's window to the front on the host, for the person at the computer, or say where it is |
 | `vm-snapshot` | Save, load, list or delete whole-VM snapshots (needs qcow2 disks) |
 | `debug-run` | Run until a CPU gets to an address (a breakpoint), a CPU or a device touches watched memory, or a CPU takes an exception, then show the instruction, the registers and memory |
 | `debug-trace` | Log each arrival at an address, access to watched memory (by CPUs or devices) or exception, with registers and memory, while the guest runs on |

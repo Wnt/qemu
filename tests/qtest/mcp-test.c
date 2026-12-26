@@ -2956,6 +2956,24 @@ static QDict *run(QTestState *qts, const char *args, const char *answer,
     return rsp;
 }
 
+/* vm-window says so when the VM has no window on the host */
+static void test_vm_window(void)
+{
+    QTestState *qts = qtest_init("-machine pc -display none");
+    QDict *rsp;
+    int raise;
+
+    for (raise = 0; raise < 2; raise++) {
+        rsp = qtest_qmp(qts, "{'execute': 'vm-window', 'arguments':"
+                        " {'raise': %i}}", raise);
+        g_assert(qdict_haskey(rsp, "error"));
+        g_assert(strstr(qdict_get_str(qdict_get_qdict(rsp, "error"), "desc"),
+                        "has no window on this host"));
+        qobject_unref(rsp);
+    }
+    qtest_quit(qts);
+}
+
 /* vm-stats measures for the time asked, at least 100 ms, every vCPU */
 static void test_vm_stats(void)
 {
@@ -8741,6 +8759,7 @@ int main(int argc, char **argv)
     qtest_add_func("/mcp/record/calls", test_record_calls);
     qtest_add_func("/mcp/record/pointer", test_record_pointer);
     qtest_add_func("/mcp/vm-stats", test_vm_stats);
+    qtest_add_func("/mcp/vm-window", test_vm_window);
     qtest_add_func("/mcp/serial/expect", test_serial_expect);
     qtest_add_func("/mcp/serial/run", test_serial_run);
     qtest_add_func("/mcp/serial/run-cancel", test_serial_run_cancel);
