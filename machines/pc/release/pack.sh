@@ -87,7 +87,7 @@ sol10) k=sol10-x86-lemu disks=sol10 fw= roms="bios-256k.bin vgabios-stdvga.bin e
 sol11) k=sol11-x86-lemu disks=sol11 fw= roms="bios-256k.bin vgabios-stdvga.bin efi-e1000.rom" ;;
 # sequent-els has no firmware; the ISA VGA loads vgabios.bin
 ptx413) k=dynixptx413x86-lemu disks=dynixptx fw= roms=vgabios.bin
-    src=$here/../../sequent/ptx413 more=desktop.sh ;;
+    src=$here/../../sequent/ptx413 more="desktop.sh gcc-2.95.3-ptx4.diff" ;;
 *) echo "$0: no guest $g" >&2; exit 1 ;;
 esac
 [ -f "$src/run.sh" ] || { echo "$0: no $src/run.sh" >&2; exit 1; }

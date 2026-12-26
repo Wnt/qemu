@@ -6,17 +6,21 @@ One login at a time: this copy has no Sequent license code. Log out on the conso
 
 Desktop (Motif): Sequent shipped X programs and xdm for PTX, but no X server and no mouse driver, so the desktop needs an X server on your computer.
 - macOS: install XQuartz. Linux: install Xephyr (Debian and Ubuntu: xserver-xephyr, Fedora: xorg-x11-server-Xephyr). The text looks better with the old X fonts (Debian and Ubuntu: xfonts-75dpi and xfonts-100dpi).
-- Start run.sh, wait for "Console Login:", then run ./desktop.sh. SIZE=1600x1100 ./desktop.sh makes it bigger.
-- Any mouse button on the background opens the menu: terminal, Emacs, Mosaic, tools, games, Motif demos. Log Out in the menu, then OK, ends the session.
+- Start run.sh, wait for "Console Login:", then run ./desktop.sh. SIZE=1600x1100 ./desktop.sh makes it bigger. It has 256 colors, because SimCity starts only with 256 or 2; DEPTH=24 ./desktop.sh has more.
+- Any mouse button on the background opens the menu: terminal, Emacs, Archaic, Mosaic, tools, games, SimCity, Motif demos. Log Out in the menu, then OK, ends the session.
 - PTX connects back to the X server at your computer's own network address, so the computer must be on a network, and its firewall must let the X server listen.
 - Windows: not tested. An X server with XDMCP, such as VcXsrv, can do it: vcxsrv.exe :1 -screen 0 1152x900 -listen tcp -port 23413 -query 127.0.0.1
 
 The disk is a new install of 2026 from Sequent's tapes:
-- DYNIX/ptx V4.1.3 with the C compiler, ptx/LAN V4.1.1, ptx/TCP/IP V4.2.0, ptx/WINDOWS V4.0.3 (X11R5, Motif 1.2, xdm), ptx/WINDOWS Contributed V4.0.3 (Mosaic, xfig, tgif, games), Public Software V4.1.3 (less and GNU Emacs 18.57, compiled here), Encryption V4.1.3.
-- Not installed: ptx/NFS V4.0.1. Its driver is too old for this kernel.
+- DYNIX/ptx V4.1.3 with the C compiler, ptx/LAN V4.1.1, ptx/TCP/IP V4.2.0, ptx/WINDOWS V4.0.3 (X11R5, Motif 1.2, xdm), ptx/WINDOWS Contributed V4.0.3 (Mosaic, xfig, tgif, games), Public Software V4.1.3 (less and GNU Emacs 18.57, compiled here), Encryption V4.1.3, Online Diagnostics V1.4.0 (/usr/service/ol_diag/ol_diag), file system patch V2.0.0.
+- Not installed: ptx/NFS V4.0.1 and ptx/SVM V1.2.6 (their drivers are too old for this kernel), ptx/RPC V1.0.0 and ptx/CDFS V1.1.2 (older than what the base system has).
+Added in 2026, compiled on this system:
+- In /usr/local/bin: gcc 2.95.3 (C), gmake 3.79.1, bash 2.05b, gtar 1.13, gzip 1.2.4. "man gcc" and the others work. The sources are on https://ftp.gnu.org/gnu/; the changes to gcc are in gcc-2.95.3-ptx4.diff.
+- Archaic 0.15, a web browser (https://github.com/tenox7/archaic). It shows today's web through WRP (https://github.com/tenox7/wrp): start WRP on this computer, port 8080. For another address change WRP= in .xsession.
+- SimCity: Micropolis, DUX Multi Player SimCity 4.0 for X11 (https://github.com/tenox7/micropolis-legacy), in /usr/SimCity. No sound. "simcity cities/kowloon.cty" opens a city.
 Changed Sequent files:
 - /usr/bin/X11/xdm: 2 bytes, so that root can log in on the desktop. The original is xdm.orig.
-- /unix: linked again with the network driver. The original is /unix.base.
+- /unix: linked again with the network driver and the file system patch. The original is /unix.base.
 - /usr/admin.ptx/etc/base.dir: .mwmrc has a bigger menu (the original is mwmrc.orig), .xsession a blue background.
 - /etc/inittab: no second login on the first serial port.
 Nothing on the disk was changed for the emulator. The machine puts a hlt into the idle loop of the kernel in memory, so an idle VM uses about 2% of a host core.

@@ -83,7 +83,8 @@ NAT, forward the port and let the server listen on TCP:
 `xdm` connects back to the host's own network address, so the host needs one.
 Do not give Xephyr `-from`: it then sends nothing to 127.0.0.1.
 
-The root menu is on the middle mouse button.
+The root menu is on every mouse button. `-screen 1152x900x8` gives 256 colors:
+SimCity does not start with more.
 
 ## What the kernel wants
 
@@ -98,4 +99,14 @@ The root menu is on the middle mouse button.
 - `root` can log in on the console only. `xdm` refuses it too: in the kit, two
   bytes of `/usr/bin/X11/xdm` are changed (0x75 to 0xeb at 64456 and 65486).
 - "Halted." after `init 0`: quit QEMU, or press Enter twice to start again.
+- A new kernel (`/etc/.madeunix` names it) replaces `/unix` only in `init 0`.
+- The drivers of ptx/NFS V4.0.1 and ptx/SVM V1.2.6 do not link with this kernel.
 - `ftpd` fails in passive mode ("Can't open passive connection"). Use active mode.
+
+## gcc
+
+gcc 2.95.3 builds with Sequent's `cc` as `i386-sequent-sysv4` and
+`ptx413/gcc-2.95.3-ptx4.diff`. The important change: Sequent's `ld` makes `.bss`
+too small when a program has commons with more than 4-byte alignment and copies
+data of a shared library, such as `__iob`. The last variables are then in
+`malloc`'s memory. So gcc must not ask for more than 4.
