@@ -81,11 +81,16 @@ static void m68k_restore_state_to_opc(CPUState *cs,
 #ifndef CONFIG_USER_ONLY
 static bool m68k_cpu_has_work(CPUState *cs)
 {
+    CPUM68KState *env = cpu_env(cs);
+
     /* after a double fault, only a reset starts the CPU again */
-    if (cpu_env(cs)->g0.halted) {
+    if (env->g0.halted) {
         return false;
     }
-    return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
+    /* STOP goes on waiting while an interrupt is masked */
+    return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD) &&
+           (env->pending_level == 7 ||
+            env->pending_level > (env->sr & SR_I) >> SR_I_SHIFT);
 }
 #endif /* !CONFIG_USER_ONLY */
 
