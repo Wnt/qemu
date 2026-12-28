@@ -955,9 +955,27 @@ static void cg6_invalidate_display(void *opaque)
     s->redraw = true;
 }
 
+/* Where the cursor image is, as the card shows it (for closed-loop pointers) */
+static bool cg6_cursor_state(void *opaque, QemuCursorState *cs)
+{
+    CG6State *s = opaque;
+    uint32_t xy = s->thc[THC_CURSXY / 4];
+
+    cs->x = (int16_t)(xy >> 16);
+    cs->y = (int16_t)xy;
+    cs->w = 32;
+    cs->h = 32;
+    cs->visible = cs->x > -32 && cs->y > -32;
+    cs->shape = qemu_cursor_shape(0, &s->thc[THC_CURSMASK / 4], 32 * 4);
+    cs->shape = qemu_cursor_shape(cs->shape, &s->thc[THC_CURSBITS / 4],
+                                  32 * 4);
+    return true;
+}
+
 static const GraphicHwOps cg6_gfx_ops = {
     .invalidate = cg6_invalidate_display,
     .gfx_update = cg6_update_display,
+    .cursor_state = cg6_cursor_state,
 };
 
 /*
