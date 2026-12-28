@@ -434,6 +434,7 @@ static void rtas_ibm_query_interrupt_source_number(PowerPCCPU *cpu,
     uint32_t config_addr = rtas_ld(args, 0);
     uint64_t buid = rtas_ldq(args, 1);
     unsigned int intr_src_num = -1, ioa_intr_num = rtas_ld(args, 3);
+    unsigned int trigger;
     SpaprPhbState *phb = NULL;
     PCIDevice *pdev = NULL;
     SpaprPciMsi *msi;
@@ -450,18 +451,39 @@ static void rtas_ibm_query_interrupt_source_number(PowerPCCPU *cpu,
 
     /* Find device descriptor and start IRQ */
     msi = (SpaprPciMsi *) g_hash_table_lookup(phb->msi, &config_addr);
-    if (!msi || !msi->first_irq || !msi->num || (ioa_intr_num >= msi->num)) {
-        trace_spapr_pci_msi("Failed to return vector", config_addr);
-        rtas_st(rets, 0, RTAS_OUT_HW_ERROR);
-        return;
+    if (msi && msi->first_irq && msi->num) {
+        if (ioa_intr_num >= msi->num) {
+            rtas_st(rets, 0, 1); /* no interrupt assigned */
+            return;
+        }
+        intr_src_num = msi->first_irq + ioa_intr_num;
+        trigger = 1; /* edge */
+    } else {
+        /*
+         * Without MSIs the function signals its INTx pin. LoPAR says the
+         * call reports that LSI too, and AIX gets its PCI interrupts
+         * only this way.
+         */
+        PCIINTxRoute route;
+
+        if (pci_intx(pdev) < 0 || ioa_intr_num) {
+            rtas_st(rets, 0, 1); /* no interrupt assigned */
+            return;
+        }
+        route = pci_device_route_intx_to_irq(pdev, pci_intx(pdev));
+        if (route.mode != PCI_INTX_ENABLED) {
+            rtas_st(rets, 0, RTAS_OUT_HW_ERROR);
+            return;
+        }
+        intr_src_num = route.irq;
+        trigger = 0; /* level */
     }
-    intr_src_num = msi->first_irq + ioa_intr_num;
     trace_spapr_pci_rtas_ibm_query_interrupt_source_number(ioa_intr_num,
                                                            intr_src_num);
 
     rtas_st(rets, 0, RTAS_OUT_SUCCESS);
     rtas_st(rets, 1, intr_src_num);
-    rtas_st(rets, 2, 1);/* 0 == level; 1 == edge */
+    rtas_st(rets, 2, trigger);
 }
 
 static void rtas_ibm_set_eeh_option(PowerPCCPU *cpu,
@@ -521,15 +543,25 @@ static void rtas_ibm_get_config_addr_info2(PowerPCCPU *cpu,
         goto param_error_exit;
     }
 
+    option = rtas_ld(args, 3);
     if (!spapr_phb_eeh_available(sphb)) {
-        goto param_error_exit;
+        /*
+         * Without EEH no device is in a PE. Say so, instead of failing:
+         * AIX drivers treat an error here as fatal, while Linux handles
+         * both answers the same way.
+         */
+        if (option != RTAS_GET_PE_MODE) {
+            goto param_error_exit;
+        }
+        rtas_st(rets, 0, RTAS_OUT_SUCCESS);
+        rtas_st(rets, 1, RTAS_PE_MODE_NONE);
+        return;
     }
 
     /*
      * We always have PE address of form "00BB0001". "BB"
      * represents the bus number of PE's primary bus.
      */
-    option = rtas_ld(args, 3);
     switch (option) {
     case RTAS_GET_PE_ADDR:
         addr = rtas_ld(args, 0);
@@ -1340,6 +1372,44 @@ char *spapr_pci_fw_dev_name(PCIDevice *dev)
     }
 }
 
+/*
+ * "compatible" as in the PCI bus binding, most specific first. AIX finds
+ * the driver for a device from its pciVVVV,DDDD entry.
+ */
+static void spapr_dt_pci_compatible(void *fdt, int offset, PCIDevice *dev)
+{
+    const char *bus = pci_is_express(dev) ? "pciex" : "pci";
+    uint32_t vendor_id = pci_default_read_config(dev, PCI_VENDOR_ID, 2);
+    uint32_t device_id = pci_default_read_config(dev, PCI_DEVICE_ID, 2);
+    uint32_t revision_id = pci_default_read_config(dev, PCI_REVISION_ID, 1);
+    uint32_t ccode = pci_default_read_config(dev, PCI_CLASS_PROG, 3);
+    uint32_t ssvid = pci_default_read_config(dev, PCI_SUBSYSTEM_VENDOR_ID, 2);
+    uint32_t ssid = pci_default_read_config(dev, PCI_SUBSYSTEM_ID, 2);
+    g_autoptr(GString) compat = g_string_new(NULL);
+
+    if (ssvid) {
+        g_string_append_printf(compat, "%s%x,%x.%x.%x.%x", bus, vendor_id,
+                               device_id, ssvid, ssid, revision_id);
+        g_string_append_c(compat, '\0');
+        g_string_append_printf(compat, "%s%x,%x.%x.%x", bus, vendor_id,
+                               device_id, ssvid, ssid);
+        g_string_append_c(compat, '\0');
+        g_string_append_printf(compat, "%s%x,%x", bus, ssvid, ssid);
+        g_string_append_c(compat, '\0');
+    }
+    g_string_append_printf(compat, "%s%x,%x.%x", bus, vendor_id, device_id,
+                           revision_id);
+    g_string_append_c(compat, '\0');
+    g_string_append_printf(compat, "%s%x,%x", bus, vendor_id, device_id);
+    g_string_append_c(compat, '\0');
+    g_string_append_printf(compat, "%sclass,%06x", bus, ccode);
+    g_string_append_c(compat, '\0');
+    g_string_append_printf(compat, "%sclass,%04x", bus, ccode >> 8);
+    g_string_append_c(compat, '\0');
+
+    _FDT(fdt_setprop(fdt, offset, "compatible", compat->str, compat->len));
+}
+
 /* create OF node for pci device and required OF DT properties */
 static int spapr_dt_pci_device(SpaprPhbState *sphb, PCIDevice *dev,
                                void *fdt, int parent_offset)
@@ -1369,6 +1439,7 @@ static int spapr_dt_pci_device(SpaprPhbState *sphb, PCIDevice *dev,
     _FDT(fdt_setprop_cell(fdt, offset, "revision-id", revision_id));
 
     _FDT(fdt_setprop_cell(fdt, offset, "class-code", ccode));
+    spapr_dt_pci_compatible(fdt, offset, dev);
     if (irq_pin) {
         _FDT(fdt_setprop_cell(fdt, offset, "interrupts", irq_pin));
     }

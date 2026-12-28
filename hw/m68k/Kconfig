@@ -19,6 +19,26 @@ config NEXTCUBE
     select FRAMEBUFFER
     select ESCC
     select EMPTY_SLOT
+    select ESP
+    select ADB
+    select OR_IRQ
+
+config NCR_TOWER
+    bool
+    default y
+    depends on M68K
+    select AM9513
+    select MM58167
+    select UPD7201
+
+config LISA
+    bool
+    default y
+    depends on M68K
+    select VIA6522
+    select M6502
+    select ESCC
+    select FRAMEBUFFER
 
 config Q800
     bool
@@ -36,6 +56,19 @@ config Q800
     select IOSB
     select ASC
 
+config MACII
+    bool
+    default y
+    depends on M68K
+    select MAC_VIA
+    select NUBUS
+    select MACFB
+    select ESCC
+    select SCSI
+    select OR_IRQ
+    select ASC
+    select NUBUS_AE6
+
 config M68K_VIRT
     bool
     default y
@@ -46,3 +79,25 @@ config M68K_VIRT
     select GOLDFISH_TTY
     select GOLDFISH_RTC
     select VIRTIO_MMIO
+
+config HP300
+    bool
+    default y
+    depends on M68K
+    select SERIAL
+    select FRAMEBUFFER
+    select SCSI
+    select MC6840
+    select PCNET_COMMON
+
+config ATARI_TT
+    bool
+    default y
+    depends on M68K
+    select FRAMEBUFFER
+    select ESCC
+    select SCSI
+    select PCNET_COMMON
+    select ATARI_ETHERNEC
+    select ISA_BUS
+    select ET3000

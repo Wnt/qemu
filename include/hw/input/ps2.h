@@ -75,6 +75,10 @@ struct PS2KbdState {
     int ledstate;
     bool need_high_bit;
     unsigned int modifiers; /* bitmask of MOD_* constants above */
+    /* set3-key-types: per-key type and state, scancode set 3 */
+    bool set3_key_types;
+    uint8_t key_type[256];  /* KBD_KEY_BREAK | KBD_KEY_TYPEMATIC */
+    bool key_down[256];
 };
 
 #define TYPE_PS2_KBD_DEVICE "ps2-kbd"
@@ -94,6 +98,11 @@ struct PS2MouseState {
     int mouse_dz;
     int mouse_dw;
     uint8_t mouse_buttons;
+    uint8_t mouse_sent_buttons; /* buttons in the last queued packet */
+    QEMUTimer *mouse_timer;
+    int64_t mouse_next; /* when the sample rate allows the next motion packet */
+    bool rate_limit;
+    bool wheel;
 };
 
 #define TYPE_PS2_MOUSE_DEVICE "ps2-mouse"
@@ -110,6 +119,7 @@ void ps2_queue_3(PS2State *s, int b1, int b2, int b3);
 void ps2_queue_4(PS2State *s, int b1, int b2, int b3, int b4);
 void ps2_keyboard_set_translation(PS2KbdState *s, int mode);
 void ps2_mouse_fake_event(PS2MouseState *s);
+void ps2_mouse_flush_motion(PS2MouseState *s);
 int ps2_queue_empty(PS2State *s);
 
 #endif /* HW_PS2_H */

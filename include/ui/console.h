@@ -173,6 +173,15 @@ typedef struct DisplayScanout {
 typedef struct DisplayState DisplayState;
 typedef struct DisplayGLCtx DisplayGLCtx;
 
+/* The window on the host that shows a console */
+typedef struct QemuConsoleWindow {
+    const char *title;          /* the display's: copy it to keep it */
+    int x, y, w, h;             /* on the host's desktop, without its frame */
+    bool hidden;
+    bool minimized;
+    bool focused;               /* it has the host's keyboard */
+} QemuConsoleWindow;
+
 typedef struct DisplayChangeListenerOps {
     const char *dpy_name;
 
@@ -205,6 +214,9 @@ typedef struct DisplayChangeListenerOps {
     /* optional */
     void (*dpy_cursor_define)(DisplayChangeListener *dcl,
                               QEMUCursor *cursor);
+    /* optional: see qemu_console_window(); false if it has no window */
+    bool (*dpy_window)(DisplayChangeListener *dcl, bool raise,
+                       QemuConsoleWindow *win);
 
     /* required if GL */
     void (*dpy_gl_scanout_disable)(DisplayChangeListener *dcl);
@@ -329,6 +341,34 @@ enum {
     GRAPHIC_FLAGS_DMABUF   = 1 << 1,
 };
 
+/*
+ * Where a display card draws its hardware cursor.  @x, @y is the
+ * top-left corner of the cursor image in framebuffer pixels; @w, @h is
+ * its size.  The hotspot inside the image is not known to the card.
+ * @shape tells cursor images apart: it changes when the guest loads
+ * another image, which may have its hotspot elsewhere.  0 if the card
+ * does not say; cards fill it with qemu_cursor_shape().
+ */
+typedef struct QemuCursorState {
+    bool visible;
+    int x, y;
+    int w, h;
+    uint32_t shape;
+    /*
+     * Not a cursor image but the pointer itself: the hotspot is at @x,
+     * @y, and @w x @h is one guest pixel (more than one framebuffer
+     * pixel on a screen that shows its pixels doubled), so there is no
+     * hotspot to learn and a target anywhere in the box is reached.
+     */
+    bool exact;
+} QemuCursorState;
+
+/*
+ * Fold @len bytes of a cursor image into @shape (start with 0), for
+ * QemuCursorState.shape.  Never returns 0.
+ */
+uint32_t qemu_cursor_shape(uint32_t shape, const void *data, size_t len);
+
 typedef struct GraphicHwOps {
     int (*get_flags)(void *opaque); /* optional, default 0 */
     void (*invalidate)(void *opaque);
@@ -342,6 +382,11 @@ typedef struct GraphicHwOps {
     void (*text_update)(void *opaque, uint32_t *text);
     void (*ui_info)(void *opaque, uint32_t head, QemuUIInfo *info);
     void (*gl_block)(void *opaque, bool block);
+    /*
+     * Optional: report the hardware cursor.  Returns false if the card
+     * has no hardware cursor in use.  Must not change any state.
+     */
+    bool (*cursor_state)(void *opaque, QemuCursorState *cs);
 } GraphicHwOps;
 
 QemuConsole *qemu_graphic_console_create(DeviceState *dev, uint32_t head,
@@ -350,12 +395,27 @@ QemuConsole *qemu_graphic_console_create(DeviceState *dev, uint32_t head,
 void qemu_graphic_console_set_hwops(QemuConsole *con,
                                     const GraphicHwOps *hw_ops,
                                     void *opaque);
+void qemu_graphic_console_get_hwops(QemuConsole *con,
+                                    const GraphicHwOps **hw_ops,
+                                    void **opaque);
 void qemu_graphic_console_close(QemuConsole *con);
 
 void qemu_console_hw_update(QemuConsole *con);
 void qemu_console_hw_update_done(QemuConsole *con);
 void qemu_console_hw_invalidate(QemuConsole *con);
 void qemu_console_hw_text_update(QemuConsole *con, uint32_t *chardata);
+bool qemu_console_hw_cursor_state(QemuConsole *con, QemuCursorState *cs);
+
+/*
+ * Where the guest's own software draws the pointer on a card that has
+ * no hardware cursor, as the board knows it (TOS's Line-A variables on
+ * the Atari TT's VME graphics card): asked when the card's cursor_state
+ * has nothing.  The same rules as GraphicHwOps.cursor_state.
+ */
+typedef bool (*QemuCursorSource)(void *opaque, QemuConsole *con,
+                                 QemuCursorState *cs);
+void qemu_console_set_cursor_source(QemuConsole *con, QemuCursorSource fn,
+                                    void *opaque);
 void qemu_console_hw_gl_block(QemuConsole *con, bool block);
 
 void qemu_console_early_init(void);
@@ -372,6 +432,18 @@ bool qemu_console_is_graphic(QemuConsole *con);
 bool qemu_console_is_fixedsize(QemuConsole *con);
 bool qemu_console_is_gl_blocked(QemuConsole *con);
 char *qemu_console_get_label(QemuConsole *con);
+/*
+ * Fill @win with the state of the window on the host that shows @con, and
+ * bring it to the front first if @raise. The host may take a moment to do
+ * that. Returns false if no display has a window for @con.
+ */
+bool qemu_console_window(QemuConsole *con, bool raise, QemuConsoleWindow *win);
+/*
+ * The start of a display window's title: "LEMU/<ui> <width>x<height>
+ * <target>", such as "LEMU/SDL 1024x768 alpha". A size of 0 leaves the
+ * size out.
+ */
+char *qemu_display_title(const char *ui, int width, int height);
 int qemu_console_get_index(QemuConsole *con);
 uint32_t qemu_console_get_head(QemuConsole *con);
 int qemu_console_get_width(QemuConsole *con, int fallback);
@@ -384,6 +456,12 @@ void qemu_console_set_window_id(QemuConsole *con, int window_id);
 void qemu_console_resize(QemuConsole *con, int width, int height);
 DisplaySurface *qemu_console_surface(QemuConsole *con);
 void coroutine_fn qemu_console_co_wait_update(QemuConsole *con);
+#ifdef CONFIG_PIXMAN
+pixman_image_t *coroutine_fn
+qemu_console_co_capture(QemuConsole *con, const ScreenRegion *region,
+                        double scale, Error **errp);
+char *qemu_console_save_screenshot(QemuConsole *con, Error **errp);
+#endif
 
 /* console-gl.c */
 #ifdef CONFIG_OPENGL

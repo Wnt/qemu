@@ -1,10 +1,20 @@
 # See docs/devel/tracing.rst for syntax documentation.
 
+# lpc47b27.c
+lpc47b27_config_read(uint8_t addr, uint8_t ldn, uint8_t index, uint8_t value) "addr 0x%02x LDN 0x%02x index 0x%02x value 0x%02x"
+lpc47b27_config_write(uint8_t addr, uint8_t ldn, uint8_t index, uint8_t value) "addr 0x%02x LDN 0x%02x index 0x%02x value 0x%02x"
+lpc47b27_parallel_read(uint16_t addr, uint8_t value) "addr 0x%03x value 0x%02x"
+lpc47b27_parallel_write(uint16_t addr, uint8_t value) "addr 0x%03x value 0x%02x"
+
 # isa-superio.c
 superio_create_parallel(int id, uint16_t base, unsigned int irq) "id=%d, base 0x%03x, irq %u"
 superio_create_serial(int id, uint16_t base, unsigned int irq) "id=%d, base 0x%03x, irq %u"
 superio_create_floppy(int id, uint16_t base, unsigned int irq) "id=%d, base 0x%03x, irq %u"
 superio_create_ide(int id, uint16_t base, unsigned int irq) "id=%d, base 0x%03x, irq %u"
+
+# i82091aa.c
+i82091aa_io_read(uint64_t addr, uint8_t index, uint8_t val) "read addr=0x%" PRIx64 " index=0x%02x val=0x%02x"
+i82091aa_io_write(uint64_t addr, uint8_t index, uint64_t val) "write addr=0x%" PRIx64 " index=0x%02x val=0x%02" PRIx64
 
 # pc87312.c
 pc87312_io_read(uint32_t addr, uint32_t val) "read addr=0x%x val=0x%x"
@@ -22,6 +32,25 @@ via_pm_io_read(uint32_t addr, uint32_t val, int len) "addr 0x%x val 0x%x len 0x%
 via_pm_io_write(uint32_t addr, uint32_t val, int len) "addr 0x%x val 0x%x len 0x%x"
 via_superio_read(uint8_t addr, uint8_t val) "addr 0x%x val 0x%x"
 via_superio_write(uint8_t addr, uint32_t val) "addr 0x%x val 0x%x"
+
+# m1543.c
+m1543_request_i8259_irq(int level) "level=%d"
+m1543_set_irq_pic(int irq, int level) "irq=%d level=%d"
+m1543_isa_write(uint32_t addr, uint32_t val, int len) "addr=0x%x val=0x%x len=%u"
+m1543_pm_read(uint32_t addr, uint32_t val, int len) "addr=0x%x val=0x%x len=%u"
+m1543_pm_write(uint32_t addr, uint32_t val, int len) "addr=0x%x val=0x%x len=%u"
+m1543_pm_io_read(uint32_t addr, uint32_t val, int len) "addr=0x%x val=0x%x len=%u"
+m1543_pm_io_write(uint32_t addr, uint32_t val, int len) "addr=0x%x val=0x%x len=%u"
+m1543_superio_read(uint32_t addr, uint32_t val) "addr=0x%x val=0x%x"
+m1543_superio_write(uint32_t addr, uint32_t val) "addr=0x%x val=0x%x"
+m1543_superio_cfg_read(uint32_t dev, uint32_t addr, uint32_t val) "dev=0x%x addr=0x%x val=0x%x"
+m1543_superio_cfg_write(uint32_t dev, uint32_t addr, uint32_t val) "dev=0x%x addr=0x%x val=0x%x"
+m1543_superio_cfg_commit(const char *device, uint32_t logical_dev, int instance, uint32_t enabled, uint32_t iobase) "device=%s%d logical_dev=0x%x iobase=0x%x enabled=%d"
+m1543_ioport80_write(uint32_t val) "val=0x%02x"
+m1543_ioport92_read(uint8_t val) "val=0x%02x"
+m1543_ioport92_write(uint8_t val) "val=0x%02x"
+m1543_intx_pin_to_irq(int pin, int irq) "pin=%d irq=%d"
+m1543_set_irq(int irq, int level) "irq=%d level=%d"
 
 # lpc_ich9.c
 ich9_cc_write(uint64_t addr, uint64_t val, unsigned len) "addr=0x%"PRIx64 " val=0x%"PRIx64 " len=%u"

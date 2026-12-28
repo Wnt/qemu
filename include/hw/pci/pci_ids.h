@@ -163,7 +163,9 @@
 
 #define PCI_VENDOR_ID_LSI_LOGIC          0x1000
 #define PCI_DEVICE_ID_LSI_53C810         0x0001
+#define PCI_DEVICE_ID_LSI_53C875         0x000f
 #define PCI_DEVICE_ID_LSI_53C895A        0x0012
+#define PCI_DEVICE_ID_LSI_53C1030        0x0030
 #define PCI_DEVICE_ID_LSI_SAS1068        0x0054
 #define PCI_DEVICE_ID_LSI_SAS1078        0x0060
 #define PCI_DEVICE_ID_LSI_SAS0079        0x0079
@@ -174,7 +176,9 @@
 #define PCI_DEVICE_ID_NS_87560_USB       0x0012
 
 #define PCI_VENDOR_ID_DEC                0x1011
+#define PCI_DEVICE_ID_DEC_21154          0x0026
 #define PCI_DEVICE_ID_DEC_21143          0x0019
+#define PCI_DEVICE_ID_DEC_21041          0x0014
 
 #define PCI_VENDOR_ID_CIRRUS             0x1013
 
@@ -188,9 +192,18 @@
 
 #define PCI_VENDOR_ID_TI                 0x104c
 
+#define PCI_VENDOR_ID_S3                 0x5333
+#define PCI_DEVICE_ID_S3_TRIO            0x8811
+#define PCI_DEVICE_ID_S3_VISION864       0x88c1
+
 #define PCI_VENDOR_ID_MOTOROLA           0x1057
+#define PCI_DEVICE_ID_MOTOROLA_MPC105    0x0001
 #define PCI_DEVICE_ID_MOTOROLA_MPC106    0x0002
 #define PCI_DEVICE_ID_MOTOROLA_RAVEN     0x4801
+
+#define PCI_VENDOR_ID_WEITEK             0x100e
+#define PCI_DEVICE_ID_WEITEK_P9000       0x9001
+#define PCI_DEVICE_ID_WEITEK_P9100       0x9100
 
 #define PCI_VENDOR_ID_APPLE              0x106b
 #define PCI_DEVICE_ID_APPLE_UNI_N_AGP    0x0020
@@ -209,6 +222,7 @@
 
 #define PCI_VENDOR_ID_CMD                0x1095
 #define PCI_DEVICE_ID_CMD_646            0x0646
+#define PCI_DEVICE_ID_CMD_649            0x0649
 
 #define PCI_VENDOR_ID_REALTEK            0x10ec
 #define PCI_DEVICE_ID_REALTEK_8139       0x8139
@@ -284,6 +298,7 @@
 #define PCI_DEVICE_ID_XEN_PLATFORM       0x0001
 
 #define PCI_VENDOR_ID_NEC                0x1033
+#define PCI_DEVICE_ID_NEC_OHCI           0x0035
 #define PCI_DEVICE_ID_NEC_UPD720200      0x0194
 
 #define PCI_VENDOR_ID_TEWS               0x1498
@@ -295,6 +310,12 @@
 #define PCI_VENDOR_ID_SYNOPSYS           0x16C3
 
 #define PCI_VENDOR_ID_NVIDIA             0x10de
+
+#define PCI_VENDOR_ID_AL                 0x10b9
+#define PCI_DEVICE_ID_AL_M1533           0x1533
+#define PCI_DEVICE_ID_AL_M5229           0x5229
+#define PCI_DEVICE_ID_AL_M5237           0x5237
+#define PCI_DEVICE_ID_AL_M7101           0x7101
 
 #define PCI_VENDOR_ID_ASPEED             0x1A03
 

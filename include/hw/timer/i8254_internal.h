@@ -55,6 +55,7 @@ struct PITCommonState {
     MemoryRegion ioports;
     uint32_t iobase;
     PITChannelState channels[3];
+    bool idle_at_reset; /* counter 0 idle until programmed */
 };
 
 struct PITCommonClass {
@@ -66,6 +67,12 @@ struct PITCommonClass {
     void (*pre_save)(PITCommonState *s);
     void (*post_load)(PITCommonState *s);
 };
+
+/* modes 0 and 4 do not count while GATE is low */
+static inline bool pit_counting(PITChannelState *s)
+{
+    return s->gate || (s->mode != 0 && s->mode != 4);
+}
 
 int pit_get_out(PITChannelState *s, int64_t current_time);
 int64_t pit_get_next_transition_time(PITChannelState *s, int64_t current_time);

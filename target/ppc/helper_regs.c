@@ -18,16 +18,19 @@
  */
 
 #include "qemu/osdep.h"
+#include "exec/tb-flush.h"
 #include "cpu.h"
 #include "qemu/main-loop.h"
 #include "exec/cputlb.h"
 #include "system/kvm.h"
 #include "system/tcg.h"
+#include "trace.h"
 #include "helper_regs.h"
 #include "power8-pmu.h"
 #include "cpu-models.h"
 #include "spr_common.h"
 #include "internal.h"
+#include "exec/helper-proto.h"
 
 /* Swap temporary saved registers with GPRs */
 void hreg_swap_gpr_tgpr(CPUPPCState *env)
@@ -164,6 +167,34 @@ static uint32_t hreg_compute_hflags_value(CPUPPCState *env)
 
     if (msr_is_64bit(env, msr)) {
         hflags |= 1 << HFLAGS_64;
+    }
+    if (ppc_flags & POWERPC_FLAG_601) {
+        /*
+         * The 601 has no MSR[LE] and no MSR[ILE]: HID0[LM] alone selects
+         * big- or little-endian mode, for data and instruction fetch, and
+         * the PReP latch does not gate its data path.
+         */
+        if (env->spr[SPR_HID0] & HID0_6XX_LE_MUNGE) {
+            hflags |= 1 << HFLAGS_LE;
+        }
+    } else {
+        if (env->le_latch_present && !env->platform_le) {
+            hflags |= 1 << HFLAGS_DATA_BE;
+        }
+        if (env->platform_le_governs_fetch) {
+            msr_mask &= ~(1 << MSR_LE);
+            if (env->platform_le) {
+                hflags |= 1 << HFLAGS_LE;
+            }
+        } else if (env->platform_le_fetch) {
+            hflags |= 1 << HFLAGS_LE;
+        }
+    }
+    if (env->fetch_shadow > 0) {
+        /* Still executing what was prefetched before the switch. */
+        msr_mask &= ~(1 << MSR_LE);
+        hflags = (hflags & ~(1u << HFLAGS_LE)) |
+                 ((uint32_t)env->fetch_shadow_le << HFLAGS_LE);
     }
     if ((ppc_flags & POWERPC_FLAG_SPE) && (msr & (1 << MSR_SPE))) {
         hflags |= 1 << HFLAGS_SPE;
@@ -517,6 +548,11 @@ void register_generic_sprs(PowerPCCPU *cpu)
         }
     }
 
+    /* The 601 has an RTC instead of a time base */
+    if (env->flags & POWERPC_FLAG_601) {
+        return;
+    }
+
     /* Time base */
 #if defined(TARGET_PPC64)
     spr_register(env, SPR_TBL, "TB",
@@ -545,11 +581,11 @@ void register_generic_sprs(PowerPCCPU *cpu)
     } else {
         spr_register(env, SPR_WR_TBL, "TBL",
                      SPR_NOACCESS, SPR_NOACCESS,
-                     SPR_NOACCESS, &spr_write_tbl,
+                     &spr_read_tbl, &spr_write_tbl,
                      0x00000000);
         spr_register(env, SPR_WR_TBU, "TBU",
                      SPR_NOACCESS, SPR_NOACCESS,
-                     SPR_NOACCESS, &spr_write_tbu,
+                     &spr_read_tbu, &spr_write_tbu,
                      0x00000000);
     }
 #endif
@@ -815,4 +851,94 @@ void register_usprgh_sprs(CPUPPCState *env)
                  &spr_read_ureg, SPR_NOACCESS,
                  &spr_read_ureg, SPR_NOACCESS,
                  0x00000000);
+}
+
+void ppc_set_platform_le(CPUPPCState *env, bool le)
+{
+    bool is_601 = env->flags & POWERPC_FLAG_601;
+    bool hid0_le = !!(env->spr[SPR_HID0] & HID0_6XX_LE_MUNGE);
+    /*
+     * On the 601 HID0[LM] is the endian mode of the CPU itself and the
+     * latch only tells the rest of the board, so it does not govern fetch.
+     */
+    bool governs = !is_601 && hid0_le;
+    bool fetch_le = is_601 ? hid0_le : (le && governs);
+
+    trace_ppc_platform_le_latch(le, hid0_le, fetch_le, (uint32_t)env->msr,
+                                !!(env->msr & (1ull << MSR_LE)));
+
+    if (!env->le_latch_present || env->platform_le != le ||
+        env->platform_le_fetch != fetch_le ||
+        env->platform_le_governs_fetch != governs) {
+        bool old_le = env->hflags & (1 << HFLAGS_LE);
+
+        env->le_latch_present = true;
+        env->platform_le = le;
+        env->platform_le_fetch = fetch_le;
+        env->platform_le_governs_fetch = governs;
+        hreg_compute_hflags(env);
+        ppc_fetch_order_switched(env, old_le);
+    }
+}
+
+/* The 601 switches big- and little-endian mode with HID0[LM]. */
+void HELPER(store_hid0_601)(CPUPPCState *env, target_ulong val)
+{
+    bool old_le = env->hflags & (1 << HFLAGS_LE);
+    bool new_le;
+
+    env->spr[SPR_HID0] = (uint32_t)val;
+    ppc_set_platform_le(env, env->platform_le);
+    new_le = env->hflags & (1 << HFLAGS_LE);
+    if (old_le == new_le) {
+        return;
+    }
+    /*
+     * Going little-endian, only the eight queued instructions keep the old
+     * order. Going big-endian, the 601 keeps fetching little-endian until
+     * the instruction stream is refetched by a branch, sc, rfi or isync;
+     * HELPER(fetch_shadow_step) ends the window at that instruction.
+     *
+     * Firmware depends on the longer window: after clearing HID0[LM] it runs
+     * a little-endian-encoded rfi, and a short window decodes that rfi as a
+     * big-endian oris and falls through into an invalid opcode at 0x700.
+     */
+    env->fetch_shadow = old_le ? PPC_FETCH_SHADOW_601_LEAVE
+                               : PPC_FETCH_SHADOW_601;
+    env->fetch_shadow_le = old_le;
+    hreg_compute_hflags(env);
+}
+
+void ppc_fetch_order_switched(CPUPPCState *env, bool old_le)
+{
+    bool new_le = env->hflags & (1 << HFLAGS_LE);
+
+    if (new_le == old_le || env->fetch_shadow > 0) {
+        return;
+    }
+    /*
+     * The 6xx keeps executing what it prefetched in the old order, up to
+     * PPC_FETCH_SHADOW instructions or until a branch, sc, rfi or isync.
+     * The 601 sets its own, longer window in HELPER(store_hid0_601) when
+     * HID0[LM] actually changes.
+     */
+    if (!(env->flags & POWERPC_FLAG_601)) {
+        env->fetch_shadow = PPC_FETCH_SHADOW;
+        env->fetch_shadow_le = old_le;
+        hreg_compute_hflags(env);
+    }
+    queue_tb_flush(env_cpu(env));
+    cpu_interrupt_exittb(env_cpu(env));
+}
+
+/* Runs at the start of each instruction in the shadow. */
+void HELPER(fetch_shadow_step)(CPUPPCState *env, uint32_t ends)
+{
+    if (env->fetch_shadow <= 0) {
+        return;
+    }
+    if (--env->fetch_shadow == 0 || ends) {
+        env->fetch_shadow = 0;
+        hreg_compute_hflags(env);
+    }
 }

@@ -234,6 +234,70 @@ void qemu_console_hw_text_update(QemuConsole *con, uint32_t *chardata)
     }
 }
 
+uint32_t qemu_cursor_shape(uint32_t shape, const void *data, size_t len)
+{
+    const uint8_t *p = data;
+    uint32_t h = shape ? shape : 2166136261u;   /* FNV-1a */
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        h = (h ^ p[i]) * 16777619u;
+    }
+    return h ? h : 1;
+}
+
+bool qemu_console_hw_cursor_state(QemuConsole *con, QemuCursorState *cs)
+{
+    QemuGraphicConsole *gc;
+
+    memset(cs, 0, sizeof(*cs));
+    if (!con) {
+        return false;
+    }
+    if (con->hw_ops && con->hw_ops->cursor_state &&
+        con->hw_ops->cursor_state(con->hw, cs)) {
+        return true;
+    }
+    memset(cs, 0, sizeof(*cs));
+    if (con->cursor_source &&
+        con->cursor_source(con->cursor_source_opaque, con, cs)) {
+        return true;
+    }
+    /*
+     * A card that hands its cursor to the display instead of drawing it
+     * (qemu_console_set_cursor, qemu_console_set_mouse) gives the
+     * hotspot's position.
+     */
+    memset(cs, 0, sizeof(*cs));
+    if (!QEMU_IS_GRAPHIC_CONSOLE(con)) {
+        return false;
+    }
+    gc = QEMU_GRAPHIC_CONSOLE(con);
+    if (!gc->cursor) {
+        return false;
+    }
+    cs->visible = gc->cursor_on;
+    cs->x = gc->cursor_x - gc->cursor->hot_x;
+    cs->y = gc->cursor_y - gc->cursor->hot_y;
+    cs->w = gc->cursor->width;
+    cs->h = gc->cursor->height;
+    cs->shape = qemu_cursor_shape(0, gc->cursor->data,
+                                  gc->cursor->width * gc->cursor->height *
+                                  sizeof(gc->cursor->data[0]));
+    cs->shape = qemu_cursor_shape(cs->shape, &gc->cursor->hot_x,
+                                  sizeof(gc->cursor->hot_x));
+    cs->shape = qemu_cursor_shape(cs->shape, &gc->cursor->hot_y,
+                                  sizeof(gc->cursor->hot_y));
+    return true;
+}
+
+void qemu_console_set_cursor_source(QemuConsole *con, QemuCursorSource fn,
+                                    void *opaque)
+{
+    con->cursor_source = fn;
+    con->cursor_source_opaque = opaque;
+}
+
 static void displaychangelistener_gfx_switch(DisplayChangeListener *dcl,
                                              struct DisplaySurface *new_surface,
                                              bool update)
@@ -883,6 +947,19 @@ void qemu_console_text_resize(QemuConsole *con, int w, int h)
     }
 }
 
+bool qemu_console_window(QemuConsole *con, bool raise, QemuConsoleWindow *win)
+{
+    DisplayChangeListener *dcl;
+
+    QLIST_FOREACH(dcl, &con->ds->listeners, next) {
+        if (dcl->con == con && dcl->ops->dpy_window &&
+            dcl->ops->dpy_window(dcl, raise, win)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void qemu_console_set_mouse(QemuConsole *c, int x, int y, bool on)
 {
     QemuGraphicConsole *con = QEMU_GRAPHIC_CONSOLE(c);
@@ -1131,6 +1208,14 @@ void qemu_graphic_console_set_hwops(QemuConsole *con,
     con->hw = opaque;
 }
 
+void qemu_graphic_console_get_hwops(QemuConsole *con,
+                                    const GraphicHwOps **hw_ops,
+                                    void **opaque)
+{
+    *hw_ops = con->hw_ops;
+    *opaque = con->hw;
+}
+
 QemuConsole *qemu_graphic_console_create(DeviceState *dev, uint32_t head,
                                          const GraphicHwOps *hw_ops,
                                          void *opaque)
@@ -1224,6 +1309,9 @@ QemuConsole *qemu_console_lookup_by_device(DeviceState *dev, uint32_t head)
     uint32_t h;
 
     QTAILQ_FOREACH(con, &consoles, next) {
+        if (!QEMU_IS_GRAPHIC_CONSOLE(con)) {
+            continue;
+        }
         obj = object_property_get_link(OBJECT(con),
                                        "device", &error_abort);
         if (DEVICE(obj) != dev) {

@@ -9,6 +9,7 @@
 #define TARGET_MIPS_TRANSLATE_H
 
 #include "cpu.h"
+#include "internal.h"
 #include "tcg/tcg-op.h"
 #include "exec/translator.h"
 #include "exec/helper-gen.h"
@@ -22,6 +23,7 @@ typedef struct DisasContext {
     target_ulong page_start;
     uint32_t opcode;
     uint64_t insn_flags;
+    enum mips_mmu_types mmu_type;
     int32_t CP0_Config0;
     int32_t CP0_Config1;
     int32_t CP0_Config2;
@@ -52,6 +54,10 @@ typedef struct DisasContext {
     bool mi;
     int gi;
     bool crcp;
+    bool nt_idle;
+    bool irix_idle;
+    bool hostcall;
+    int r3k_fetch_cost;     /* extra icount for each instruction */
 } DisasContext;
 
 #define DISAS_STOP       DISAS_TARGET_0

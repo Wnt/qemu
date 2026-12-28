@@ -1,0 +1,6 @@
+[wrap-git]
+url = https://github.com/aaru-dps/libaaruformat.git
+# v1.0.0-beta4.3 (Widget sector headers in their own format)
+revision = 1bc26a520ef6738320818ac14e3be044f9322a3b
+clone-recursive = true
+method = cmake

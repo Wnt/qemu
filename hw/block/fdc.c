@@ -1043,6 +1043,24 @@ static const VMStateDescription vmstate_fdc_result_timer = {
     }
 };
 
+static bool fdc_seek_timer_needed(void *opaque)
+{
+    FDCtrl *s = opaque;
+
+    return timer_pending(s->seek_timer);
+}
+
+static const VMStateDescription vmstate_fdc_seek_timer = {
+    .name = "fdc/seek_timer",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = fdc_seek_timer_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER_PTR(seek_timer, FDCtrl),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static bool fdc_phase_needed(void *opaque)
 {
     FDCtrl *fdctrl = opaque;
@@ -1057,6 +1075,24 @@ static const VMStateDescription vmstate_fdc_phase = {
     .needed = fdc_phase_needed,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(phase, FDCtrl),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+/* Strict PIO keeps SPECIFY.ND separate from DOR. */
+static bool fdc_strict_pio_needed(void *opaque)
+{
+    return ((FDCtrl *)opaque)->strict_pio;
+}
+
+static const VMStateDescription vmstate_fdc_strict_pio = {
+    /* Retain the subsection ID used by the original Jensen implementation. */
+    .name = "fdc/jensen",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = fdc_strict_pio_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(specify_nd, FDCtrl),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -1102,7 +1138,9 @@ const VMStateDescription vmstate_fdc = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_fdc_reset_sensei,
         &vmstate_fdc_result_timer,
+        &vmstate_fdc_seek_timer,
         &vmstate_fdc_phase,
+        &vmstate_fdc_strict_pio,
         NULL
     }
 };
@@ -1129,6 +1167,26 @@ static void fdctrl_raise_irq(FDCtrl *fdctrl)
     FLOPPY_DPRINTF("Set interrupt status to 0x%02x\n", fdctrl->status0);
 }
 
+static void fdctrl_seek_timer(void *opaque)
+{
+    fdctrl_raise_irq(opaque);
+}
+
+static void fdctrl_raise_irq_after(FDCtrl *fdctrl, uint32_t us)
+{
+    if (!us) {
+        fdctrl_raise_irq(fdctrl);
+        return;
+    }
+    timer_mod(fdctrl->seek_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + us * SCALE_US);
+}
+
+static void fdctrl_seek_done(FDCtrl *fdctrl)
+{
+    fdctrl_raise_irq_after(fdctrl, fdctrl->seek_latency_us);
+}
+
 /* Reset controller */
 void fdctrl_reset(FDCtrl *fdctrl, int do_irq)
 {
@@ -1148,6 +1206,7 @@ void fdctrl_reset(FDCtrl *fdctrl, int do_irq)
     fdctrl->msr = FD_MSR_RQM;
     fdctrl->reset_sensei = 0;
     timer_del(fdctrl->result_timer);
+    timer_del(fdctrl->seek_timer);
     /* FIFO state */
     fdctrl->data_pos = 0;
     fdctrl->data_len = 0;
@@ -1472,6 +1531,7 @@ static void fdctrl_stop_transfer(FDCtrl *fdctrl, uint8_t status0,
                                  uint8_t status1, uint8_t status2)
 {
     FDrive *cur_drv;
+    bool dma;
     cur_drv = get_cur_drv(fdctrl);
 
     fdctrl->status0 &= ~(FD_SR0_DS0 | FD_SR0_DS1 | FD_SR0_HEAD);
@@ -1491,7 +1551,8 @@ static void fdctrl_stop_transfer(FDCtrl *fdctrl, uint8_t status0,
     fdctrl->fifo[5] = cur_drv->sect;
     fdctrl->fifo[6] = FD_SECTOR_SC;
     fdctrl->data_dir = FD_DIR_READ;
-    if (fdctrl->dma_chann != -1 && !(fdctrl->msr & FD_MSR_NONDMA)) {
+    dma = fdctrl->dma_chann != -1 && !(fdctrl->msr & FD_MSR_NONDMA);
+    if (dma) {
         IsaDmaClass *k = ISADMA_GET_CLASS(fdctrl->dma);
         k->release_DREQ(fdctrl->dma, fdctrl->dma_chann);
     }
@@ -1499,7 +1560,13 @@ static void fdctrl_stop_transfer(FDCtrl *fdctrl, uint8_t status0,
     fdctrl->msr &= ~FD_MSR_NONDMA;
 
     fdctrl_to_result_phase(fdctrl, 7);
-    fdctrl_raise_irq(fdctrl);
+    /*
+     * The DMA transfer is done at once. A real drive needs the sectors to
+     * go by first, and the DEC OSF/1 floppy driver counts on that: it starts
+     * a READ from its motor timer and clears its motor callback only after
+     * the command is out.
+     */
+    fdctrl_raise_irq_after(fdctrl, dma ? fdctrl->dma_latency_us : 0);
 }
 
 /* Prepare a data transfer (either DMA or FIFO) */
@@ -1558,7 +1625,8 @@ static void fdctrl_start_transfer(FDCtrl *fdctrl, int direction)
 
     /* Check the data rate. If the programmed data rate does not match
      * the currently inserted medium, the operation has to fail. */
-    if ((fdctrl->dsr & FD_DSR_DRATEMASK) != cur_drv->media_rate) {
+    if (!fdctrl->fixed_rate &&
+        (fdctrl->dsr & FD_DSR_DRATEMASK) != cur_drv->media_rate) {
         FLOPPY_DPRINTF("data rate mismatch (fdc=%d, media=%d)\n",
                        fdctrl->dsr & FD_DSR_DRATEMASK, cur_drv->media_rate);
         fdctrl_stop_transfer(fdctrl, FD_SR0_ABNTERM, FD_SR1_MA, 0x00);
@@ -1595,7 +1663,8 @@ static void fdctrl_start_transfer(FDCtrl *fdctrl, int direction)
         fdctrl->data_len *= tmp;
     }
     fdctrl->eot = fdctrl->fifo[6];
-    if (fdctrl->dor & FD_DOR_DMAEN) {
+    if ((fdctrl->dor & FD_DOR_DMAEN) &&
+        !(fdctrl->strict_pio && fdctrl->specify_nd)) {
         /* DMA transfer is enabled. */
         IsaDmaClass *k = ISADMA_GET_CLASS(fdctrl->dma);
 
@@ -1617,6 +1686,11 @@ static void fdctrl_start_transfer(FDCtrl *fdctrl, int direction)
             fdctrl_transfer_handler(fdctrl, fdctrl->dma_chann, 0,
                     fdctrl->data_len);
         }
+        return;
+    }
+    if (fdctrl->strict_pio && direction == FD_DIR_WRITE && cur_drv->ro) {
+        fdctrl_stop_transfer(fdctrl, FD_SR0_ABNTERM | FD_SR0_SEEK,
+                             FD_SR1_NW, 0x00);
         return;
     }
     FLOPPY_DPRINTF("start non-DMA transfer\n");
@@ -1760,6 +1834,28 @@ int fdctrl_transfer_handler(void *opaque, int nchan, int dma_pos, int dma_len)
     return len;
 }
 
+static void fdctrl_pio_ack(FDCtrl *fdctrl)
+{
+    if (fdctrl->strict_pio) {
+        uint8_t status0 = fdctrl->status0;
+
+        fdctrl_reset_irq(fdctrl);
+        fdctrl->status0 = status0;
+    }
+}
+
+static void fdctrl_pio_complete(FDCtrl *fdctrl)
+{
+    /*
+     * 82077AA 4.2.5: EOT without DMA terminal count is an implied TC,
+     * reported as abnormal termination with ST1.EN. This is an expected
+     * end condition for polled reads, including those issued by ARC.
+     * Keep CHRN on the final sector, as in 86Box's non-DMA EOT path.
+     */
+    fdctrl->status0 &= ~FD_SR0_SEEK;
+    fdctrl_stop_transfer(fdctrl, FD_SR0_ABNTERM, FD_SR1_EC, 0);
+}
+
 /* Data register : 0x05 */
 static uint32_t fdctrl_read_data(FDCtrl *fdctrl)
 {
@@ -1783,6 +1879,7 @@ static uint32_t fdctrl_read_data(FDCtrl *fdctrl)
     switch (fdctrl->phase) {
     case FD_PHASE_EXECUTION:
         assert(fdctrl->msr & FD_MSR_NONDMA);
+        fdctrl_pio_ack(fdctrl);
         if (pos == 0) {
             if (fdctrl->data_pos != 0)
                 if (!fdctrl_seek_to_next_sect(fdctrl, cur_drv)) {
@@ -1799,13 +1896,23 @@ static uint32_t fdctrl_read_data(FDCtrl *fdctrl)
         }
 
         if (++fdctrl->data_pos == fdctrl->data_len) {
+            /* Result bytes share the FIFO with short DTL payloads. */
+            retval = fdctrl->fifo[pos];
             fdctrl->msr &= ~FD_MSR_RQM;
+            if (fdctrl->strict_pio) {
+                fdctrl_pio_complete(fdctrl);
+                return retval;
+            }
             fdctrl_stop_transfer(fdctrl, 0x00, 0x00, 0x00);
         }
         break;
 
     case FD_PHASE_RESULT:
         assert(!(fdctrl->msr & FD_MSR_NONDMA));
+        if (fdctrl->data_pos == 0) {
+            /* reading the first result byte clears INT */
+            fdctrl_reset_irq(fdctrl);
+        }
         if (++fdctrl->data_pos == fdctrl->data_len) {
             fdctrl->msr &= ~FD_MSR_RQM;
             fdctrl_to_command_phase(fdctrl);
@@ -2001,6 +2108,36 @@ static void fdctrl_handle_readid(FDCtrl *fdctrl, int direction)
              (NANOSECONDS_PER_SECOND / 50));
 }
 
+/* FORMAT TRACK with DMA: C,H,R,N per sector, sectors filled with fifo[5] */
+static void fdctrl_format_track_dma(FDCtrl *fdctrl, FDrive *cur_drv)
+{
+    IsaDmaClass *k = ISADMA_GET_CLASS(fdctrl->dma);
+    uint8_t id[4], buf[FD_SECTOR_LEN];
+    int n;
+
+    fdctrl->data_state &= ~FD_STATE_FORMAT;
+    if (cur_drv->blk == NULL) {
+        fdctrl_stop_transfer(fdctrl, FD_SR0_ABNTERM, FD_SR1_MA, 0x00);
+        return;
+    }
+    if (cur_drv->ro) {
+        fdctrl_stop_transfer(fdctrl, FD_SR0_ABNTERM | FD_SR0_SEEK,
+                             FD_SR1_NW, 0x00);
+        return;
+    }
+    memset(buf, fdctrl->fifo[5], sizeof(buf));
+    for (n = 0; n < fdctrl->fifo[3]; n++) {
+        if (k->read_memory(fdctrl->dma, fdctrl->dma_chann, id, n * 4, 4) != 4 ||
+            fd_seek(cur_drv, id[1], id[0], id[2], 1) > 1 ||
+            blk_pwrite(cur_drv->blk, fd_offset(cur_drv), FD_SECTOR_LEN,
+                       buf, 0) < 0) {
+            fdctrl_stop_transfer(fdctrl, FD_SR0_ABNTERM, 0x00, 0x00);
+            return;
+        }
+    }
+    fdctrl_stop_transfer(fdctrl, 0x00, 0x00, 0x00);
+}
+
 static void fdctrl_handle_format_track(FDCtrl *fdctrl, int direction)
 {
     FDrive *cur_drv;
@@ -2021,10 +2158,10 @@ static void fdctrl_handle_format_track(FDCtrl *fdctrl, int direction)
 #else
     cur_drv->last_sect = fdctrl->fifo[3];
 #endif
-    /* TODO: implement format using DMA expected by the Bochs BIOS
-     * and Linux fdformat (read 3 bytes per sector via DMA and fill
-     * the sector with the specified fill byte
-     */
+    if ((fdctrl->dor & FD_DOR_DMAEN) && fdctrl->dma_chann != -1) {
+        fdctrl_format_track_dma(fdctrl, cur_drv);
+        return;
+    }
     fdctrl->data_state &= ~FD_STATE_FORMAT;
     fdctrl_stop_transfer(fdctrl, 0x00, 0x00, 0x00);
 }
@@ -2033,10 +2170,14 @@ static void fdctrl_handle_specify(FDCtrl *fdctrl, int direction)
 {
     fdctrl->timer0 = (fdctrl->fifo[1] >> 4) & 0xF;
     fdctrl->timer1 = fdctrl->fifo[2] >> 1;
-    if (fdctrl->fifo[2] & 1)
+    if (fdctrl->strict_pio) {
+        /* DOR bit 3 gates DMA/IRQ pins; it does not select transfer mode. */
+        fdctrl->specify_nd = fdctrl->fifo[2] & 1;
+    } else if (fdctrl->fifo[2] & 1) {
         fdctrl->dor &= ~FD_DOR_DMAEN;
-    else
+    } else {
         fdctrl->dor |= FD_DOR_DMAEN;
+    }
     /* No result back */
     fdctrl_to_command_phase(fdctrl);
 }
@@ -2067,7 +2208,12 @@ static void fdctrl_handle_recalibrate(FDCtrl *fdctrl, int direction)
     fdctrl_to_command_phase(fdctrl);
     /* Raise Interrupt */
     fdctrl->status0 |= FD_SR0_SEEK;
-    fdctrl_raise_irq(fdctrl);
+    if (fdctrl->recal_eqpmt_check &&
+        cur_drv->drive == FLOPPY_DRIVE_TYPE_NONE) {
+        /* without a drive track 0 never shows up */
+        fdctrl->status0 |= FD_SR0_ABNTERM | FD_SR0_EQPMT;
+    }
+    fdctrl_seek_done(fdctrl);
 }
 
 static void fdctrl_handle_sense_interrupt_status(FDCtrl *fdctrl, int direction)
@@ -2107,7 +2253,7 @@ static void fdctrl_handle_seek(FDCtrl *fdctrl, int direction)
     fd_seek(cur_drv, cur_drv->head, fdctrl->fifo[2], cur_drv->sect, 1);
     /* Raise Interrupt */
     fdctrl->status0 |= FD_SR0_SEEK;
-    fdctrl_raise_irq(fdctrl);
+    fdctrl_seek_done(fdctrl);
 }
 
 static void fdctrl_handle_perpendicular_mode(FDCtrl *fdctrl, int direction)
@@ -2296,6 +2442,7 @@ static void fdctrl_write_data(FDCtrl *fdctrl, uint32_t value)
         /* For DMA requests, RQM should be cleared during execution phase, so
          * we would have errored out above. */
         assert(fdctrl->msr & FD_MSR_NONDMA);
+        fdctrl_pio_ack(fdctrl);
 
         /* FIFO data write */
         if (pos == FD_SECTOR_LEN - 1 ||
@@ -2304,9 +2451,21 @@ static void fdctrl_write_data(FDCtrl *fdctrl, uint32_t value)
             if (fd_write_sector(cur_drv, fdctrl->fifo) < 0) {
                 FLOPPY_DPRINTF("error writing sector %d\n",
                                fd_sector(cur_drv));
+                if (fdctrl->strict_pio) {
+                    fdctrl_stop_transfer(fdctrl, FD_SR0_ABNTERM, 0, 0);
+                }
+                break;
+            }
+            if (fdctrl->strict_pio &&
+                fdctrl->data_pos == fdctrl->data_len) {
+                fdctrl_pio_complete(fdctrl);
                 break;
             }
             if (!fdctrl_seek_to_next_sect(fdctrl, cur_drv)) {
+                if (fdctrl->strict_pio) {
+                    fdctrl_stop_transfer(fdctrl, FD_SR0_ABNTERM,
+                                         FD_SR1_EC, 0);
+                }
                 FLOPPY_DPRINTF("error seeking to next sector %d\n",
                                fd_sector(cur_drv));
                 break;
@@ -2328,6 +2487,11 @@ static void fdctrl_write_data(FDCtrl *fdctrl, uint32_t value)
              * as many parameters as this command requires. */
             cmd = get_command(value);
             fdctrl->data_len = cmd->parameters + 1;
+            /* A new command drops an interrupt that was never sensed */
+            if (fdctrl->cmd_drops_irq &&
+                cmd->handler != fdctrl_handle_sense_interrupt_status) {
+                fdctrl_reset_irq(fdctrl);
+            }
             if (cmd->parameters) {
                 fdctrl->msr |= FD_MSR_RQM;
             }
@@ -2379,8 +2543,14 @@ static void fdctrl_result_timer(void *opaque)
     if (cur_drv->last_sect != 0) {
         cur_drv->sect = (cur_drv->sect % cur_drv->last_sect) + 1;
     }
+    if (fdctrl->strict_pio &&
+        (!cur_drv->blk || !blk_is_inserted(cur_drv->blk))) {
+        fdctrl_stop_transfer(fdctrl, FD_SR0_ABNTERM, FD_SR1_MA, 0);
+        return;
+    }
     /* READ_ID can't automatically succeed! */
-    if ((fdctrl->dsr & FD_DSR_DRATEMASK) != cur_drv->media_rate) {
+    if (!fdctrl->fixed_rate &&
+        (fdctrl->dsr & FD_DSR_DRATEMASK) != cur_drv->media_rate) {
         FLOPPY_DPRINTF("read id rate mismatch (fdc=%d, media=%d)\n",
                        fdctrl->dsr & FD_DSR_DRATEMASK, cur_drv->media_rate);
         fdctrl_stop_transfer(fdctrl, FD_SR0_ABNTERM, FD_SR1_MA, 0x00);
@@ -2435,6 +2605,8 @@ void fdctrl_realize_common(DeviceState *dev, FDCtrl *fdctrl, Error **errp)
     fdctrl->fifo = qemu_memalign(512, FD_SECTOR_LEN);
     memset(fdctrl->fifo, 0, FD_SECTOR_LEN);
     fdctrl->fifo_size = 512;
+    fdctrl->seek_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, fdctrl_seek_timer,
+                                      fdctrl);
     fdctrl->result_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
                                              fdctrl_result_timer, fdctrl);
 

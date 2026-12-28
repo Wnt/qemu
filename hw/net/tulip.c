@@ -2,12 +2,14 @@
  * QEMU TULIP Emulation
  *
  * Copyright (c) 2019 Sven Schnelle <svens@stackframe.org>
+ * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  *
  * This work is licensed under the GNU GPL license version 2 or later.
  */
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qapi/error.h"
 #include "hw/core/irq.h"
 #include "hw/pci/pci_device.h"
 #include "hw/core/qdev-properties.h"
@@ -26,6 +28,9 @@ struct TULIPState {
     qemu_irq irq;
     NICState *nic;
     eeprom_t *eeprom;
+    bool is_21041;
+    bool is_de500;
+    char *srom_name;
     uint32_t csr[16];
 
     /* state for MII */
@@ -209,6 +214,11 @@ static bool tulip_filter_address(TULIPState *s, const uint8_t *addr)
         return true;
     }
 
+    if (s->is_de500 && ret) {
+        /* an address that matches does not get the filtering fail bit */
+        return !(s->csr[6] & CSR6_IF) || (s->csr[6] & (CSR6_PR | CSR6_RA));
+    }
+
     if (s->csr[6] & (CSR6_PR | CSR6_RA)) {
         /* Promiscuous mode enabled */
         s->rx_status |= RDES0_FF;
@@ -257,6 +267,23 @@ static ssize_t tulip_receive(TULIPState *s, const uint8_t *buf, size_t size)
             s->rx_frame_size = size + 4;
             s->rx_status = RDES0_LS |
                  ((s->rx_frame_size & RDES0_FL_MASK) << RDES0_FL_SHIFT);
+            /*
+             * Like the chip, mark group addresses (multicast and
+             * broadcast) and Ethernet II frames, whose type/length field
+             * is above 1500. The HP-UX 11.00 btlan driver drops a frame
+             * as an unknown protocol when FT is clear.
+             */
+            if (is_multicast_ether_addr(buf)) {
+                s->rx_status |= RDES0_MF;
+            }
+            if (lduw_be_p(buf + 12) > ETH_MTU) {
+                s->rx_status |= RDES0_FT;
+            }
+            if (s->is_de500) {
+                /* 0: from the wire, 1 and 2: from a loopback */
+                s->rx_status |= ((s->csr[6] >> CSR6_OM_SHIFT) & CSR6_OM_MASK)
+                                << RDES0_DT_SHIFT;
+            }
             desc.status |= RDES0_FS;
             memcpy(s->rx_frame, buf, size);
             s->rx_frame_len = s->rx_frame_size;
@@ -436,7 +463,7 @@ static const uint16_t tulip_mdi_mask[] = {
 static uint16_t tulip_mii_read(TULIPState *s, int phy, int reg)
 {
     uint16_t ret = 0;
-    if (phy == 1) {
+    if (phy == 1 && !s->is_de500) {
         ret = tulip_mdi_default[reg];
     }
     trace_tulip_mii_read(phy, reg, ret);
@@ -447,7 +474,7 @@ static void tulip_mii_write(TULIPState *s, int phy, int reg, uint16_t data)
 {
     trace_tulip_mii_write(phy, reg, data);
 
-    if (phy != 1) {
+    if (phy != 1 || s->is_de500) {
         return;
     }
 
@@ -518,7 +545,9 @@ static uint32_t tulip_csr9_read(TULIPState *s)
         }
     }
 
-    tulip_mii(s);
+    if (!s->is_21041) {
+        tulip_mii(s);
+    }
     return s->csr[9];
 }
 
@@ -527,6 +556,70 @@ static void tulip_update_ts(TULIPState *s, int state)
         s->csr[5] &= ~(CSR5_TS_MASK << CSR5_TS_SHIFT);
         s->csr[5] |= (state & CSR5_TS_MASK) << CSR5_TS_SHIFT;
         trace_tulip_tx_state(tulip_tx_state_name(state));
+}
+
+/*
+ * The DE500-BA has no MII PHY: the 21143 negotiates by itself. The other
+ * end offers everything up to 100BASE-TX full duplex, and is done at once.
+ */
+static bool tulip_autoneg_enabled(TULIPState *s)
+{
+    return (s->csr[13] & CSR13_SRL) && (s->csr[14] & CSR14_ANE);
+}
+
+static void tulip_autoneg(TULIPState *s)
+{
+    const uint32_t partner = 0x41e1;
+
+    s->csr[12] &= ~((CSR12_ANS_MASK << CSR12_ANS_SHIFT) |
+                    (CSR12_LPC_MASK << CSR12_LPC_SHIFT) |
+                    CSR12_LS100 | CSR12_LS10 | CSR12_NSN | CSR12_TRF);
+    s->csr[12] |= (5 << CSR12_ANS_SHIFT) | CSR12_LPN |
+                  (partner << CSR12_LPC_SHIFT);
+
+    s->csr[5] &= ~CSR5_LNF;
+    s->csr[5] |= CSR5_LNP_ANC;
+
+    s->csr[6] &= ~CSR6_TTM;
+    s->csr[6] |= CSR6_PS | CSR6_PCS | CSR6_SCR | CSR6_FD | CSR6_HBD;
+
+    s->csr[14] &= ~(CSR14_TH | CSR14_THX | CSR14_T4);
+    s->csr[14] |= CSR14_TXF;
+
+    tulip_update_int(s);
+}
+
+/* CSR13 or CSR14 was written */
+static void tulip_sia_changed(TULIPState *s)
+{
+    if (!s->is_de500) {
+        return;
+    }
+    if (tulip_autoneg_enabled(s)) {
+        tulip_autoneg(s);
+    } else {
+        s->csr[12] &= ~(CSR12_ANS_MASK << CSR12_ANS_SHIFT);
+    }
+}
+
+static uint32_t tulip_csr12_read(TULIPState *s)
+{
+    uint32_t data = s->csr[12];
+
+    if (!s->is_de500) {
+        /* Fake autocompletion complete until we have PHY emulation */
+        return 5 << CSR12_ANS_SHIFT;
+    }
+    if (!tulip_autoneg_enabled(s)) {
+        /* The LS bits say that the link of a port is down */
+        data |= CSR12_LS100 | CSR12_LS10;
+        if (s->csr[6] & CSR6_PS) {
+            data &= ~CSR12_LS100;
+        } else if (s->csr[13] & CSR13_SRL) {
+            data &= ~CSR12_LS10;
+        }
+    }
+    return data;
 }
 
 static uint64_t tulip_read(void *opaque, hwaddr addr,
@@ -541,8 +634,7 @@ static uint64_t tulip_read(void *opaque, hwaddr addr,
         break;
 
     case CSR(12):
-        /* Fake autocompletion complete until we have PHY emulation */
-        data = 5 << CSR12_ANS_SHIFT;
+        data = tulip_csr12_read(s);
         break;
 
     default:
@@ -736,6 +828,15 @@ static void tulip_reset(TULIPState *s)
     s->csr[13] = 0xffff0000;
     s->csr[14] = 0xffffffff;
     s->csr[15] = 0x8ff00000;
+    if (s->is_21041) {
+        /* MOD low: a serial ROM, not the 21040's address ROM */
+        s->csr[9] &= ~CSR9_MOD;
+    }
+    if (s->is_de500) {
+        /* until the first setup frame it takes frames for its own address */
+        memset(s->filter, 0, sizeof(s->filter));
+        memcpy(s->filter[0], s->c.macaddr.a, ETH_ALEN);
+    }
 }
 
 static void tulip_qdev_reset(DeviceState *dev)
@@ -792,7 +893,24 @@ static void tulip_write(void *opaque, hwaddr addr,
         break;
 
     case CSR(6):
+        if (s->is_de500) {
+            /* a stopped process says so, and bit 25 always reads as 1 */
+            if (s->csr[6] & ~data & CSR6_SR) {
+                s->csr[5] |= CSR5_RPS;
+            } else if (~s->csr[6] & data & CSR6_SR) {
+                s->csr[5] &= ~CSR5_RPS;
+            }
+            if (s->csr[6] & ~data & CSR6_ST) {
+                s->csr[5] |= CSR5_TPS;
+            } else if (~s->csr[6] & data & CSR6_ST) {
+                s->csr[5] &= ~CSR5_TPS;
+            }
+            data |= CSR6_MBO;
+        }
         s->csr[6] = data;
+        if (s->is_de500) {
+            tulip_update_int(s);
+        }
         if (s->csr[6] & CSR6_SR) {
             tulip_update_rs(s, CSR5_RS_RUNNING_WAIT_RECEIVE);
             qemu_flush_queued_packets(qemu_get_queue(s->nic));
@@ -814,7 +932,7 @@ static void tulip_write(void *opaque, hwaddr addr,
         break;
 
     case CSR(8):
-        s->csr[9] = data;
+        /* the missed frames counter, read-only */
         break;
 
     case CSR(9):
@@ -822,7 +940,11 @@ static void tulip_write(void *opaque, hwaddr addr,
         /* don't clear MII read data */
         s->csr[9] &= CSR9_MDI;
         s->csr[9] |= (data & ~CSR9_MDI);
-        tulip_mii(s);
+        if (s->is_21041) {
+            s->csr[9] &= ~CSR9_MOD;     /* a pin, read-only */
+        } else {
+            tulip_mii(s);
+        }
         s->old_csr9 = s->csr[9];
         break;
 
@@ -837,14 +959,20 @@ static void tulip_write(void *opaque, hwaddr addr,
     case CSR(12):
         /* SIA Status register, some bits are cleared by writing 1 */
         s->csr[12] &= ~(data & (CSR12_MRA | CSR12_TRA | CSR12_ARA));
+        if (s->is_de500 && tulip_autoneg_enabled(s) &&
+            ((data >> CSR12_ANS_SHIFT) & CSR12_ANS_MASK) == 1) {
+            tulip_autoneg(s);
+        }
         break;
 
     case CSR(13):
         s->csr[13] = data;
+        tulip_sia_changed(s);
         break;
 
     case CSR(14):
         s->csr[14] = data;
+        tulip_sia_changed(s);
         break;
 
     case CSR(15):
@@ -944,16 +1072,83 @@ static const uint8_t eeprom_default[128] = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 };
 
+/*
+ * A 21041 card's serial ROM, format version 1: one controller, its
+ * address at byte 20 and its info leaf at byte 30. The leaf picks
+ * autosense and lists 10BASE-T, 10BASE-T full duplex and BNC, without
+ * SIA register values of its own.
+ */
+static const uint8_t eeprom_21041[128] = {
+    [18] = 0x01,                /* SROM format version */
+    [19] = 0x01,                /* one controller */
+    [26] = 0x00,                /* controller 0: device number */
+    [27] = 0x1e, [28] = 0x00,   /* controller 0: info leaf offset */
+    [30] = 0x00, [31] = 0x08,   /* selected connection: autosense */
+    [32] = 0x03,                /* three media */
+    [33] = 0x00,                /* 10BASE-T */
+    [34] = 0x04,                /* 10BASE-T full duplex */
+    [35] = 0x01,                /* BNC */
+};
+
+/*
+ * The DE500-BA's serial ROM, format version 3 (Digital's "21X4 Serial ROM
+ * Format" 4.05): autosense, 100BASE-TX full duplex on the 21143's own SYM
+ * port and 10BASE-T on its SIA. From the ES40 emulator.
+ */
+static const uint8_t eeprom_de500[128] = {
+    [0] = 0x11, [1] = 0x10,     /* subsystem vendor: DEC */
+    [2] = 0x0b, [3] = 0x50,     /* subsystem: DE500-BA */
+    [18] = 0x03,                /* SROM format version */
+    [19] = 0x01,                /* one controller */
+    [27] = 0x1e, [28] = 0x00,   /* controller 0: info leaf offset */
+    [30] = 0x00, [31] = 0x08,   /* selected connection: autosense */
+    [32] = 0x02,                /* two blocks */
+    [33] = 0x88, [34] = 0x04,   /* 8 bytes, a 21143 SYM block */
+    [35] = 0x05,                /* 100BASE-TX full duplex */
+    [40] = 0x61, [41] = 0x80,   /* PS, PCS and SCR, no media sense pin */
+    [42] = 0x86, [43] = 0x02,   /* 6 bytes, a 21143 SIA block */
+    [44] = 0x00,                /* 10BASE-T */
+};
+
+/*
+ * DEC's SROM format puts the board name right after the controller
+ * entries: at byte 26 + 3 * 1 with one controller. Drivers such as DG/UX's
+ * dpen and Linux's de4x5 tell DEC boards apart by it. The default image
+ * has its info leaf there, so it moves past the name.
+ */
+#define TULIP_SROM_NAME         29
+#define TULIP_SROM_NAME_LEN     8
+#define TULIP_SROM_LEAF         0x1e
+#define TULIP_SROM_LEAF_LEN     17
+#define TULIP_SROM_NAMED_LEAF   0x30
+
+static void tulip_set_srom_name(TULIPState *s, uint8_t *srom)
+{
+    memmove(srom + TULIP_SROM_NAMED_LEAF, srom + TULIP_SROM_LEAF,
+            TULIP_SROM_LEAF_LEN);
+    memset(srom + TULIP_SROM_NAME, 0,
+           TULIP_SROM_NAMED_LEAF - TULIP_SROM_NAME);
+    memcpy(srom + TULIP_SROM_NAME, s->srom_name, strlen(s->srom_name));
+    srom[27] = TULIP_SROM_NAMED_LEAF;
+    srom[28] = 0;
+}
+
 static void tulip_fill_eeprom(TULIPState *s)
 {
     uint16_t *eeprom = eeprom93xx_data(s->eeprom);
-    memcpy(eeprom, eeprom_default, 128);
+    memcpy(eeprom, s->is_21041 ? eeprom_21041 :
+                   s->is_de500 ? eeprom_de500 : eeprom_default, 128);
+    if (s->srom_name) {
+        tulip_set_srom_name(s, (uint8_t *)eeprom);
+    }
 
     /* patch in our mac address */
     eeprom[10] = cpu_to_le16(s->c.macaddr.a[0] | (s->c.macaddr.a[1] << 8));
     eeprom[11] = cpu_to_le16(s->c.macaddr.a[2] | (s->c.macaddr.a[3] << 8));
     eeprom[12] = cpu_to_le16(s->c.macaddr.a[4] | (s->c.macaddr.a[5] << 8));
-    tulip_idblock_crc(s, eeprom);
+    if (!s->is_21041) {
+        tulip_idblock_crc(s, eeprom);
+    }
     eeprom[63] = cpu_to_le16(tulip_srom_crc(s, (uint8_t *)eeprom, 126));
 }
 
@@ -962,10 +1157,25 @@ static void pci_tulip_realize(PCIDevice *pci_dev, Error **errp)
     TULIPState *s = DO_UPCAST(TULIPState, dev, pci_dev);
     uint8_t *pci_conf;
 
+    if (s->srom_name && object_dynamic_cast(OBJECT(pci_dev),
+                                            TYPE_TULIP_DE500)) {
+        error_setg(errp, "tulip-de500 has a serial ROM of its own, "
+                   "without a name");
+        return;
+    }
+    if (s->srom_name && strlen(s->srom_name) > TULIP_SROM_NAME_LEN) {
+        error_setg(errp, "srom-name has more than %d characters",
+                   TULIP_SROM_NAME_LEN);
+        return;
+    }
+
     pci_conf = s->dev.config;
     pci_conf[PCI_INTERRUPT_PIN] = 1; /* interrupt pin A */
 
     qemu_macaddr_default_if_unset(&s->c.macaddr);
+    s->is_21041 = PCI_DEVICE_GET_CLASS(pci_dev)->device_id ==
+                  PCI_DEVICE_ID_DEC_21041;
+    s->is_de500 = object_dynamic_cast(OBJECT(pci_dev), TYPE_TULIP_DE500);
 
     s->eeprom = eeprom93xx_new(&pci_dev->qdev, 64);
     tulip_fill_eeprom(s);
@@ -1009,6 +1219,8 @@ static void tulip_instance_init(Object *obj)
 
 static const Property tulip_properties[] = {
     DEFINE_NIC_PROPERTIES(TULIPState, c),
+    /* A DEC board name for the SROM, such as DE500-BA */
+    DEFINE_PROP_STRING("srom-name", TULIPState, srom_name),
 };
 
 static void tulip_class_init(ObjectClass *klass, const void *data)
@@ -1041,9 +1253,56 @@ static const TypeInfo tulip_info = {
     },
 };
 
+/*
+ * The DECchip 21041 "Tulip Plus": a 10 Mbit/s Tulip with the SIA for
+ * 10BASE-T, AUI and BNC built in and no MII. Its DMA and descriptors are
+ * those of the 21143.
+ */
+static void tulip_21041_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+
+    k->device_id = PCI_DEVICE_ID_DEC_21041;
+    k->revision = 0x21;
+    k->subsystem_vendor_id = 0;
+    k->subsystem_id = 0;
+    dc->desc = "DECchip 21041 Tulip Plus";
+}
+
+static const TypeInfo tulip_21041_info = {
+    .name          = TYPE_TULIP_21041,
+    .parent        = TYPE_TULIP,
+    .class_init    = tulip_21041_class_init,
+};
+
+/*
+ * DEC's DE500-BA, a 21143 with no MII PHY. Tru64 UNIX and OpenVMS look at
+ * the chip revision and the serial ROM, and do not take the HP board that
+ * the plain tulip is.
+ */
+static void tulip_de500_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+
+    k->revision = 0x30;
+    k->subsystem_vendor_id = PCI_VENDOR_ID_DEC;
+    k->subsystem_id = 0x500b;
+    dc->desc = "DEC DE500-BA Fast EtherWORKS (21143)";
+}
+
+static const TypeInfo tulip_de500_info = {
+    .name          = TYPE_TULIP_DE500,
+    .parent        = TYPE_TULIP,
+    .class_init    = tulip_de500_class_init,
+};
+
 static void tulip_register_types(void)
 {
+    type_register_static(&tulip_de500_info);
     type_register_static(&tulip_info);
+    type_register_static(&tulip_21041_info);
 }
 
 type_init(tulip_register_types)

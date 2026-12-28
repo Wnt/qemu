@@ -1,6 +1,26 @@
 config ISA_BUS
     bool
 
+config LPC47B27_CONFIG
+    bool
+
+config LPC47B27_ISA
+    bool
+    depends on ISA_BUS
+    select LPC47B27_CONFIG
+    select PCKBD
+    select SERIAL
+
+config INTEL_82468GX_IFB
+    bool
+    depends on PCI
+    select ACPI
+    select ISA_BUS
+    select I8259
+    select IDE_82468GX
+    select USB_UHCI
+    select ACPI_SMBUS
+
 config APM
     bool
 
@@ -26,6 +46,11 @@ config ISA_SUPERIO
 config FDC37M81X
     bool
     select ISA_SUPERIO
+
+config I82091AA
+    bool
+    select ISA_SUPERIO
+    select IDE_ISA
 
 config PC87312
     bool
@@ -86,3 +111,18 @@ config LPC_ICH9
     select ISA_BUS
     select ACPI_ICH9
     select MC146818RTC
+
+config M1543
+    bool
+    select ISA_BUS
+    select ISA_SUPERIO
+    select ACPI
+    select ACPI_SMBUS
+    select USB_OHCI_PCI
+    select IDE_PCI
+    select APM
+    select I8254
+    select I8257
+    select I8259
+    select MC146818RTC
+    select PCSPK

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
 slow_qtests = {
   'ahci-test': 150,
   'aspeed_smc-test': 360,
@@ -15,6 +16,7 @@ slow_qtests = {
   'pxe-test': 610,
   'prom-env-test': 360,
   'boot-serial-test': 360,
+  'sun4u-idle-test': 240,
   'qos-test': 120,
   'vmgenid-test': 610,
 }
@@ -37,12 +39,17 @@ qtests_generic += [
   'readconfig-test',
   'netdev-socket',
 ]
+if slirp.found() and host_os != 'windows'
+  qtests_generic += [ 'slirp-dhcp-test' ]
+endif
 if enable_modules
   qtests_generic += [ 'modules-test' ]
 endif
 
 qtests_pci = \
   (config_all_devices.has_key('CONFIG_VGA') ? ['display-vga-test'] : []) +                  \
+  (config_all_devices.has_key('CONFIG_ATI_VGA') ? ['radeon-3d-test', 'radeon-cursor-test', 'radeon-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_CS4281') ? ['cs4281-test'] : []) +                   \
   (config_all_devices.has_key('CONFIG_IVSHMEM_DEVICE') ? ['ivshmem-test'] : [])
 
 qtests_cxl = \
@@ -58,6 +65,7 @@ qtests_filter = \
 
 qtests_i386 = \
   (slirp.found() ? ['pxe-test'] : []) + \
+  (pixman.found() ? ['mcp-test'] : []) + \
   qtests_filter + \
   (config_all_devices.has_key('CONFIG_ACPI_VMGENID') ? ['vmgenid-test'] : []) +             \
   (config_all_devices.has_key('CONFIG_AHCI_ICH9') and have_tools ? ['ahci-test'] : []) +    \
@@ -73,6 +81,10 @@ qtests_i386 = \
   (config_all_devices.has_key('CONFIG_I440FX') ? ['ide-test'] : []) +                       \
   (config_all_devices.has_key('CONFIG_I440FX') ? ['numa-test'] : []) +                      \
   (config_all_devices.has_key('CONFIG_I440FX') ? ['test-x86-cpuid-compat'] : []) +          \
+  (config_all_devices.has_key('CONFIG_I440FX') and                                          \
+   config_all_accel.has_key('CONFIG_TCG') ? ['apic-reset-test'] : []) +                     \
+  (config_all_devices.has_key('CONFIG_I440FX') and                                          \
+   config_all_devices.has_key('CONFIG_E1000_PCI') ? ['pci-slot-clash-test'] : []) +         \
   (config_all_devices.has_key('CONFIG_ISA_TESTDEV') ? ['endianness-test'] : []) +           \
   ['boot-serial-test'] + \
   (config_all_devices.has_key('CONFIG_ISA_IPMI_KCS') ? ['ipmi-kcs-test'] : []) +            \
@@ -83,6 +95,13 @@ qtests_i386 = \
   (config_all_devices.has_key('CONFIG_PVPANIC_ISA') ? ['pvpanic-test'] : []) +              \
   (config_all_devices.has_key('CONFIG_PVPANIC_PCI') ? ['pvpanic-pci-test'] : []) +          \
   (config_all_devices.has_key('CONFIG_HDA') ? ['intel-hda-test'] : []) +                    \
+  (config_all_devices.has_key('CONFIG_GUS') ? ['gus-test'] : []) +                          \
+  (config_all_devices.has_key('CONFIG_IBM8514') ? ['ibm8514-test'] : []) +                  \
+  (config_all_devices.has_key('CONFIG_WD8003') ? ['wd8003-test'] : []) +                    \
+  (config_all_devices.has_key('CONFIG_SEQUENT') and slirp.found() ?                         \
+   ['sequent-test'] : []) +                                                                 \
+  (config_all_devices.has_key('CONFIG_I440FX') and                                          \
+   config_all_accel.has_key('CONFIG_TCG') ? ['x86-idle-jmp-test'] : []) +                   \
   (config_all_devices.has_key('CONFIG_I82801B11') ? ['i82801b11-test'] : []) +             \
   (config_all_devices.has_key('CONFIG_IOH3420') ? ['ioh3420-test'] : []) +                  \
   (config_all_devices.has_key('CONFIG_LPC_ICH9') ? ['lpc-ich9-test'] : []) +              \
@@ -96,6 +115,8 @@ qtests_i386 = \
   (config_all_devices.has_key('CONFIG_TPM_TIS_ISA') ? ['tpm-tis-test'] : []) +              \
   (config_all_devices.has_key('CONFIG_TPM_TIS_ISA') ? ['tpm-tis-swtpm-test'] : []) +        \
   (config_all_devices.has_key('CONFIG_RTL8139_PCI') ? ['rtl8139-test'] : []) +              \
+  (config_all_devices.has_key('CONFIG_VIA_RHINE') ? ['via-rhine-test'] : []) +             \
+  (config_all_devices.has_key('CONFIG_TC90X') ? ['3c90x-test'] : []) +                     \
   (config_all_devices.has_key('CONFIG_E1000E_PCI_EXPRESS') ? ['fuzz-e1000e-test'] : []) +   \
   (config_all_devices.has_key('CONFIG_MEGASAS_SCSI_PCI') ? ['fuzz-megasas-test'] : []) +    \
   (config_all_devices.has_key('CONFIG_LSI_SCSI_PCI') ? ['fuzz-lsi53c895a-test'] : []) +     \
@@ -143,6 +164,7 @@ if dbus_daemon.found() and gdbus_codegen.found()
                                 input: meson.project_source_root() / 'backends/dbus-vmstate1.xml',
                                 command: [gdbus_codegen, '@INPUT@',
                                           '--interface-prefix', 'org.qemu',
+
                                           '--output-directory', meson.current_build_dir(),
                                           '--generate-c-code', '@BASENAME@']).to_list()
 else
@@ -157,6 +179,47 @@ qtests_alpha = ['boot-serial-test'] + \
 
 qtests_avr = [ 'boot-serial-test' ]
 
+qtests_ia64 = ['ia64-vpc-test'] + \
+  (config_all_devices.has_key('CONFIG_IOMMU_TESTDEV') and \
+   config_all_devices.has_key('CONFIG_EDU') and \
+   config_all_devices.has_key('CONFIG_PCI_TESTDEV') ? \
+   ['ia64-vtd-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_IA64_VPC_USB') ? \
+   ['default-input-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_IA64_VPC_STORAGE') ? \
+   ['ia64-storage-dma-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_BCM5704_PCI') ? \
+   ['bcm5704-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_HP_I2000') ? \
+   ['hp-i2000-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_HP_RX2660') ? \
+   ['hp-rx2660-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_HP_ZX2000') ? \
+   ['hp-zx2000-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_HP_ZX6000') ? \
+   ['hp-zx6000-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_IDE_CMD649') ? \
+   ['ia64-cmd649-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_IA64_460GX_PID') ? \
+   ['intel-460gx-pid-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_IA64_460GX_HOST') ? \
+   ['intel-460gx-host-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_IA64_460GX_DMA_TEST') ? \
+   ['intel-460gx-dma-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_IA64_I2000_460GX_TEST') ? \
+   ['ia64-i2000-460gx-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_IA64_I2000_IO_TEST') ? \
+   ['ia64-i2000-io-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_IA64_ZX6000_ZX1_TEST') ? \
+   ['ia64-zx6000-zx1-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_IA64_I2000_EFI_TEST') ? \
+   ['ia64-i2000-efi-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_IA64_ZX6000_EFI_TEST') ? \
+   ['ia64-zx6000-efi-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_IA64_ISP12160_TEST') ? \
+   ['ia64-isp12160-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_VGA') ? ['display-vga-test'] : [])
+
 qtests_hppa = \
   (config_all_accel.has_key('CONFIG_TCG') and \
    config_all_devices.has_key('CONFIG_GENERIC_LOADER') ? ['hppa-fpu-test'] : []) + \
@@ -170,7 +233,13 @@ qtests_loongarch64 = qtests_filter + \
    'cpu-plug-test',
    'migration-test']
 
-qtests_m68k = ['boot-serial-test'] + \
+qtests_m68k = ['boot-serial-test', 'm68k-disas-test'] + \
+  (config_all_devices.has_key('CONFIG_NEXTCUBE') ? ['next-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_Q800') ? ['q800-swim-test', 'q800-lemufb-test',
+                                                'q800-reset-test',
+                                                'q800-absmouse-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_MACII') ? ['macii-test'] : []) + \
+  (config_all_devices.has_key('CONFIG_ATARI_TT') ? ['ataritt-seamless-test'] : []) + \
   qtests_filter
 
 qtests_microblaze = ['boot-serial-test'] + \
@@ -182,14 +251,20 @@ qtests_mips = \
   (config_all_devices.has_key('CONFIG_VGA') ? ['display-vga-test'] : [])
 
 qtests_mipsel = qtests_mips
-qtests_mips64 = qtests_mips
-qtests_mips64el = qtests_mips
+qtests_mips64 = qtests_mips + \
+  (config_all_devices.has_key('CONFIG_SGI_INDY') ? ['indy-test', 'wd33c93-test'] : [])
+qtests_mips64el = qtests_mips + \
+  (pixman.found() ? ['mcp-test'] : [])
 
 qtests_ppc = \
   qtests_filter + \
   (config_all_devices.has_key('CONFIG_ISA_TESTDEV') ? ['endianness-test'] : []) +            \
   (config_all_accel.has_key('CONFIG_TCG') ? ['prom-env-test'] : []) +                              \
   (config_all_accel.has_key('CONFIG_TCG') ? ['boot-serial-test'] : []) +                           \
+  (config_all_devices.has_key('CONFIG_PREP') ? ['prep-rtc-test'] : []) +                     \
+  (config_all_devices.has_key('CONFIG_SAM440EP') or                                          \
+   config_all_devices.has_key('CONFIG_SAM460EX') ? ['ppc4xx-emac-test'] : []) +              \
+  (config_all_devices.has_key('CONFIG_PEGASOS') ? ['mv643xx-eth-test'] : []) +              \
   ['boot-order-test']
 
 qtests_ppc64 = \
@@ -212,13 +287,41 @@ qtests_sh4 = (config_all_devices.has_key('CONFIG_ISA_TESTDEV') ? ['endianness-te
    config_all_devices.has_key('CONFIG_R2D') ? ['pflash-cfi02-test'] : [])
 qtests_sh4eb = (config_all_devices.has_key('CONFIG_ISA_TESTDEV') ? ['endianness-test'] : [])
 
-qtests_sparc = ['prom-env-test', 'm48t59-test', 'boot-serial-test'] + \
+qtests_sparc = ['prom-env-test', 'm48t59-test', 'boot-serial-test',
+                'sun4m-escc-test', 'sun4m-escc-tx-test', 'sun4m-apc-test',
+                'sun4m-solaris-idle-test', 'sun4m-mmu-nofault-test',
+                'sun4m-pil-delay-slot-test',
+                'sun4m-solaris-smp-idle-test',
+                'sun4m-linux-idle-test',
+                'sun4m-fsr-rd-test',
+                'sun4m-cs4231-test',
+                'sun4m-esp-test',
+                'sun4m-mmu-ctx-ifetch-test',
+                'sun4m-boot-mode-ifetch-test',
+                'sun4m-bus-error-trap-test',
+                'sun4m-fp-deferred-trap-test',
+                'sun4m-onboard-sbus-test',
+                'sun4m-ledma-test',
+                'sun4m-dbri-test',
+                'sun4m-sx-test',
+                'sun4m-nvram-test',
+                'sun4m-escc-break-test',
+                'sun4m-ecc-test',
+                'sun4m-viking-diag-test',
+                'sun4m-slavio-timer-test',
+                'sun4m-ss600mp-test',
+                'sun4m-iommu-regs-test',
+                'sun4m-sbus-error-test'] + \
   qtests_filter
 
 qtests_sparc64 = \
   (config_all_devices.has_key('CONFIG_ISA_TESTDEV') ? ['endianness-test'] : []) +            \
   qtests_filter + \
-  ['prom-env-test', 'boot-serial-test']
+  ['prom-env-test', 'boot-serial-test', 'sun4u-cmd646-test',
+   'sun4u-idprom-test', 'sun4u-softint-test', 'sun4u-idle-test',
+   'sun4u-sabre-irq-test', 'sun4u-sabre-reset-test',
+   'sun4u-migration-test', 'sun4u-ultra5-test',
+   'sun4u-tick-disable-test'] +   (host_os != 'windows' ? ['sun4u-sunhme-reset-test', 'sun4u-sab82532-test'] : [])
 
 qtests_npcm7xx = \
   ['npcm7xx_adc-test',
@@ -256,6 +359,7 @@ qtests_exynos4210 = \
   ['exynos4210_uart_fifo-test']
 
 qtests_arm = \
+  (config_all_devices.has_key('CONFIG_ACORN_ARCHIMEDES') ? ['wd33c93-test'] : []) + \
   (config_all_devices.has_key('CONFIG_OLIMEX_STM32_H405') ? \
    ['stm32f405-timer-test', 'stm32f405-rcc-test'] : []) + \
   (config_all_devices.has_key('CONFIG_NETDUINO2') and
@@ -342,6 +446,7 @@ qos_test_ss.add(
   'e1000-test.c',
   'eepro100-test.c',
   'es1370-test.c',
+  'lsi53c1030-test.c',
   'lsm303dlhc-mag-test.c',
   'isl_pmbus_vr-test.c',
   'max34451-test.c',
@@ -366,6 +471,7 @@ qos_test_ss.add(
   'virtio-net-test.c',
   'virtio-rng-test.c',
   'virtio-scsi-test.c',
+  'scsi-md-test.c',
   'virtio-iommu-test.c',
   'vmxnet3-test.c',
   'igb-test.c',
@@ -500,6 +606,17 @@ foreach dir : target_dirs
   endif
   qtest_env.set('G_TEST_DBUS_DAEMON', meson.project_source_root() / 'tests/dbus-daemon.sh')
   qtest_env.set('QTEST_QEMU_BINARY', './qemu-system-' + target_base)
+  if target_base == 'ia64'
+    if have_ia64_firmware_build
+      qtest_env.set('QTEST_IA64_FIRMWARE',
+                    meson.project_build_root() /
+                    'roms/ia64-firmware/ia64-firmware.bin')
+      test_deps += [ia64_firmware_bin]
+    else
+      qtest_env.set('QTEST_IA64_FIRMWARE',
+                    meson.project_source_root() / 'pc-bios/ia64-firmware.bin')
+    endif
+  endif
   if have_tools and have_vhost_user_blk_server
     qtest_env.set('QTEST_QEMU_STORAGE_DAEMON_BINARY', './storage-daemon/qemu-storage-daemon')
     test_deps += [qsd]

@@ -140,6 +140,11 @@ static inline uint8_t sr(VGACommonState *s, int idx)
     return vbe_enabled(s) ? s->sr_vbe[idx] : s->sr[idx];
 }
 
+static inline uint8_t sr_memory(VGACommonState *s, int idx)
+{
+    return s->vbe_keep_legacy_regs ? s->sr[idx] : sr(s, idx);
+}
+
 static void vga_update_memory_access(VGACommonState *s)
 {
     hwaddr base, offset, size;
@@ -154,8 +159,9 @@ static void vga_update_memory_access(VGACommonState *s)
         s->has_chain4_alias = false;
         s->plane_updated = 0xf;
     }
-    if ((sr(s, VGA_SEQ_PLANE_WRITE) & VGA_SR02_ALL_PLANES) ==
-        VGA_SR02_ALL_PLANES && sr(s, VGA_SEQ_MEMORY_MODE) & VGA_SR04_CHN_4M) {
+    if ((sr_memory(s, VGA_SEQ_PLANE_WRITE) & VGA_SR02_ALL_PLANES) ==
+        VGA_SR02_ALL_PLANES &&
+        sr_memory(s, VGA_SEQ_MEMORY_MODE) & VGA_SR04_CHN_4M) {
         offset = 0;
         switch ((s->gr[VGA_GFX_MISC] >> 2) & 3) {
         case 0:
@@ -225,7 +231,7 @@ static void vga_precise_update_retrace_info(VGACommonState *s)
           ((s->cr[VGA_CRTC_OVERFLOW] >> 6) & 2)) << 8);
     vretr_end_line = s->cr[VGA_CRTC_V_SYNC_END] & 0xf;
 
-    clocking_mode = (sr(s, VGA_SEQ_CLOCK_MODE) >> 3) & 1;
+    clocking_mode = (sr_memory(s, VGA_SEQ_CLOCK_MODE) >> 3) & 1;
     clock_sel = (s->msr >> 2) & 3;
     dots = (s->msr & 1) ? 8 : 9;
 
@@ -328,10 +334,45 @@ int vga_ioport_invalid(VGACommonState *s, uint32_t addr)
     }
 }
 
+static uint32_t vga_ioport_alias(VGACommonState *s, uint32_t addr)
+{
+    if (!s->partial_init) {
+        return addr;
+    }
+    switch (addr) {
+    case VGA_CRT_IM:
+        return VGA_CRT_IC;
+    case VGA_CRT_DM:
+        return VGA_CRT_DC;
+    case VGA_IS1_RM:
+        return VGA_IS1_RC;
+    default:
+        return addr;
+    }
+}
+
+/*
+ * Input status 0, bit 4 (switch sense), as with a colour monitor on the
+ * cable: set while DAC entry 0 is dark. VGA BIOSes that test the monitor
+ * this way (such as the VGA ROM of SCO VP/ix) otherwise find no colour
+ * monitor and turn on grey-scale summing. Thresholds as in 86Box.
+ */
+uint8_t vga_switch_sense(VGACommonState *s)
+{
+    int r = s->palette[0], g = s->palette[1], b = s->palette[2];
+
+    if (r + g + b < 0x4e && r < 0x26 && g < 0x26 && b < 0x26) {
+        return 0x10;
+    }
+    return 0;
+}
+
 uint32_t vga_ioport_read(void *opaque, uint32_t addr)
 {
     VGACommonState *s = opaque;
     int val, index;
+
+    addr = vga_ioport_alias(s, addr);
 
     if (vga_ioport_invalid(s, addr)) {
         val = 0xff;
@@ -353,7 +394,7 @@ uint32_t vga_ioport_read(void *opaque, uint32_t addr)
             }
             break;
         case VGA_MIS_W:
-            val = s->st00;
+            val = s->st00 | vga_switch_sense(s);
             break;
         case VGA_SEQ_I:
             val = s->sr_index;
@@ -423,6 +464,8 @@ void vga_ioport_write(void *opaque, uint32_t addr, uint32_t val)
     VGACommonState *s = opaque;
     int index;
 
+    addr = vga_ioport_alias(s, addr);
+
     /* check port range access depending on color/monochrome mode */
     if (vga_ioport_invalid(s, addr)) {
         return;
@@ -472,6 +515,20 @@ void vga_ioport_write(void *opaque, uint32_t addr, uint32_t val)
 #ifdef DEBUG_VGA_REG
         printf("vga: write SR%x = 0x%02x\n", s->sr_index, val);
 #endif
+        if (s->vbe_legacy_mode_switch &&
+            s->sr_index == VGA_SEQ_RESET && vbe_enabled(s)) {
+            /*
+             * Some devices expose the synthetic VBE interface only so
+             * firmware can provide a linear framebuffer.  A guest selecting
+             * a standard VGA mode has no reason to know that interface is
+             * still active.  The sequencer reset is the unambiguous start of
+             * VGA mode programming, so restore legacy register and memory
+             * interpretation at that point.
+             */
+            s->bank_offset = 0;
+            s->dac_8bit = 0;
+            s->vbe_regs[VBE_DISPI_INDEX_ENABLE] = 0;
+        }
         s->sr[s->sr_index] = val & sr_mask[s->sr_index];
         if (s->sr_index == VGA_SEQ_CLOCK_MODE) {
             s->update_retrace_info(s);
@@ -526,6 +583,26 @@ void vga_ioport_write(void *opaque, uint32_t addr, uint32_t val)
                 vbe_update_vgaregs(s);
             }
             return;
+        }
+        if (s->cga_crtc && (s->cr[VGA_CRTC_V_SYNC_END] & VGA_CR11_LOCK_CR0_CR7) &&
+            s->cr_index <= VGA_CRTC_CURSOR_END) {
+            /*
+             * Software for the CGA sets its 6845 for 8-line characters.
+             * While CR0-7 are locked, as the BIOS leaves them, keep the
+             * character height too, and stretch CGA cursor lines (0-7)
+             * to the cell. A BIOS mode set unlocks them first.
+             */
+            int cell = (s->cr[VGA_CRTC_MAX_SCAN] & 0x1f) + 1;
+            int line = val & 0x1f;
+
+            if (s->cr_index <= VGA_CRTC_MAX_SCAN) {
+                return;
+            }
+            if (cell > 8 && line < 8) {
+                line = MIN(line * cell / 8 +
+                           (s->cr_index == VGA_CRTC_CURSOR_START), cell - 1);
+                val = (val & ~0x1f) | line;
+            }
         }
         s->cr[s->cr_index] = val;
         vbe_update_vgaregs(s);
@@ -646,23 +723,25 @@ static void vbe_update_vgaregs(VGACommonState *s)
         return;
     }
 
-    /* graphic mode + memory map 1 */
-    s->gr[VGA_GFX_MISC] = (s->gr[VGA_GFX_MISC] & ~0x0c) | 0x04 |
-        VGA_GR06_GRAPHICS_MODE;
-    s->cr[VGA_CRTC_MODE] |= 3; /* no CGA modes */
-    s->cr[VGA_CRTC_OFFSET] = s->vbe_line_offset >> 3;
-    /* width */
-    s->cr[VGA_CRTC_H_DISP] =
-        (s->vbe_regs[VBE_DISPI_INDEX_XRES] >> 3) - 1;
-    /* height (only meaningful if < 1024) */
-    h = s->vbe_regs[VBE_DISPI_INDEX_YRES] - 1;
-    s->cr[VGA_CRTC_V_DISP_END] = h;
-    s->cr[VGA_CRTC_OVERFLOW] = (s->cr[VGA_CRTC_OVERFLOW] & ~0x42) |
-        ((h >> 7) & 0x02) | ((h >> 3) & 0x40);
-    /* line compare to 1023 */
-    s->cr[VGA_CRTC_LINE_COMPARE] = 0xff;
-    s->cr[VGA_CRTC_OVERFLOW] |= 0x10;
-    s->cr[VGA_CRTC_MAX_SCAN] |= 0x40;
+    if (!s->vbe_keep_legacy_regs) {
+        /* graphic mode + memory map 1 */
+        s->gr[VGA_GFX_MISC] = (s->gr[VGA_GFX_MISC] & ~0x0c) | 0x04 |
+            VGA_GR06_GRAPHICS_MODE;
+        s->cr[VGA_CRTC_MODE] |= 3; /* no CGA modes */
+        s->cr[VGA_CRTC_OFFSET] = s->vbe_line_offset >> 3;
+        /* width */
+        s->cr[VGA_CRTC_H_DISP] =
+            (s->vbe_regs[VBE_DISPI_INDEX_XRES] >> 3) - 1;
+        /* height (only meaningful if < 1024) */
+        h = s->vbe_regs[VBE_DISPI_INDEX_YRES] - 1;
+        s->cr[VGA_CRTC_V_DISP_END] = h;
+        s->cr[VGA_CRTC_OVERFLOW] = (s->cr[VGA_CRTC_OVERFLOW] & ~0x42) |
+            ((h >> 7) & 0x02) | ((h >> 3) & 0x40);
+        /* line compare to 1023 */
+        s->cr[VGA_CRTC_LINE_COMPARE] = 0xff;
+        s->cr[VGA_CRTC_OVERFLOW] |= 0x10;
+        s->cr[VGA_CRTC_MAX_SCAN] |= 0x40;
+    }
 
     if (s->vbe_regs[VBE_DISPI_INDEX_BPP] == 4) {
         shift_control = 0;
@@ -674,9 +753,11 @@ static void vbe_update_vgaregs(VGACommonState *s)
         /* activate all planes */
         s->sr_vbe[VGA_SEQ_PLANE_WRITE] |= VGA_SR02_ALL_PLANES;
     }
-    s->gr[VGA_GFX_MODE] = (s->gr[VGA_GFX_MODE] & ~0x60) |
-        (shift_control << 5);
-    s->cr[VGA_CRTC_MAX_SCAN] &= ~0x9f; /* no double scan */
+    if (!s->vbe_keep_legacy_regs) {
+        s->gr[VGA_GFX_MODE] = (s->gr[VGA_GFX_MODE] & ~0x60) |
+            (shift_control << 5);
+        s->cr[VGA_CRTC_MAX_SCAN] &= ~0x9f; /* no double scan */
+    }
 }
 
 static uint32_t vbe_ioport_read_index(void *opaque, uint32_t addr)
@@ -814,10 +895,14 @@ uint32_t vga_mem_readb(VGACommonState *s, hwaddr addr)
         addr -= 0x18000;
         if (addr >= 0x8000)
             return 0xff;
+        if (s->cga_crtc) {
+            /* the CGA's 16 KB show again at 0xbc000 */
+            addr &= 0x3fff;
+        }
         break;
     }
 
-    if (sr(s, VGA_SEQ_MEMORY_MODE) & VGA_SR04_CHN_4M) {
+    if (sr_memory(s, VGA_SEQ_MEMORY_MODE) & VGA_SR04_CHN_4M) {
         /* chain4 mode */
         plane = addr & 3;
         addr &= ~3;
@@ -869,7 +954,9 @@ uint32_t vga_mem_readb(VGACommonState *s, hwaddr addr)
 }
 
 /* called for accesses between 0xa0000 and 0xc0000 */
-void vga_mem_writeb(VGACommonState *s, hwaddr addr, uint32_t val)
+static bool vga_mem_writeb_internal(VGACommonState *s, hwaddr addr,
+                                    uint32_t val, hwaddr *dirty_start,
+                                    hwaddr *dirty_end)
 {
     int memory_map_mode, write_mode, b, func_select, mask;
     uint32_t write_mask, bit_mask, set_mask;
@@ -886,30 +973,33 @@ void vga_mem_writeb(VGACommonState *s, hwaddr addr, uint32_t val)
         break;
     case 1:
         if (addr >= 0x10000)
-            return;
+            return false;
         addr += s->bank_offset;
         break;
     case 2:
         addr -= 0x10000;
         if (addr >= 0x8000)
-            return;
+            return false;
         break;
     default:
     case 3:
         addr -= 0x18000;
         if (addr >= 0x8000)
-            return;
+            return false;
+        if (s->cga_crtc) {
+            addr &= 0x3fff;
+        }
         break;
     }
 
-    mask = sr(s, VGA_SEQ_PLANE_WRITE);
-    if (sr(s, VGA_SEQ_MEMORY_MODE) & VGA_SR04_CHN_4M) {
+    mask = sr_memory(s, VGA_SEQ_PLANE_WRITE);
+    if (sr_memory(s, VGA_SEQ_MEMORY_MODE) & VGA_SR04_CHN_4M) {
         /* chain 4 mode : simplest access */
         plane = addr & 3;
         mask &= (1 << plane);
         addr &= ~3;
     } else {
-        if ((sr(s, VGA_SEQ_MEMORY_MODE) & VGA_SR04_SEQ_MODE) == 0) {
+        if ((sr_memory(s, VGA_SEQ_MEMORY_MODE) & VGA_SR04_SEQ_MODE) == 0) {
             mask &= (addr & 1) ? 0x0a : 0x05;
         }
         if (s->gr[VGA_GFX_MISC] & VGA_GR06_CHAIN_ODD_EVEN) {
@@ -935,25 +1025,27 @@ void vga_mem_writeb(VGACommonState *s, hwaddr addr, uint32_t val)
      */
     if (s->cr[VGA_CRTC_UNDERLINE] & VGA_CR14_DW) {
         addr >>= 2;
-    } else if ((sr(s, VGA_SEQ_MEMORY_MODE) & VGA_SR04_SEQ_MODE) == 0 &&
+    } else if ((sr_memory(s, VGA_SEQ_MEMORY_MODE) & VGA_SR04_SEQ_MODE) == 0 &&
                (s->cr[VGA_CRTC_MODE] & VGA_CR17_WORD_BYTE) == 0) {
         addr >>= 1;
     }
 
     if (addr * sizeof(uint32_t) >= s->vram_size) {
-        return;
+        return false;
     }
 
-    if (sr(s, VGA_SEQ_MEMORY_MODE) & VGA_SR04_CHN_4M) {
+    if (sr_memory(s, VGA_SEQ_MEMORY_MODE) & VGA_SR04_CHN_4M) {
         if (mask) {
             s->vram_ptr[(addr << 2) | plane] = val;
 #ifdef DEBUG_VGA_MEM
             printf("vga: chain4: [0x" HWADDR_FMT_plx "]\n", addr);
 #endif
             s->plane_updated |= mask; /* only used to detect font change */
-            memory_region_set_dirty(&s->vram, addr, 1);
+            *dirty_start = (addr << 2) | plane;
+            *dirty_end = *dirty_start + 1;
+            return true;
         }
-        return;
+        return false;
     }
 
     /* standard VGA latched access */
@@ -1027,7 +1119,20 @@ do_write:
     printf("vga: latch: [0x" HWADDR_FMT_plx "] mask=0x%08x val=0x%08x\n",
            addr * 4, write_mask, val);
 #endif
-    memory_region_set_dirty(&s->vram, addr << 2, sizeof(uint32_t));
+    *dirty_start = addr << 2;
+    *dirty_end = *dirty_start + sizeof(uint32_t);
+    return true;
+}
+
+void vga_mem_writeb(VGACommonState *s, hwaddr addr, uint32_t val)
+{
+    hwaddr dirty_start;
+    hwaddr dirty_end;
+
+    if (vga_mem_writeb_internal(s, addr, val, &dirty_start, &dirty_end)) {
+        memory_region_set_dirty(&s->vram, dirty_start,
+                                dirty_end - dirty_start);
+    }
 }
 
 typedef void *vga_draw_line_func(VGACommonState *s1, uint8_t *d,
@@ -1052,9 +1157,15 @@ static int update_palette16(VGACommonState *s)
             v = ((s->ar[VGA_ATC_COLOR_PAGE] & 0xc) << 4) | (v & 0x3f);
         }
         v = v * 3;
-        col = rgb_to_pixel32(c6_to_8(s->palette[v]),
-                             c6_to_8(s->palette[v + 1]),
-                             c6_to_8(s->palette[v + 2]));
+        if (s->dac_8bit) {
+            col = rgb_to_pixel32(s->palette[v],
+                                 s->palette[v + 1],
+                                 s->palette[v + 2]);
+        } else {
+            col = rgb_to_pixel32(c6_to_8(s->palette[v]),
+                                 c6_to_8(s->palette[v + 1]),
+                                 c6_to_8(s->palette[v + 2]));
+        }
         if (col != palette[i]) {
             full_update = 1;
             palette[i] = col;
@@ -1193,6 +1304,9 @@ static void vga_get_text_resolution(VGACommonState *s, int *pwidth, int *pheight
  * - double width
  * - underline
  */
+/* the CGA has 16 KB: 8192 characters with their attributes */
+#define CGA_TEXT_CHARS 0x2000
+
 static void vga_draw_text(VGACommonState *s, int full_update)
 {
     DisplaySurface *surface = qemu_console_surface(s->con);
@@ -1272,6 +1386,10 @@ static void vga_draw_text(VGACommonState *s, int full_update)
 
     cursor_offset = ((s->cr[VGA_CRTC_CURSOR_HI] << 8) |
                      s->cr[VGA_CRTC_CURSOR_LO]) - s->params.start_addr;
+    if (s->cga_crtc) {
+        /* the CGA's 6845 counts 8192 characters, then starts again */
+        cursor_offset &= CGA_TEXT_CHARS - 1;
+    }
     if (cursor_offset != s->cursor_offset ||
         s->cr[VGA_CRTC_CURSOR_START] != s->cursor_start ||
         s->cr[VGA_CRTC_CURSOR_END] != s->cursor_end) {
@@ -1286,6 +1404,10 @@ static void vga_draw_text(VGACommonState *s, int full_update)
         s->cursor_end = s->cr[VGA_CRTC_CURSOR_END];
     }
     cursor_ptr = s->vram_ptr + (s->params.start_addr + cursor_offset) * 4;
+    if (s->cga_crtc) {
+        cursor_ptr = s->vram_ptr +
+            ((s->params.start_addr + cursor_offset) & (CGA_TEXT_CHARS - 1)) * 4;
+    }
     if (now >= s->cursor_blink_time) {
         s->cursor_blink_time = now + VGA_TEXT_CURSOR_PERIOD_MS / 2;
         s->cursor_visible_phase = !s->cursor_visible_phase;
@@ -1305,6 +1427,9 @@ static void vga_draw_text(VGACommonState *s, int full_update)
     offset = s->params.start_addr * 4;
     for(cy = 0; cy < height; cy++) {
         d1 = dest;
+        if (s->cga_crtc) {
+            offset &= CGA_TEXT_CHARS * 4 - 1;
+        }
         src = s->vram_ptr + offset;
         cx_min = width;
         cx_max = -1;
@@ -1382,6 +1507,10 @@ static void vga_draw_text(VGACommonState *s, int full_update)
             }
             d1 += x_incr;
             src += 4;
+            if (s->cga_crtc &&
+                src >= s->vram_ptr + CGA_TEXT_CHARS * 4) {
+                src -= CGA_TEXT_CHARS * 4;
+            }
             ch_attr_ptr++;
         }
         if (cx_max != -1) {
@@ -1483,6 +1612,14 @@ static bool vga_scanline_invalidated(VGACommonState *s, int y)
     return s->invalidated_y_table[y >> 5] & (1 << (y & 0x1f));
 }
 
+void vga_set_bank_offset(VGACommonState *s, int32_t offset)
+{
+    if (s->bank_offset != offset) {
+        s->bank_offset = offset;
+        vga_update_memory_access(s);
+    }
+}
+
 void vga_dirty_log_start(VGACommonState *s)
 {
     memory_region_set_log(&s->vram, true, DIRTY_MEMORY_VGA);
@@ -1493,6 +1630,24 @@ void vga_dirty_log_stop(VGACommonState *s)
     memory_region_set_log(&s->vram, false, DIRTY_MEMORY_VGA);
 }
 
+static bool vga_scanout_dirty(VGACommonState *s, DirtyBitmapSnapshot *snap,
+                              uint32_t address, uint32_t bytes)
+{
+    while (bytes) {
+        uint32_t length = MIN(bytes, UINT64_C(0x100000000) - address);
+        uint64_t offset = s->scanout_map(s, address, &length);
+
+        if (offset < s->vram_size &&
+            memory_region_snapshot_get_dirty(&s->vram, snap, offset,
+                MIN(length, s->vram_size - offset))) {
+            return true;
+        }
+        address += length;
+        bytes -= length;
+    }
+    return false;
+}
+
 /*
  * graphic modes
  */
@@ -1500,7 +1655,7 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
 {
     DisplaySurface *surface = qemu_console_surface(s->con);
     int y1, y, update, linesize, y_start, double_scan, mask, depth;
-    int width, height, shift_control, bwidth, bits;
+    int width, height, shift_control, bwidth, bits, crtc_mode;
     ram_addr_t page0, page1, region_start, region_end;
     DirtyBitmapSnapshot *snap = NULL;
     int disp_width, multi_scan, multi_run;
@@ -1517,21 +1672,42 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
 #endif
 
     full_update |= update_basic_params(s);
+    full_update |= s->last_scanout_mapped != (s->scanout_map != NULL);
+    s->last_scanout_mapped = s->scanout_map != NULL;
+    if (s->scanout_map) {
+        force_shadow = true;
+        s->scanout_length = 0;
+        if (s->scanout_prepare) {
+            s->scanout_prepare(s);
+        }
+    }
 
     s->get_resolution(s, &width, &height);
     disp_width = width;
     depth = s->get_bpp(s);
 
-    /* bits 5-6: 0 = 16-color mode, 1 = 4-color mode, 2 = 256-color mode.  */
-    shift_control = (s->gr[VGA_GFX_MODE] >> 5) & 3;
-    double_scan = (s->cr[VGA_CRTC_MAX_SCAN] >> 7);
-    if (s->cr[VGA_CRTC_MODE] & 1) {
-        multi_scan = (((s->cr[VGA_CRTC_MAX_SCAN] & 0x1f) + 1) << double_scan)
-            - 1;
+    if (s->vbe_keep_legacy_regs && vbe_enabled(s)) {
+        /* Native scanout is independent of the legacy VGA register bank. */
+        shift_control = depth == 4 ? 0 : 2;
+        crtc_mode = 3;
+        multi_scan = double_scan = 0;
     } else {
-        /* in CGA modes, multi_scan is ignored */
-        /* XXX: is it correct ? */
-        multi_scan = double_scan;
+        /* bits 5-6: 0 = 16-color, 1 = 4-color, 2 = 256-color mode. */
+        shift_control = (s->gr[VGA_GFX_MODE] >> 5) & 3;
+        if (s->native_mode && s->native_mode(s)) {
+            /* Packed pixels at get_bpp() depth whatever GR05 says. */
+            shift_control = 2;
+        }
+        crtc_mode = s->cr[VGA_CRTC_MODE];
+        double_scan = s->cr[VGA_CRTC_MAX_SCAN] >> 7;
+        if (crtc_mode & 1) {
+            multi_scan =
+                (((s->cr[VGA_CRTC_MAX_SCAN] & 0x1f) + 1) << double_scan) - 1;
+        } else {
+            /* in CGA modes, multi_scan is ignored */
+            /* XXX: is it correct ? */
+            multi_scan = double_scan;
+        }
     }
     multi_run = multi_scan;
     if (shift_control != s->shift_control ||
@@ -1597,7 +1773,7 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
     hpel = bits <= 8 ? s->params.hpel & 7 : 0;
     bwidth = DIV_ROUND_UP(width * bits, 8); /* scanline length */
     if (hpel) {
-        bwidth += 4;
+        bwidth += bits == 8 ? 8 : 4;
     }
 
     region_start = (s->params.start_addr * 4);
@@ -1620,6 +1796,16 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
     if (s->params.line_compare < height) {
         /* split screen mode */
         region_start = 0;
+    }
+    if (s->scanout_map) {
+        /* Swizzled scanlines can use pages outside the linear rectangle. */
+        region_start = 0;
+        region_end = s->vram_size;
+    }
+    if (s->cursor_dirty_size) {
+        region_start = MIN(region_start, s->cursor_dirty_offset);
+        region_end = MAX(region_end, (ram_addr_t)s->cursor_dirty_offset +
+                                     s->cursor_dirty_size);
     }
 
     /*
@@ -1699,22 +1885,46 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
                                                       region_end - region_start,
                                                       DIRTY_MEMORY_VGA);
     }
+    if (s->cursor_dirty_size) {
+        s->cursor_image_dirty = full_update ||
+            memory_region_snapshot_get_dirty(&s->vram, snap,
+                s->cursor_dirty_offset, s->cursor_dirty_size);
+        s->cursor_dirty_valid = true;
+    }
+
+    /* All mode, palette, surface and cursor changes have been checked. */
+    if (!full_update && depth >= 8 && shift_control >= 2 &&
+        (crtc_mode & 3) == 3 &&
+        !memory_region_snapshot_get_dirty(&s->vram, snap, region_start,
+                                           region_end - region_start)) {
+        uint32_t cursor_dirty = 0;
+
+        for (unsigned int i = 0; i < ARRAY_SIZE(s->invalidated_y_table); i++) {
+            cursor_dirty |= s->invalidated_y_table[i];
+        }
+        if (!cursor_dirty) {
+            g_free(snap);
+            return;
+        }
+    }
 
     for(y = 0; y < height; y++) {
         addr = addr1;
-        if (!(s->cr[VGA_CRTC_MODE] & 1)) {
+        if (!(crtc_mode & 1)) {
             int shift;
             /* CGA compatibility handling */
-            shift = 14 + ((s->cr[VGA_CRTC_MODE] >> 6) & 1);
+            shift = 14 + ((crtc_mode >> 6) & 1);
             addr = (addr & ~(1 << shift)) | ((y1 & 1) << shift);
         }
-        if (!(s->cr[VGA_CRTC_MODE] & 2)) {
+        if (!(crtc_mode & 2)) {
             addr = (addr & ~0x8000) | ((y1 & 2) << 14);
         }
         page0 = addr & s->vbe_size_mask;
         page1 = (addr + bwidth - 1) & s->vbe_size_mask;
         if (full_update) {
             update = 1;
+        } else if (s->scanout_map) {
+            update = vga_scanout_dirty(s, snap, addr, bwidth);
         } else if (page1 < page0) {
             /* scanline wraps from end of video memory to the start */
             assert(force_shadow);
@@ -1748,7 +1958,7 @@ static void vga_draw_graphic(VGACommonState *s, int full_update)
             }
         }
         if (!multi_run) {
-            mask = (s->cr[VGA_CRTC_MODE] & 3) ^ 3;
+            mask = (crtc_mode & 3) ^ 3;
             if ((y1 & mask) == mask)
                 addr1 += s->params.line_offset;
             y1++;
@@ -1818,6 +2028,8 @@ static bool vga_update_display(void *opaque)
         full_update = 0;
         if (!(s->ar_index & 0x20)) {
             graphic_mode = GMODE_BLANK;
+        } else if (s->vbe_keep_legacy_regs && vbe_enabled(s)) {
+            graphic_mode = GMODE_GRAPH;
         } else {
             graphic_mode = s->gr[VGA_GFX_MISC] & VGA_GR06_GRAPHICS_MODE;
         }
@@ -1911,6 +2123,23 @@ void vga_common_reset(VGACommonState *s)
         memset(&s->retrace_info, 0, sizeof (s->retrace_info));
         break;
     }
+
+    if (s->partial_init) {
+        static const uint8_t ar_reset[VGA_ATT_C] = {
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+            0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+            [VGA_ATC_MODE]         = 0x0c,
+            [VGA_ATC_OVERSCAN]     = 0x00,
+            [VGA_ATC_PLANE_ENABLE] = 0x0f,
+            [VGA_ATC_PEL]          = 0x08,
+            [VGA_ATC_COLOR_PAGE]   = 0x00,
+        };
+
+        s->msr |= VGA_MIS_COLOR;
+        memcpy(s->ar, ar_reset, sizeof(ar_reset));
+        s->ar_index |= 0x20;
+    }
+
     vga_update_memory_access(s);
 }
 
@@ -1924,6 +2153,17 @@ static void vga_reset(void *opaque)
 #define TEXTMODE_Y(x)	((x) / width)
 #define VMEM2CHTYPE(v)	((v & 0xff0007ff) | \
         ((v & 0x00000800) << 10) | ((v & 0x00007000) >> 1))
+/* the i-th character cell of the text screen, in VRAM */
+static uint32_t *vga_text_cell(VGACommonState *s, int i)
+{
+    uint32_t a = s->params.start_addr + i;
+
+    if (s->cga_crtc) {
+        a &= CGA_TEXT_CHARS - 1;
+    }
+    return (uint32_t *)s->vram_ptr + a;
+}
+
 /* relay text rendering to the display driver
  * instead of doing a full vga_update_display() */
 static void vga_update_text(void *opaque, uint32_t *chardata)
@@ -1940,6 +2180,8 @@ static void vga_update_text(void *opaque, uint32_t *chardata)
 
     if (!(s->ar_index & 0x20)) {
         graphic_mode = GMODE_BLANK;
+    } else if (s->vbe_keep_legacy_regs && vbe_enabled(s)) {
+        graphic_mode = GMODE_GRAPH;
     } else {
         graphic_mode = s->gr[VGA_GFX_MISC] & VGA_GR06_GRAPHICS_MODE;
     }
@@ -2012,6 +2254,9 @@ static void vga_update_text(void *opaque, uint32_t *chardata)
         /* Update "hardware" cursor */
         cursor_offset = ((s->cr[VGA_CRTC_CURSOR_HI] << 8) |
                          s->cr[VGA_CRTC_CURSOR_LO]) - s->params.start_addr;
+        if (s->cga_crtc) {
+            cursor_offset &= CGA_TEXT_CHARS - 1;
+        }
         if (cursor_offset != s->cursor_offset ||
             s->cr[VGA_CRTC_CURSOR_START] != s->cursor_start ||
             s->cr[VGA_CRTC_CURSOR_END] != s->cursor_end || full_update) {
@@ -2027,18 +2272,20 @@ static void vga_update_text(void *opaque, uint32_t *chardata)
             s->cursor_end = s->cr[VGA_CRTC_CURSOR_END];
         }
 
-        src = (uint32_t *) s->vram_ptr + s->params.start_addr;
         dst = chardata;
 
         if (full_update) {
-            for (i = 0; i < size; src ++, dst ++, i ++)
+            for (i = 0; i < size; dst ++, i ++) {
+                src = vga_text_cell(s, i);
                 *dst = VMEM2CHTYPE(le32_to_cpu(*src));
+            }
 
             qemu_console_text_update(s->con, 0, 0, width, height);
         } else {
             c_max = 0;
 
-            for (i = 0; i < size; src ++, dst ++, i ++) {
+            for (i = 0; i < size; dst ++, i ++) {
+                src = vga_text_cell(s, i);
                 val = VMEM2CHTYPE(le32_to_cpu(*src));
                 if (*dst != val) {
                     *dst = val;
@@ -2047,7 +2294,8 @@ static void vga_update_text(void *opaque, uint32_t *chardata)
                 }
             }
             c_min = i;
-            for (; i < size; src ++, dst ++, i ++) {
+            for (; i < size; dst ++, i ++) {
+                src = vga_text_cell(s, i);
                 val = VMEM2CHTYPE(le32_to_cpu(*src));
                 if (*dst != val) {
                     *dst = val;
@@ -2102,25 +2350,59 @@ static uint64_t vga_mem_read(void *opaque, hwaddr addr,
                              unsigned size)
 {
     VGACommonState *s = opaque;
+    uint64_t value = 0;
+    unsigned i;
 
-    return vga_mem_readb(s, addr);
+    for (i = 0; i < size; i++) {
+        value |= (uint64_t)vga_mem_readb(s, addr + i) << (i * 8);
+    }
+    return value;
 }
 
 static void vga_mem_write(void *opaque, hwaddr addr,
                           uint64_t data, unsigned size)
 {
     VGACommonState *s = opaque;
+    hwaddr dirty_start = 0;
+    hwaddr dirty_end = 0;
+    bool dirty = false;
+    unsigned i;
 
-    vga_mem_writeb(s, addr, data);
+    for (i = 0; i < size; i++) {
+        hwaddr byte_start;
+        hwaddr byte_end;
+
+        if (vga_mem_writeb_internal(s, addr + i, data >> (i * 8),
+                                    &byte_start, &byte_end)) {
+            if (!dirty) {
+                dirty_start = byte_start;
+                dirty_end = byte_end;
+                dirty = true;
+            } else {
+                dirty_start = MIN(dirty_start, byte_start);
+                dirty_end = MAX(dirty_end, byte_end);
+            }
+        }
+    }
+    if (dirty) {
+        memory_region_set_dirty(&s->vram, dirty_start,
+                                dirty_end - dirty_start);
+    }
 }
 
 const MemoryRegionOps vga_mem_ops = {
     .read = vga_mem_read,
     .write = vga_mem_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = {
+        .min_access_size = 1,
+        .max_access_size = 8,
+        .unaligned = true,
+    },
     .impl = {
         .min_access_size = 1,
-        .max_access_size = 1,
+        .max_access_size = 8,
+        .unaligned = true,
     },
 };
 
@@ -2201,10 +2483,18 @@ const VMStateDescription vmstate_vga_common = {
     }
 };
 
+static bool vga_cursor_state(void *opaque, QemuCursorState *cs)
+{
+    VGACommonState *s = opaque;
+
+    return s->cursor_state && s->cursor_state(s, cs);
+}
+
 static const GraphicHwOps vga_ops = {
-    .invalidate  = vga_invalidate_display,
-    .gfx_update  = vga_update_display,
-    .text_update = vga_update_text,
+    .invalidate   = vga_invalidate_display,
+    .gfx_update   = vga_update_display,
+    .text_update  = vga_update_text,
+    .cursor_state = vga_cursor_state,
 };
 
 static inline uint32_t uint_clamp(uint32_t val, uint32_t vmin, uint32_t vmax)
@@ -2254,6 +2544,7 @@ bool vga_common_init(VGACommonState *s, Object *obj, Error **errp)
         s->vbe_size = s->vram_size;
     }
     s->vbe_size_mask = s->vbe_size - 1;
+    s->plane_addr_mask = VGA_VRAM_SIZE - 1;
 
     s->is_vbe_vmstate = 1;
 
@@ -2318,6 +2609,12 @@ static const MemoryRegionPortio vbe_portio_list_x86[] = {
 
 static const MemoryRegionPortio vbe_portio_list_no_x86[] = {
     { 0, 1, 2, .read = vbe_ioport_read_index, .write = vbe_ioport_write_index },
+    /*
+     * Native non-x86 guests normally use the aligned data port at 0x1d0.
+     * Keep the legacy 0x1cf port as well because emulated option-ROM code
+     * uses the original unaligned VBE index/data pair at 0x1ce/0x1cf.
+     */
+    { 1, 1, 2, .read = vbe_ioport_read_data, .write = vbe_ioport_write_data },
     { 2, 1, 2, .read = vbe_ioport_read_data, .write = vbe_ioport_write_data },
     PORTIO_END_OF_LIST(),
 };

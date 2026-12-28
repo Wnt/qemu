@@ -1,0 +1,3239 @@
+# -*- Mode: Python -*-
+# vim: filetype=python
+#
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+##
+# ===
+# MCP
+# ===
+#
+# Commands with the feature ``mcp`` are offered as tools to MCP
+# clients (AI agents) on the MCP monitor.  They are ordinary QMP
+# commands too.  Coordinates are framebuffer pixels of the chosen
+# console, origin top-left.
+##
+
+{ 'include': 'ui.json' }
+
+##
+# @McpImage:
+#     A PNG image of (part of) a console.
+#
+# @data: the PNG file, base64 encoded
+#
+# @mime-type: always "image/png"
+#
+# @width: image width in pixels
+#
+# @height: image height in pixels
+#
+# @screen-width: framebuffer width of the console
+#
+# @screen-height: framebuffer height of the console
+#
+# @region: the part of the screen in the image, if not all of it
+#
+# @scale: image pixels per framebuffer pixel
+#
+# Since: 11.2
+##
+{ 'struct': 'McpImage',
+  'data': { 'data': 'str', 'mime-type': 'str',
+            'width': 'int', 'height': 'int',
+            'screen-width': 'int', 'screen-height': 'int',
+            '*region': 'ScreenRegion', 'scale': 'number' } }
+
+##
+# @McpResult:
+#     What every MCP tool returns.  The MCP monitor turns @summary
+#     into a text block, each image into an image block, and every
+#     other member into one JSON text block.
+#
+# @summary: one line saying what happened
+#
+# @images: screenshots
+#
+# Since: 11.2
+##
+{ 'struct': 'McpResult',
+  'data': { 'summary': 'str', '*images': [ 'McpImage' ] } }
+
+##
+# @McpScreenshotOptions:
+#     How to take a screenshot.
+#
+# @region: capture only this rectangle
+#
+# @scale: from 0.1 to 2.0 (default: 1.0)
+#
+# Since: 11.2
+##
+{ 'struct': 'McpScreenshotOptions',
+  'data': { '*region': 'ScreenRegion', '*scale': 'number' } }
+
+##
+# @McpScreenshotChoice:
+#     Whether to take a screenshot, and how.
+#
+# @enabled: true for a full screenshot, false for none
+#
+# @options: take a screenshot with these options
+#
+# Since: 11.2
+##
+{ 'alternate': 'McpScreenshotChoice',
+  'data': { 'enabled': 'bool', 'options': 'McpScreenshotOptions' } }
+
+##
+# @McpWaitUntil:
+#     What to wait for.
+#
+# @none: do not wait; wait-screen only takes the screenshot, for a
+#     look between the steps of a steps call
+#
+# @change: the screen changes
+#
+# @stable: the screen does not change for a while
+#
+# @change-then-stable: the screen changes, then settles
+#
+# @pixel: a pixel has a given colour
+#
+# @text: a text-mode screen (PC BIOS, DOS, boot menus) shows some text
+#
+# Since: 11.2
+##
+{ 'enum': 'McpWaitUntil',
+  'data': [ 'none', 'change', 'stable', 'change-then-stable', 'pixel',
+            'text' ] }
+
+##
+# @McpThen:
+#     What an input tool does after its input was delivered, so that
+#     one call can act, wait and look.
+#
+# @wait: what to wait for; "pixel" is not allowed here (default: none)
+#
+# @delay-ms: sleep this long after the input, before waiting
+#     (default: 0)
+#
+# @timeout-ms: give up waiting after this long, at most 1500000, 25
+#     minutes (default: 10000)
+#
+# @stable-ms: how long the screen must not change to be stable
+#     (default: 1000)
+#
+# @ignore-animation: do not count areas that keep changing on their
+#     own, as in wait-screen (default: false)
+#
+# @text: for "text": the text to wait for, as in wait-screen
+#
+# @regex: for "text": @text is a regular expression (default: false)
+#
+# @highlighted: for "text": only highlighted text counts
+#     (default: false)
+#
+# @screenshot: take a screenshot at the end (default: false)
+#
+# Since: 11.2
+##
+{ 'struct': 'McpThen',
+  'data': { '*wait': 'McpWaitUntil', '*delay-ms': 'int',
+            '*timeout-ms': 'int', '*stable-ms': 'int',
+            '*ignore-animation': 'bool', '*text': 'str',
+            '*regex': 'bool', '*highlighted': 'bool',
+            '*screenshot': 'McpScreenshotChoice' } }
+
+##
+# @McpTextMatch:
+#     Where a text wait found its text.
+#
+# @row: its row, from 0
+#
+# @col: its first column, from 0
+#
+# @line: the whole row, or the highlighted run for "highlighted"
+#
+# Since: 11.2
+##
+{ 'struct': 'McpTextMatch',
+  'data': { 'row': 'int', 'col': 'int', 'line': 'str' } }
+
+##
+# @McpWaitInfo:
+#     The outcome of a wait.
+#
+# @matched: the condition was met (false: timeout)
+#
+# @elapsed-ms: time spent
+#
+# @changed-after-ms: when the first counted change happened, counted
+#     from the start of the call
+#
+# @stable-after-ms: when the last counted change happened
+#
+# @changed-pixels: changed pixels counted
+#
+# @box: the area that changed
+#
+# @changes: how many changes were counted
+#
+# @last-box: where the last counted change was.  On a wait that did
+#     not settle, this is what kept changing.
+#
+# @frame: frame number at the end
+#
+# @changed-before-ms: on a wait that counted no change: how long
+#     before it began the screen last changed (a change the wait does
+#     not count, which may be the one waited for)
+#
+# @animations: areas that kept changing on their own during the wait,
+#     such as a clock or a graph
+#
+# @found: for "text": where the text was found
+#
+# Since: 11.2
+##
+{ 'struct': 'McpWaitInfo',
+  'data': { 'matched': 'bool', 'elapsed-ms': 'int',
+            '*changed-after-ms': 'int', '*stable-after-ms': 'int',
+            'changed-pixels': 'int', '*box': 'ScreenRegion',
+            '*changes': 'int', '*last-box': 'ScreenRegion',
+            'frame': 'int', '*changed-before-ms': 'int',
+            '*animations': [ 'ScreenRegion' ],
+            '*found': 'McpTextMatch' } }
+
+##
+# @McpPointer:
+#     Where lemu thinks the guest's mouse pointer is.
+#
+# @known: false if the position is unknown
+#
+# @x: x in framebuffer pixels
+#
+# @y: y in framebuffer pixels
+#
+# @method: how the pointer was moved (absolute, closed-loop,
+#     open-loop)
+#
+# Since: 11.2
+##
+{ 'struct': 'McpPointer',
+  'data': { 'known': 'bool', '*x': 'int', '*y': 'int', '*method': 'str' } }
+
+##
+# @McpInputResult:
+#     What an input tool returns.
+#
+# @elapsed-ms: time from the start of the call to the end
+#
+# @pointer: the pointer after the call (mouse tools only)
+#
+# @homed: the pointer was pushed into a corner first
+#
+# @steps: mouse move packets sent
+#
+# @step-px: open loop: the largest step sent, in mouse counts
+#
+# @calibrated: this call first measured how the guest moves the
+#     pointer: the largest step it does not speed up, and how many
+#     pixels a count moves; later calls use both
+#
+# @wait: the outcome of the wait in @then
+#
+# @warning: something the caller should know, e.g. Caps Lock is on
+#
+# Since: 11.2
+##
+{ 'struct': 'McpInputResult',
+  'base': 'McpResult',
+  'data': { 'elapsed-ms': 'int', '*pointer': 'McpPointer',
+            '*homed': 'bool', '*steps': 'int', '*step-px': 'int',
+            '*calibrated': 'bool', '*wait': 'McpWaitInfo',
+            '*warning': 'str' } }
+
+##
+# @McpConsoleInfo:
+#     A console of the VM.
+#
+# @index: console index
+#
+# @id: device id of the display device
+#
+# @head: head of the device
+#
+# @graphic: true for a graphic console, false for a text console
+#
+# @width: framebuffer width
+#
+# @height: framebuffer height
+#
+# @mouse: "absolute", "relative" or "none"
+#
+# @hw-cursor: the display card reports its hardware cursor
+#
+# Since: 11.2
+##
+{ 'struct': 'McpConsoleInfo',
+  'data': { 'index': 'int', '*id': 'str', 'head': 'int',
+            'graphic': 'bool', 'width': 'int', 'height': 'int',
+            'mouse': 'str', 'hw-cursor': 'bool' } }
+
+##
+# @McpDiskInfo:
+#     A block device of the VM.
+#
+# @device: device or node name, as used by @media
+#
+# @removable: a CD or floppy drive
+#
+# @file: the image file, if any
+#
+# @read-only: writes are refused
+#
+# @snapshot: writes go to a temporary overlay and are lost at exit
+#
+# @tray-open: the tray is open
+#
+# Since: 11.2
+##
+{ 'struct': 'McpDiskInfo',
+  'data': { 'device': 'str', 'removable': 'bool', '*file': 'str',
+            'read-only': 'bool', 'snapshot': 'bool', '*tray-open': 'bool' } }
+
+##
+# @McpVmInfo:
+#     What @vm-info returns.
+#
+# @name: VM name
+#
+# @machine: machine type
+#
+# @status: run state
+#
+# @running: the guest is running
+#
+# @consoles: the consoles
+#
+# @default-console: index of the default console
+#
+# @pointer: the pointer on the default console
+#
+# @disks: block devices
+#
+# @serial: serial ports
+#
+# @net: network backends, as "type info, NIC model MAC", such as
+#     "vmnet-bridged ifname=en0,lemu-vmnet pid 812, NIC pcnet
+#     52:54:00:12:34:57".  vmnet-bridged puts the VM on the LAN.
+#
+# @device-status: status codes that devices show, such as front
+#     panel LEDs, as "device: text"
+#
+# Since: 11.2
+##
+{ 'struct': 'McpVmInfo',
+  'base': 'McpResult',
+  'data': { 'name': 'str', 'machine': 'str', 'status': 'str',
+            'running': 'bool', 'consoles': [ 'McpConsoleInfo' ],
+            '*default-console': 'int', '*pointer': 'McpPointer',
+            'disks': [ 'McpDiskInfo' ], 'serial': [ 'str' ],
+            'net': [ 'str' ], 'device-status': [ 'str' ] } }
+
+##
+# @vm-info:
+#     Describe the VM: name, machine, run state, consoles (index,
+#     size, mouse type), where the pointer is thought to be, disks
+#     (file, read-only, snapshot, tray), serial ports and networks.
+#     Use it first.
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# @mcp-read-only: does not change the VM
+#
+# Since: 11.2
+##
+{ 'command': 'vm-info',
+  'returns': 'McpVmInfo',
+  'features': [ 'mcp', 'mcp-read-only' ] }
+
+##
+# @McpVcpuStats:
+#     How one virtual CPU spent the time that @vm-stats measured.
+#
+# @index: CPU index
+#
+# @halted-percent: share of the running time in which the CPU was
+#     halted, waiting for an interrupt.  A guest whose idle loop halts
+#     the CPU shows a high number when it has nothing to do.
+#
+# Since: 11.2
+##
+{ 'struct': 'McpVcpuStats',
+  'data': { 'index': 'int', 'halted-percent': 'int' } }
+
+##
+# @McpVmStats:
+#     What @vm-stats returns.
+#
+# @interval-ms: how long it measured
+#
+# @cpu-percent: host CPU time that the QEMU process used, in percent
+#     of one host core (two busy cores are 200)
+#
+# @cpu-ms: host CPU time used in the interval, user and system
+#
+# @paused-percent: share of the time in which the VM was paused
+#
+# @vcpus: the virtual CPUs
+#
+# Since: 11.2
+##
+{ 'struct': 'McpVmStats',
+  'base': 'McpResult',
+  'data': { 'interval-ms': 'int', 'cpu-percent': 'number',
+            'cpu-ms': 'int', 'paused-percent': 'int',
+            'vcpus': [ 'McpVcpuStats' ] } }
+
+##
+# @vm-stats:
+#     Measure for a while how much host CPU the VM uses and how often
+#     each virtual CPU is halted.  A guest that idles well halts its
+#     CPUs and costs little host CPU; one that spins in its idle loop
+#     keeps a host core busy.  Use it instead of ps or top in a shell.
+#
+# @interval-ms: how long to measure, from 100 to 100000 (default:
+#     5000)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# @mcp-read-only: does not change the VM
+#
+# Since: 11.2
+##
+{ 'command': 'vm-stats',
+  'data': { '*interval-ms': 'int' },
+  'returns': 'McpVmStats',
+  'features': [ 'mcp', 'mcp-read-only' ],
+  'coroutine': true }
+
+##
+# @screenshot:
+#     Capture a guest console as PNG.  Coordinates in all tools are
+#     framebuffer pixels of this console, origin top-left.  If @scale
+#     is not 1, divide image coordinates by @scale.
+#
+# @console: console index (a number) or device id (a string)
+#     (default: the default console)
+#
+# @head: head of a multi-head device (default: 0)
+#
+# @region: capture only this rectangle
+#
+# @scale: from 0.1 to 2.0 (default: 1.0)
+#
+# @pointer: draw a small marker where lemu thinks the pointer is
+#     (default: false)
+#
+# @frame: an earlier frame from the frames tool, instead of the
+#     screen now
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# @mcp-read-only: does not change the VM
+#
+# Since: 11.2
+##
+{ 'command': 'screenshot',
+  'data': { '*console': 'any', '*head': 'int',
+            '*region': 'ScreenRegion', '*scale': 'number',
+            '*pointer': 'bool', '*frame': 'int' },
+  'returns': 'McpResult',
+  'features': [ 'mcp', 'mcp-read-only' ],
+  'coroutine': true,
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @McpLayoutItem:
+#     Something on the desktop that @screen-layout found.
+#
+# @x: left edge
+#
+# @y: top edge
+#
+# @w: width
+#
+# @h: height
+#
+# @kind: "window"; "small", smaller than 64x64 pixels (an icon, a
+#     small window); or "bar", a panel or menu bar along a screen edge
+#
+# @rectangular: false when desktop shows at a corner of its box:
+#     windows that overlap, or a window that touches an icon or
+#     another window
+#
+# @at-edge: it touches the screen edge, so it may be cut off
+#
+# Since: 11.2
+##
+{ 'struct': 'McpLayoutItem',
+  'data': { 'x': 'int', 'y': 'int', 'w': 'int', 'h': 'int',
+            'kind': 'str', 'rectangular': 'bool', 'at-edge': 'bool' },
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @McpLayout:
+#     What @screen-layout returns.
+#
+# @width: screen width
+#
+# @height: screen height
+#
+# @desktop: whether a plain desktop was found
+#
+# @items: what is on the desktop, biggest first
+#
+# @free: the biggest free areas of the desktop, biggest first
+#
+# Since: 11.2
+##
+{ 'struct': 'McpLayout',
+  'base': 'McpResult',
+  'data': { 'width': 'int', 'height': 'int', 'desktop': 'bool',
+            '*items': [ 'McpLayoutItem' ], '*free': [ 'ScreenRegion' ] },
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @screen-layout:
+#     Find the windows on the screen and the free desktop around them,
+#     to lay windows out as a person would for a video: no overlap,
+#     margins, nothing cut off at an edge, a new window in a free
+#     area.  It takes the desktop's plain colour or small repeating
+#     pattern from the screen edges; everything else becomes
+#     rectangles, to the pixel.  Windows that overlap merge into one
+#     item that is not rectangular, and so do windows that touch.
+#     Items less than 16 pixels apart are split where a row or column
+#     of desktop runs between them.  A desktop picture or a window
+#     that fills the screen leaves no desktop to find.  The pointer is
+#     left out where lemu put it.  Move a window by its title bar with
+#     mouse-drag; resize it from a corner.
+#
+# @console: console index (a number) or device id (a string)
+#     (default: the default console)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# @mcp-read-only: does not change the VM
+#
+# Since: 11.2
+##
+{ 'command': 'screen-layout',
+  'data': { '*console': 'any' },
+  'returns': 'McpLayout',
+  'features': [ 'mcp', 'mcp-read-only' ],
+  'coroutine': true,
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @McpPixel:
+#     A pixel colour to wait for.
+#
+# @x: x in framebuffer pixels
+#
+# @y: y in framebuffer pixels
+#
+# @rgb: colour as "#rrggbb"
+#
+# @tolerance: allowed difference per colour channel (default: 16)
+#
+# Since: 11.2
+##
+{ 'struct': 'McpPixel',
+  'data': { 'x': 'int', 'y': 'int', 'rgb': 'str', '*tolerance': 'int' } }
+
+##
+# @McpWaitResult:
+#     What @wait-screen returns.
+#
+# @wait: the outcome
+#
+# Since: 11.2
+##
+{ 'struct': 'McpWaitResult',
+  'base': 'McpResult',
+  'data': { 'wait': 'McpWaitInfo' } }
+
+##
+# @wait-screen:
+#     Wait until the screen changes, becomes stable, a pixel has a
+#     colour, or a text-mode screen shows some text.  Use it instead
+#     of sleeping.  change-then-stable waits for something to happen,
+#     then for it to settle; a change before the call does not count
+#     (if none comes, the answer says when the screen last changed:
+#     it may already show what you waited for, so give an input its
+#     own "then").  Changes smaller than @min-pixels and
+#     blinking text cursors are not counted.  One call can wait up to
+#     25 minutes; for a longer install, call it again.  If a clock or
+#     a graph keeps the screen from settling, use @ignore-animation.
+#
+# @until: what to wait for
+#
+# @console: console index (a number) or device id (a string)
+#     (default: the default console)
+#
+# @region: only changes inside this rectangle count
+#
+# @ignore: changes inside these rectangles do not count
+#
+# @min-pixels: a change must touch at least this many pixels
+#     (default: 64)
+#
+# @stable-ms: how long the screen must not change to be stable
+#     (default: 2000)
+#
+# @timeout-ms: give up after this long, at most 1500000, 25 minutes
+#     (default: 60000)
+#
+# @pixel: the pixel to watch, for "pixel"
+#
+# @ignore-blink: do not count blinking text cursors (default: true)
+#
+# @ignore-animation: do not count areas that keep changing on their
+#     own, such as a clock, a graph or a spinner: about the same area
+#     changed 3 or more times over most of a second, each within 2.5 s
+#     of the last.  Once seen, it is skipped until the wait ends, also
+#     when it pauses.
+#     Scrolling text looks the same, so do not use it to wait for
+#     command output (default: false)
+#
+# @text: for "text": the text to wait for, as screen-text reads it.
+#     On a text screen it looks about 40 times a second, so a prompt
+#     that shows for a second is caught.  While a VGA screen is in a
+#     graphics mode it waits on, and looks 4 times a second.  A
+#     console with no text mode at all, as the framebuffers of most
+#     workstations and Macs, is refused: use change or stable, and
+#     screenshot.
+#
+# @regex: @text is a regular expression; ^ and $ match at the start
+#     and end of each row (default: false)
+#
+# @highlighted: only highlighted text counts, such as the chosen line
+#     of a menu (default: false)
+#
+# @screenshot: take a screenshot at the end (default: true)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# @mcp-read-only: does not change the VM
+#
+# Since: 11.2
+##
+{ 'command': 'wait-screen',
+  'data': { 'until': 'McpWaitUntil', '*console': 'any',
+            '*region': 'ScreenRegion', '*ignore': [ 'ScreenRegion' ],
+            '*min-pixels': 'int', '*stable-ms': 'int',
+            '*timeout-ms': 'int', '*pixel': 'McpPixel',
+            '*ignore-blink': 'bool', '*ignore-animation': 'bool',
+            '*text': 'str', '*regex': 'bool', '*highlighted': 'bool',
+            '*screenshot': 'McpScreenshotChoice' },
+  'returns': 'McpWaitResult',
+  'features': [ 'mcp', 'mcp-read-only' ],
+  'coroutine': true,
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @key:
+#     Press keys and key combinations, one after another.  Names are
+#     QEMU key names as in HMP sendkey: "ret", "spc", "esc", "tab",
+#     "bksp", "up", "pgdn", "f1", "a", "1", "minus", "ctrl", "alt",
+#     "shift", "meta_l".  Join a combination with "-" or "+"
+#     ("ctrl-alt-delete", "alt-f"); "down*5" presses Down five times.
+#     Aliases: enter, space, escape, del, backspace, pageup, pagedown,
+#     win.  Modifiers go down one by one, then the key, then all come
+#     up in reverse order.  A key the guest's keyboard does not have
+#     (the Atari's has no End; it has "undo" and "help") is refused
+#     before anything is pressed.
+#
+# @keys: keys or combinations to press, in order
+#
+# @delay-ms: pause after each combination (default: 80)
+#
+# @hold-ms: how long the key stays down (default: 40)
+#
+# @modifier-lead-ms: pause after each modifier goes down (default: 20)
+#
+# @console: console index (a number) or device id (a string) to
+#     send to (default: the default console)
+#
+# @then: wait and look after the input
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# Since: 11.2
+##
+{ 'command': 'key',
+  'data': { 'keys': [ 'str' ], '*delay-ms': 'int', '*hold-ms': 'int',
+            '*modifier-lead-ms': 'int', '*console': 'any',
+            '*then': 'McpThen' },
+  'returns': 'McpInputResult',
+  'features': [ 'mcp' ],
+  'coroutine': true,
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @type-text:
+#     Type a string on the guest keyboard.  A line break in @text
+#     presses Enter, a tab character Tab.  There are no escapes,
+#     unlike serial-write: a backslash followed by n types those two
+#     characters.  Every character is checked first; if one cannot
+#     be typed, nothing is typed.  Check that the right field has the
+#     focus first.
+#
+# @text: the text to type
+#
+# @layout: the guest's keyboard layout: "en-us" or a QEMU keymap name
+#     such as "de", "fr", "en-gb" (default: en-us)
+#
+# @char-delay-ms: pause after each character (default: 30)
+#
+# @hold-ms: how long each key stays down (default: 20)
+#
+# @modifier-lead-ms: pause after Shift or AltGr goes down
+#     (default: 20)
+#
+# @human: type like a person, for a video: about 8 characters a
+#     second, unevenly, with longer pauses after words, punctuation
+#     and lines, and now and then a pause to think.  @char-delay-ms
+#     and @hold-ms do not count then.  (default: true while a
+#     recording runs with human, see @record; else false)
+#
+# @console: console index (a number) or device id (a string) to
+#     send to (default: the default console)
+#
+# @then: wait and look after the input
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# Since: 11.2
+##
+{ 'command': 'type-text',
+  'data': { 'text': 'str', '*layout': 'str', '*char-delay-ms': 'int',
+            '*hold-ms': 'int', '*modifier-lead-ms': 'int',
+            '*human': 'bool', '*console': 'any', '*then': 'McpThen' },
+  'returns': 'McpInputResult',
+  'features': [ 'mcp' ],
+  'coroutine': true,
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @McpPointerMethod:
+#     How to move the pointer.
+#
+# @auto: absolute if the mouse is absolute, else closed-loop if the
+#     display card reports its cursor, else open-loop.  In the open
+#     loop, before a click, a drag or a button press, after long
+#     travel lemu looks where the pointer is (it nudges the mouse and
+#     finds what moved) and hops to the target if it is off: some
+#     guests lose motion while they are busy, such as X over a window.
+#     The hop learns how far a count goes there.  After calibration a
+#     move with no click looks too, until a look finds that a count
+#     goes as far as calibration measured: a busy guest may speed the
+#     pointer up just then (X merges packets).  Two looks in a row
+#     that agree with each other set it.  A natural move looks
+#     on the way instead, with no nudge to see: at the stop after its
+#     first fast part; when that saw the pointer near, and the guest
+#     lost little of what that look saw, the rest goes in one quick
+#     correction, else it homes in on the last few px, slowly, up to 6
+#     times, each correction bigger by what the guest lost of the part
+#     the last look saw (at most twice); a look that finds the pointer
+#     far off is made sure of with a short move and another look
+#     first.  A pointer that takes another shape on the way, as into a
+#     window, it finds by the pointer images it saw whole before; when
+#     a look sees nothing, and no look of the move saw the pointer or
+#     the guest may have lost a few px since one did, it looks again
+#     after a short move on.  It learns
+#     how far the guest takes a fast part (some speed fast moves up),
+#     and stops that part short of the target.  It looks after a
+#     click or a key (the guest may be busy then), with a button
+#     held, when the move may end a few px off, from what the guest
+#     lost before, and else once in a while.  With a button held it
+#     stops 10 px to the side of the target and looks as it goes
+#     sideways onto it, so a menu row that lights up is not taken for
+#     the pointer.  A plain long move on a guest that speeds up
+#     steps of 4 counts (Mac OS, A/UX, X) goes in parts of bigger
+#     steps, each along the line from where a look found the pointer,
+#     then in small steps (see step-px of @mouse-move); so does a
+#     mouse-move with a button held, as down a menu (not a
+#     mouse-drag), never homing or measuring there.  On such a guest
+#     a look nudges the mouse in steps the guest does not speed up,
+#     so the pointer ends where it was; with a button held it nudges
+#     sideways only, so the pointer stays on its menu row.  Where a
+#     nudge changes the pointer's shape, as from an I-beam onto a
+#     window's frame, a look nudges another way, half as far.
+#
+# @absolute: the mouse takes absolute positions
+#
+# @closed-loop: relative moves, corrected by reading the card's
+#     hardware cursor.  The card tells where it draws the cursor
+#     image, not where the hotspot (the tip) is in it, so lemu
+#     measures that for each image the guest loads: in the
+#     bottom-right corner, or on the way into a window with another
+#     cursor.
+#
+# @open-loop: push the pointer into the top-left corner, then move in
+#     small paced steps; never look (see @auto)
+#
+# Since: 11.2
+##
+{ 'enum': 'McpPointerMethod',
+  'data': [ 'auto', 'absolute', 'closed-loop', 'open-loop' ] }
+
+##
+# @McpPointerHome:
+#     When to push the pointer into a corner to learn where it is.
+#
+# @auto: when its position is unknown; or when it is older than 10
+#     seconds and, with method auto, a look does not find the
+#     pointer.  Natural motion and a move with a button held trust
+#     an old position
+#
+# @always: every time
+#
+# @never: never; fail if the position is unknown
+#
+# Since: 11.2
+##
+{ 'enum': 'McpPointerHome',
+  'data': [ 'auto', 'always', 'never' ] }
+
+##
+# @McpPointerMotion:
+#     How the pointer travels to its target.
+#
+# @auto: natural while a recording runs with human (see @record),
+#     else direct
+#
+# @direct: as fast as the method allows
+#
+# @natural: like a hand on a mouse, for a video, and never twice the
+#     same: after a short pause it moves along a curve, faster at
+#     first than at the end, in about 0.3 s for a short move to 1 s
+#     across the screen; it often stops a little short of the target
+#     or past it, then corrects; long moves sometimes hesitate on the
+#     way; a small tremor shakes it.  It lands exactly on a click or a
+#     drag, and up to 3 px off on a mouse-move.  With a button held,
+#     as in a press-and-hold menu or a drag, it keeps within about
+#     5 px of the straight line and hardly passes the target, so a
+#     menu stays open.  A click comes after a short stop and holds the
+#     button for a person's time.  A relative
+#     mouse is homed only when its position is unknown, never on the
+#     way, and moves no faster than the guest takes without speeding
+#     the steps up (slower, then, but in the same shape).
+#
+# Since: 11.2
+##
+{ 'enum': 'McpPointerMotion',
+  'data': [ 'auto', 'direct', 'natural' ] }
+
+##
+# @mouse-move:
+#     Move the mouse pointer to @x, @y, or by @dx, @dy.  Works with
+#     relative mice: see @method.  Give either @x and @y, or @dx and
+#     @dy.  With an absolute mouse and a button held, the pointer goes
+#     in a straight line, 16 px each 16 ms, and rests 100 ms there, as
+#     guests that follow a drag or a menu need.
+#
+# @x: target x in framebuffer pixels
+#
+# @y: target y in framebuffer pixels
+#
+# @dx: move right by this much (negative: left)
+#
+# @dy: move down by this much (negative: up)
+#
+# @method: how to move (default: auto)
+#
+# @home: when to home the pointer first (default: auto)
+#
+# @step-px: open loop: largest step in mouse counts, keep it below
+#     guest acceleration (default: the largest of 1, 2, 4 and 16 that
+#     the guest does not speed up or lose; lemu measures that, and how
+#     far a count moves the pointer, on the first open loop move, and
+#     makes it smaller while looks before clicks find motion lost.  On
+#     a guest that speeds up steps of 4 counts, such as Mac OS, a long
+#     move with method auto goes most of the way in bigger steps and
+#     looks where they got to; when the first look finds the pointer
+#     far off, or not at all, the guest's mouse speed changed, and
+#     lemu measures again.  If it cannot measure (a look cannot
+#     follow the pointer there, as an I-beam over a text field), it
+#     keeps what it measured before; with nothing measured before, a
+#     count is taken as a pixel and moves look where they went.  On
+#     a guest that takes steps of 1 count only, a look that finds the
+#     pointer far from where lemu put it makes the next move measure
+#     again.  A guest that also speeds up a step of one count across
+#     both axes (Mac OS) gets small steps along one axis at a time)
+#
+# @step-delay-ms: open loop: pause between steps (default: 20; a
+#     natural move sends a step each 8.3 ms, 4 in each frame of a
+#     30 fps video, and each 16.7 ms once a look finds the guest lost
+#     motion, or with a button held)
+#
+# @motion: how the pointer travels (default: auto)
+#
+# @duration-ms: natural motion: how long the move takes, 1 to 60000
+#     (default: from the distance).  Giving it asks for natural
+#     motion.
+#
+# @console: console index (a number) or device id (a string) to
+#     send to (default: the default console)
+#
+# @then: wait and look after the move
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# Since: 11.2
+##
+{ 'command': 'mouse-move',
+  'data': { '*x': 'int', '*y': 'int', '*dx': 'int', '*dy': 'int',
+            '*method': 'McpPointerMethod', '*home': 'McpPointerHome',
+            '*step-px': 'int', '*step-delay-ms': 'int',
+            '*motion': 'McpPointerMotion', '*duration-ms': 'int',
+            '*console': 'any', '*then': 'McpThen' },
+  'returns': 'McpInputResult',
+  'features': [ 'mcp' ],
+  'coroutine': true,
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @mouse-click:
+#     Click a mouse button, after moving to @x, @y if given.  With a
+#     relative mouse lemu homes the pointer if its position is
+#     unknown, then moves in small paced steps (see @mouse-move).
+#     Without @x and @y it clicks where the pointer is: after a
+#     mouse-move to x, y it corrects to that place if the guest lost
+#     motion; after a move by dx, dy or pointer-locate it leaves the
+#     pointer where it is.
+#
+# @x: target x in framebuffer pixels
+#
+# @y: target y in framebuffer pixels
+#
+# @button: which button (default: left)
+#
+# @count: 1 to 3; 2 is a double-click (default: 1)
+#
+# @interval-ms: time between clicks (default: 100)
+#
+# @hold-ms: time the button stays down (default: 60)
+#
+# @method: how to move (default: auto)
+#
+# @home: when to home the pointer first (default: auto)
+#
+# @motion: how the pointer travels (default: auto)
+#
+# @duration-ms: natural motion: how long the move takes, 1 to 60000
+#     (default: from the distance).  Giving it asks for natural
+#     motion.
+#
+# @modifiers: keys held down during the click, named as in the key
+#     tool and joined with "-": "shift" for a shift-click, "ctrl",
+#     "alt" (Option on a Mac), "meta_l" (Command on a Mac),
+#     "shift-alt" (default: none)
+#
+# @console: console index (a number) or device id (a string) to
+#     send to (default: the default console)
+#
+# @then: wait and look after the click
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# Since: 11.2
+##
+{ 'command': 'mouse-click',
+  'data': { '*x': 'int', '*y': 'int', '*button': 'InputButton',
+            '*count': 'int', '*interval-ms': 'int', '*hold-ms': 'int',
+            '*method': 'McpPointerMethod', '*home': 'McpPointerHome',
+            '*motion': 'McpPointerMotion', '*duration-ms': 'int',
+            '*modifiers': 'str', '*console': 'any', '*then': 'McpThen' },
+  'returns': 'McpInputResult',
+  'features': [ 'mcp' ],
+  'coroutine': true,
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @McpPoint:
+#     A point in framebuffer pixels.
+#
+# @x: x
+#
+# @y: y
+#
+# Since: 11.2
+##
+{ 'struct': 'McpPoint', 'data': { 'x': 'int', 'y': 'int' } }
+
+##
+# @mouse-drag:
+#     Press a button at @from, move to @to in paced steps, release.
+#     With an absolute mouse the steps are 16 px each 16 ms, then a
+#     rest of 100 ms: a guest may take one jump for no drag at all.
+#
+# @from: start point
+#
+# @to: end point
+#
+# @button: which button (default: left)
+#
+# @press-wait-ms: pause after pressing, and before releasing
+#     (default: 500 after pressing, as GEM on the Atari waits out the
+#     double-click time and then takes the pointer's position for the
+#     press; 150 before releasing)
+#
+# @step-px: largest step while dragging (default: as for mouse-move)
+#
+# @step-delay-ms: pause between steps (default: 20)
+#
+# @method: how to move to @from (default: auto)
+#
+# @motion: how the pointer travels, to @from and on to @to
+#     (default: auto)
+#
+# @duration-ms: natural motion: how long the drag from @from to @to
+#     takes, 1 to 60000 (default: from the distance).  Giving it asks
+#     for natural motion.
+#
+# @modifiers: keys held down from the press to the release, named as
+#     in the key tool and joined with "-": "alt" for an Option-drag
+#     that copies in the Mac Finder, "shift", "ctrl", "meta_l"
+#     (default: none)
+#
+# @console: console index (a number) or device id (a string) to
+#     send to (default: the default console)
+#
+# @then: wait and look after the drag
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# Since: 11.2
+##
+{ 'command': 'mouse-drag',
+  'data': { 'from': 'McpPoint', 'to': 'McpPoint', '*button': 'InputButton',
+            '*press-wait-ms': 'int', '*step-px': 'int',
+            '*step-delay-ms': 'int', '*method': 'McpPointerMethod',
+            '*motion': 'McpPointerMotion', '*duration-ms': 'int',
+            '*modifiers': 'str', '*console': 'any', '*then': 'McpThen' },
+  'returns': 'McpInputResult',
+  'features': [ 'mcp' ],
+  'coroutine': true,
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @McpButtonAction:
+#     Press or release.
+#
+# @down: press the button and keep it down
+#
+# @up: release the button
+#
+# Since: 11.2
+##
+{ 'enum': 'McpButtonAction', 'data': [ 'down', 'up' ] }
+
+##
+# @mouse-button:
+#     Press or release a mouse button without moving, for menus that
+#     need press-and-hold: mouse-button down, mouse-move, mouse-button
+#     up.
+#
+# @button: which button (default: left)
+#
+# @action: press or release
+#
+# @console: console index (a number) or device id (a string) to
+#     send to (default: the default console)
+#
+# @then: wait and look after the input
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# Since: 11.2
+##
+{ 'command': 'mouse-button',
+  'data': { '*button': 'InputButton', 'action': 'McpButtonAction',
+            '*console': 'any', '*then': 'McpThen' },
+  'returns': 'McpInputResult',
+  'features': [ 'mcp' ],
+  'coroutine': true,
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @McpMediaAction:
+#     What to do with removable media.
+#
+# @list: list removable drives and what is in them; a drive no
+#     device uses (the default floppy0 of a machine with no floppy
+#     controller) is left out, and insert refuses it
+#
+# @insert: insert @file, or a new medium made from @files (closes the
+#     tray)
+#
+# @eject: eject the medium (opens the tray)
+#
+# @copy-out: copy the files on the floppy in @device into the host
+#     folder @to; let the guest finish writing first (unmount it, or
+#     wait for the drive light)
+#
+# Since: 11.2
+##
+{ 'enum': 'McpMediaAction',
+  'data': [ 'list', 'insert', 'eject', 'copy-out' ] }
+
+##
+# @McpMediaResult:
+#     What @media returns.
+#
+# @drives: the removable drives
+#
+# Since: 11.2
+##
+{ 'struct': 'McpMediaResult',
+  'base': 'McpResult',
+  'data': { 'drives': [ 'McpDiskInfo' ] } }
+
+##
+# @media:
+#     List, insert or eject CD-ROM and floppy media.  Also moves files
+#     in and out of a guest with no network: insert a medium made from
+#     host files, or copy the files off a floppy the guest wrote.
+#
+# @action: what to do
+#
+# @device: the drive, as listed (needed for all but list)
+#
+# @file: the image file to insert.  Classic Mac OS mounts a CD image
+#     with ISO 9660 or an Apple partition map, not a bare HFS volume
+#     (that works on a floppy only)
+#
+# @files: host files and folders to insert instead of @file, on a new
+#     medium: a CD-ROM drive gets a disc (ISO 9660: 8.3 names, and the
+#     real names in guests that read Rock Ridge), other drives a 1.44
+#     MB floppy (FAT12, 8.3 names).  An empty list gives a blank
+#     floppy for the guest to write to.  The medium is deleted when
+#     the drive gets another one or is emptied, so copy-out first
+#
+# @to: the host folder that copy-out writes to (made if needed)
+#
+# @format: image format, e.g. "raw" (default: probed)
+#
+# @read-only: open the image read-only (default: true for CD-ROMs)
+#
+# @force: eject even if the guest locked the tray (default: false)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# Since: 11.2
+##
+{ 'command': 'media',
+  'data': { 'action': 'McpMediaAction', '*device': 'str', '*file': 'str',
+            '*files': [ 'str' ], '*to': 'str', '*format': 'str',
+            '*read-only': 'bool', '*force': 'bool' },
+  'returns': 'McpMediaResult',
+  'features': [ 'mcp' ] }
+
+##
+# @McpWindowResult:
+#     The window on the host that shows a console.
+#
+# @title: its title
+#
+# @x: its left edge on the host's desktop, without the frame
+#
+# @y: its top edge
+#
+# @w: its width
+#
+# @h: its height
+#
+# @hidden: it is not shown
+#
+# @minimized: it is in the Dock or the taskbar
+#
+# @focused: it is in front and has the host's keyboard
+#
+# Since: 11.2
+##
+{ 'struct': 'McpWindowResult',
+  'base': 'McpResult',
+  'data': { 'title': 'str', 'x': 'int', 'y': 'int', 'w': 'int', 'h': 'int',
+            'hidden': 'bool', 'minimized': 'bool', 'focused': 'bool' },
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @vm-window:
+#     Bring the VM's window to the front on the host, for the person
+#     at the computer: when they look for it or want to take a picture
+#     of it.  It shows a hidden window and restores a minimized one,
+#     and takes the keyboard from the program they are in, so do it
+#     only when they want the window.  Your own tools don't need it:
+#     they work in the guest, whatever covers the window.  A VM that
+#     runs offscreen or with no display has no window.
+#
+# @raise: bring it to the front; false only says where it is and
+#     whether it is hidden or minimized (default: true)
+#
+# @console: console index (a number) or device id (a string)
+#     (default: the default console)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# Since: 11.2
+##
+{ 'command': 'vm-window',
+  'data': { '*raise': 'bool', '*console': 'any' },
+  'returns': 'McpWindowResult',
+  'features': [ 'mcp' ],
+  'coroutine': true,
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @McpPowerAction:
+#     What to do with the VM.
+#
+# @pause: stop the guest CPUs
+#
+# @resume: continue a paused guest
+#
+# @reset: hard reset, like the reset button
+#
+# @powerdown: ask the guest to shut down (ACPI power button)
+#
+# @quit: end the emulator at once, without a guest shutdown
+#
+# Since: 11.2
+##
+{ 'enum': 'McpPowerAction',
+  'data': [ 'pause', 'resume', 'reset', 'powerdown', 'quit' ] }
+
+##
+# @vm-power:
+#     Pause, resume, reset, power down or quit the VM.  Never do this
+#     to a VM you did not start unless the user asked.
+#
+# @action: what to do
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# @mcp-destructive: may lose guest state
+#
+# Since: 11.2
+##
+{ 'command': 'vm-power',
+  'data': { 'action': 'McpPowerAction' },
+  'returns': 'McpResult',
+  'features': [ 'mcp', 'mcp-destructive' ] }
+
+##
+# @McpSerialResult:
+#     What a serial tool returns.  The text itself is in the summary.
+#
+# @port: the port
+#
+# @cursor: offset after the returned text; pass it to the next
+#     serial-read or serial-expect
+#
+# @start: offset where the returned text starts
+#
+# @lost: bytes that were too old to keep, between the cursor that was
+#     asked for and @start
+#
+# @matched: serial-expect: the pattern matched
+#
+# @match: serial-expect: the text that matched
+#
+# Since: 11.2
+##
+{ 'struct': 'McpSerialResult',
+  'base': 'McpResult',
+  'data': { 'port': 'str', 'cursor': 'int', 'start': 'int',
+            '*lost': 'int', '*matched': 'bool', '*match': 'str' } }
+
+##
+# @serial-read:
+#     Read what the guest wrote to a serial port, without using it up.
+#     lemu keeps the last 1 MB of each port.  Offsets count every
+#     byte since the VM started.
+#
+# @port: "serial0", "serial1", ..., a chardev id, or a telnet session
+#     from serial-connect (default: serial0)
+#
+# @cursor: offset to read from (default: where the last serial-read
+#     or serial-expect stopped, or where the last serial-write
+#     started)
+#
+# @max-bytes: at most this much, up to 16384 (default: 4096)
+#
+# @strip-ansi: remove terminal escape sequences (default: true)
+#
+# @tail: read the last max-bytes the port printed, such as the end of
+#     a log a command is still writing, instead of reading on from
+#     the cursor (default: false)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# @mcp-read-only: does not change the VM
+#
+# Since: 11.2
+##
+{ 'command': 'serial-read',
+  'data': { '*port': 'str', '*cursor': 'int', '*max-bytes': 'int',
+            '*strip-ansi': 'bool', '*tail': 'bool' },
+  'returns': 'McpSerialResult',
+  'features': [ 'mcp', 'mcp-read-only' ] }
+
+##
+# @serial-write:
+#     Send text to a serial port, as if typed on a terminal.  Old
+#     Unix consoles want "\r" to end a line.  The next serial-expect
+#     and serial-read look only at what the guest writes from now on;
+#     give them a cursor to look further back.  serial-run no longer
+#     waits for the end of a command typed before this.
+#
+# @port: "serial0", "serial1", ..., a chardev id, or a telnet session
+#     from serial-connect (default: serial0)
+#
+# @text: the text
+#
+# @escapes: turn \r, \n, \t, \e, \\ and \xHH in @text into the
+#     characters they name (default: true)
+#
+# @char-delay-ms: pause after each character, for slow guests
+#     (default: 0)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# Since: 11.2
+##
+{ 'command': 'serial-write',
+  'data': { '*port': 'str', 'text': 'str', '*escapes': 'bool',
+            '*char-delay-ms': 'int' },
+  'returns': 'McpResult',
+  'features': [ 'mcp' ],
+  'coroutine': true }
+
+##
+# @serial-expect:
+#     Wait until serial output matches a regular expression.  Returns
+#     the text up to the end of the match and the cursor after it.
+#     Use "(?i)" for case-insensitive matching.
+#
+# @port: "serial0", "serial1", ..., a chardev id, or a telnet session
+#     from serial-connect (default: serial0)
+#
+# @pattern: a regular expression (PCRE)
+#
+# @cursor: offset to search from (default: where the last
+#     serial-read or serial-expect stopped, or where the last
+#     serial-write started; a failed serial-expect leaves it there)
+#
+# @timeout-ms: give up after this long, at most 1500000, 25 minutes
+#     (default: 30000)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# @mcp-read-only: does not change the VM
+#
+# Since: 11.2
+##
+{ 'command': 'serial-expect',
+  'data': { '*port': 'str', 'pattern': 'str', '*cursor': 'int',
+            '*timeout-ms': 'int' },
+  'returns': 'McpSerialResult',
+  'features': [ 'mcp', 'mcp-read-only' ],
+  'coroutine': true }
+
+##
+# @McpShell:
+#     What reads the line that serial-run types.
+#
+# @sh: the Bourne shell or one of its kin (ksh, bash, POSIX sh); the
+#     exit status is in $?
+#
+# @csh: csh or tcsh; the exit status is in $status
+#
+# @none: anything else, such as a ROM monitor, DOS or VMS: there is no
+#     exit status, and the prompt marks the end of the output
+#
+# Since: 11.2
+##
+{ 'enum': 'McpShell', 'data': [ 'sh', 'csh', 'none' ] }
+
+##
+# @McpSerialRunResult:
+#     What serial-run returns.  The output itself is in the summary.
+#
+# @port: the port
+#
+# @done: the command finished; false if it was still running at the
+#     timeout
+#
+# @exit-status: the command's exit status, if the shell gave one
+#
+# @lines: lines of output, also those not shown
+#
+# @start: offset where the output starts; serial-read from here gets
+#     all of it
+#
+# @cursor: offset after the output and the end marker
+#
+# @end-pattern: while not @done, the regular expression that marks the
+#     end; wait for it with serial-expect
+#
+# Since: 11.2
+##
+{ 'struct': 'McpSerialRunResult',
+  'base': 'McpResult',
+  'data': { 'port': 'str', 'done': 'bool', '*exit-status': 'int',
+            'lines': 'int', 'start': 'int', 'cursor': 'int',
+            '*end-pattern': 'str' } }
+
+##
+# @serial-run:
+#     Run one command line in a shell that waits at its prompt on a
+#     serial port, and return the output and the exit status.  lemu
+#     types the line with an end marker after it, waits for the marker
+#     and cuts off the echo.  Log in first with serial-write and
+#     serial-expect.  To stop a command that hangs, send "\x03"
+#     (Ctrl-C) with serial-write.  Calls on one port take turns, and
+#     wait for the end of a command that an earlier call left running
+#     (after its timeout or a cancel), unless serial-write was used
+#     after that command was typed.  Such a serial-write gives you the
+#     terminal: the next serial-run types at once, also while the
+#     earlier call still waits (that call then stops waiting).  A
+#     cancelled call gives up its turn.  A line that a progress meter
+#     rewrites with carriage returns (pkg, wget, curl) shows once, as
+#     the terminal shows it at the end.  Old Unix ttys take # as the
+#     erase key and @ as the kill key until stty changes them, so for
+#     a command with # or @ in a Unix shell lemu first types a test
+#     line, then puts a \ before each # or @ that the tty would eat
+#     (the summary says so).  If a \ does not help there, it types
+#     nothing and says so: run stty erase '^h' kill '^u' first.
+#
+# @port: "serial0", "serial1", ..., a chardev id, or a telnet session
+#     from serial-connect (default: serial0)
+#
+# @command: one line, without "\r" at the end
+#
+# @shell: what reads the line (default: sh)
+#
+# @prompt: for shell "none" only: a regular expression for the prompt
+#     that follows the output
+#
+# @timeout-ms: give up waiting after this long, at most 1500000, 25
+#     minutes (default: 30000)
+#
+# @max-lines: show at most this many lines of output (default: 200)
+#
+# @tail: show the last lines instead of the first (default: false)
+#
+# @line-limit: the longest line the guest takes, end marker included;
+#     many old Unix terminals cut lines at 255 bytes (default: 255)
+#
+# @char-delay-ms: pause after each character, for slow guests
+#     (default: 0)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# Since: 11.2
+##
+{ 'command': 'serial-run',
+  'data': { '*port': 'str', 'command': 'str', '*shell': 'McpShell',
+            '*prompt': 'str', '*timeout-ms': 'int', '*max-lines': 'int',
+            '*tail': 'bool', '*line-limit': 'int',
+            '*char-delay-ms': 'int' },
+  'returns': 'McpSerialRunResult',
+  'features': [ 'mcp' ],
+  'coroutine': true }
+
+##
+# @serial-connect:
+#     Open a telnet session and use it like a serial port: give the
+#     port name this returns to serial-read, serial-write,
+#     serial-expect and serial-run.  For guests whose console is the
+#     screen, or for a second shell.  With user networking, connect to
+#     the host port that is forwarded to the guest's port 23; to make
+#     one, use hmp "hostfwd_add tcp:127.0.0.1:2323-:23".  lemu answers
+#     the telnet options itself (terminal type VT100).  When the guest
+#     ends the session, the serial tools say so; connect again for a
+#     new one.  Connecting again to a session that is open checks it
+#     first: after a guest reset, or when a host that restarted resets
+#     the connection, it replaces the dead session with a new one.
+#     The summary shows what the guest sent first, such as its login
+#     prompt.
+#
+# @address: host:port, a host (port 23), or just a port on 127.0.0.1
+#
+# @close: end the session instead, the first one when several are
+#     open; to end another one, type exit in it (default: false)
+#
+# @new: open one more session even when one to @address is open, for
+#     a second shell while a command runs in the first; it gets the
+#     next port name, such as telnet1 (default: false)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# Since: 11.2
+##
+{ 'command': 'serial-connect',
+  'data': { 'address': 'str', '*close': 'bool', '*new': 'bool' },
+  'returns': 'McpSerialResult',
+  'features': [ 'mcp' ],
+  'coroutine': true }
+
+##
+# @McpTextHighlight:
+#     A run of text in a different background colour from most of the
+#     screen, such as a selected menu item.
+#
+# @row: row, from 0
+#
+# @col: column, from 0
+#
+# @len: length of the coloured run, in characters
+#
+# @text: the text in the run, without spaces at either end
+#
+# Since: 11.2
+##
+{ 'struct': 'McpTextHighlight',
+  'data': { 'row': 'int', 'col': 'int', 'len': 'int', 'text': 'str' } }
+
+##
+# @McpScreenTextResult:
+#     The screen as text.  The rows are in the summary.
+#
+# @columns: characters per row
+#
+# @rows: number of rows
+#
+# @cursor-col: column of the text cursor, if shown
+#
+# @cursor-row: row of the text cursor, if shown
+#
+# @highlights: highlighted runs (at most 50)
+#
+# Since: 11.2
+##
+{ 'struct': 'McpScreenTextResult',
+  'base': 'McpResult',
+  'data': { 'columns': 'int', 'rows': 'int', '*cursor-col': 'int',
+            '*cursor-row': 'int', 'highlights': [ 'McpTextHighlight' ] },
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @screen-text:
+#     Read a text-mode screen (PC BIOS, DOS, NT text-mode setup and
+#     boot screens) as text, with the cursor and highlighted runs.
+#     Cheaper and more exact than a screenshot.  Fails in graphics
+#     modes; use screenshot there.
+#
+# @console: console index (a number) or device id (a string)
+#     (default: the default console)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# @mcp-read-only: does not change the VM
+#
+# Since: 11.2
+##
+{ 'command': 'screen-text',
+  'data': { '*console': 'any' },
+  'returns': 'McpScreenTextResult',
+  'features': [ 'mcp', 'mcp-read-only' ],
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @pointer-locate:
+#     Find where the guest's mouse pointer really is and correct
+#     lemu's idea of it.  Uses the display card's cursor when there
+#     is one; otherwise nudges the mouse and looks for what moved: the
+#     middle of a symmetric pointer image (an X, an I-beam), where the
+#     bars of a resize pointer meet (at a window frame's corner), the
+#     tip of an arrow that points straight up, down or sideways, the
+#     screen's edge for a pointer it cuts off, else its top-left
+#     corner, the tip of an arrow, or its top-right corner for X's own
+#     arrow, which points up and to the right, as in X's menus.
+#     What changes in place as the mouse moves, as the size mwm shows
+#     while it resizes a window, is not taken for the pointer.
+#     When it sees only a part of the pointer, it fits the image it
+#     last saw whole to the screen.  Where the nudge changes the
+#     pointer's shape (an I-beam that goes onto a window's frame), it
+#     nudges another way, half as far.  A busy guest may draw the
+#     pointer late; it waits up to a second
+#     for that.  Use it when clicks land in the wrong place.  When it
+#     cannot find the pointer (a shape it does not know), find the
+#     pointer in a screenshot and give its x and y: lemu then takes
+#     that, and does not look.
+#
+# @x: where you see the pointer's hotspot (the tip of an arrow, the
+#     middle of an X or an I-beam, the bar a resize pointer points
+#     at), in screen pixels; give y too
+#
+# @y: where you see the pointer's hotspot, with x
+#
+# @console: console index (a number) or device id (a string)
+#     (default: the default console)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# Since: 11.2
+##
+{ 'command': 'pointer-locate',
+  'data': { '*x': 'int', '*y': 'int', '*console': 'any' },
+  'returns': 'McpInputResult',
+  'features': [ 'mcp' ],
+  'coroutine': true,
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @mouse-wheel:
+#     Turn the mouse wheel, optionally after moving to @x, @y.
+#
+# @x: x in framebuffer pixels
+#
+# @y: y in framebuffer pixels
+#
+# @steps: wheel steps; positive scrolls down (or right), negative up
+#     (or left)
+#
+# @horizontal: scroll sideways (default: false)
+#
+# @step-delay-ms: pause between steps (default: 50)
+#
+# @method: how to move the pointer (default: auto)
+#
+# @console: console index (a number) or device id (a string)
+#     (default: the default console)
+#
+# @then: wait and look after the input
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# Since: 11.2
+##
+{ 'command': 'mouse-wheel',
+  'data': { '*x': 'int', '*y': 'int', 'steps': 'int',
+            '*horizontal': 'bool', '*step-delay-ms': 'int',
+            '*method': 'McpPointerMethod', '*console': 'any',
+            '*then': 'McpThen' },
+  'returns': 'McpInputResult',
+  'features': [ 'mcp' ],
+  'coroutine': true,
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @McpSnapshotAction:
+#
+# @list: list the snapshots
+#
+# @save: save the whole VM under @name (replaces one with that name)
+#
+# @load: go back to snapshot @name; what happened since is lost
+#
+# @delete: delete snapshot @name
+#
+# Since: 11.2
+##
+{ 'enum': 'McpSnapshotAction', 'data': [ 'list', 'save', 'load', 'delete' ] }
+
+##
+# @McpSnapshotInfo:
+#
+# @name: snapshot name
+#
+# @date: when it was taken, as "YYYY-MM-DD HH:MM:SS" local time
+#
+# @vm-state-size: bytes of saved RAM and device state
+#
+# Since: 11.2
+##
+{ 'struct': 'McpSnapshotInfo',
+  'data': { 'name': 'str', 'date': 'str', 'vm-state-size': 'int' } }
+
+##
+# @McpSnapshotResult:
+#
+# @snapshots: the snapshots after the action
+#
+# Since: 11.2
+##
+{ 'struct': 'McpSnapshotResult',
+  'base': 'McpResult',
+  'data': { 'snapshots': [ 'McpSnapshotInfo' ] } }
+
+##
+# @vm-snapshot:
+#     Save, load, list or delete whole-VM snapshots (RAM, devices and
+#     disks).  Needs writable qcow2 disks.  Save one before a risky
+#     step, load it to go back.
+#
+# @action: what to do
+#
+# @name: the snapshot (needed for save, load and delete)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# @mcp-destructive: load and delete lose state
+#
+# Since: 11.2
+##
+{ 'command': 'vm-snapshot',
+  'data': { 'action': 'McpSnapshotAction', '*name': 'str' },
+  'returns': 'McpSnapshotResult',
+  'features': [ 'mcp', 'mcp-destructive' ] }
+
+##
+# @McpFrameInfo:
+#
+# @frame: frame number; screenshot takes it as @frame
+#
+# @ago-ms: how long ago it appeared
+#
+# @shown-ms: how long it was on screen (so far, for the current one)
+#
+# @current: it is on screen now
+#
+# @box: where the next frame changed it
+#
+# @changed-pixels: how many pixels the next frame changed
+#
+# @width: its width, if a mode change replaced it
+#
+# @height: its height, if a mode change replaced it
+#
+# Since: 11.2
+##
+{ 'struct': 'McpFrameInfo',
+  'data': { 'frame': 'int', 'ago-ms': 'int', 'shown-ms': 'int',
+            'current': 'bool', '*box': 'ScreenRegion',
+            '*changed-pixels': 'int', '*width': 'int', '*height': 'int' },
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @McpFramesResult:
+#
+# @frames: newest first
+#
+# Since: 11.2
+##
+{ 'struct': 'McpFramesResult',
+  'base': 'McpResult',
+  'data': { 'frames': [ 'McpFrameInfo' ] },
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @frames:
+#     List the recent distinct screens, newest first, so you can find
+#     one that went by too fast (a boot banner, an error box).  Fetch
+#     one in full with screenshot's @frame.  Blinking cursors are left
+#     out.  Old frames are dropped once they need more than 64 MB.
+#
+# @console: console index (a number) or device id (a string)
+#     (default: the default console)
+#
+# @count: at most this many frames, up to 100 (default: 20)
+#
+# @thumbnails: small pictures of the first this many frames listed,
+#     up to 5 (default: 0)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# @mcp-read-only: does not change the VM
+#
+# Since: 11.2
+##
+{ 'command': 'frames',
+  'data': { '*console': 'any', '*count': 'int', '*thumbnails': 'int' },
+  'returns': 'McpFramesResult',
+  'features': [ 'mcp', 'mcp-read-only' ],
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @McpSoundAction:
+#     What @sound does.
+#
+# @start: begin listening, and forget what it heard before
+#
+# @wait: wait for a sound, and for its end (see @quiet-ms)
+#
+# @stop: say what it heard, and stop listening
+#
+# Since: 11.2
+##
+{ 'enum': 'McpSoundAction',
+  'data': [ 'start', 'wait', 'stop' ] }
+
+##
+# @McpSoundHeard:
+#     One sound: audio louder than @threshold-db, with no pause
+#     longer than 150 ms.
+#
+# @at-ms: when it began, in milliseconds after listening began
+#
+# @length-ms: how long it was, in milliseconds
+#
+# @peak-db: its loudest moment, in dB of full scale (0 is the
+#     loudest there is)
+#
+# @average-db: its average level (RMS), in dB of full scale
+#
+# @channel: "left" or "right" when it played on that channel only
+#
+# @audiodev: the audiodev it came from, when the VM has several
+#
+# Since: 11.2
+##
+{ 'struct': 'McpSoundHeard',
+  'data': { 'at-ms': 'int', 'length-ms': 'int', 'peak-db': 'number',
+            'average-db': 'number', '*channel': 'str',
+            '*audiodev': 'str' } }
+
+##
+# @McpSound:
+#     What @sound returns.
+#
+# @listening: whether it listens now
+#
+# @matched: with wait: whether it heard a sound and, with
+#     @quiet-ms, the quiet after it
+#
+# @listened-ms: how long it has listened, in guest time
+#
+# @played-ms: how much audio the sound devices played in that time,
+#     sound or silence
+#
+# @sounds: the sounds it heard, up to 20: with wait, the ones that
+#     played after the wait before; with stop, all
+#
+# Since: 11.2
+##
+{ 'struct': 'McpSound',
+  'base': 'McpResult',
+  'data': { 'listening': 'bool', '*matched': 'bool',
+            '*listened-ms': 'int', '*played-ms': 'int',
+            '*sounds': [ 'McpSoundHeard' ] } }
+
+##
+# @sound:
+#     Hear the guest's sound: whether it plays one, how long and how
+#     loud.  It listens to the audio that the sound devices play into
+#     the VM's audiodevs, so it works for every guest and sound
+#     device.  Call it with start, do the thing that should make a
+#     sound (with the other tools), then call it with wait, which
+#     waits for a sound and for the quiet after it, or with stop.  To
+#     hear a startup sound, start before the guest boots.  Levels are
+#     in dB of full scale: 0 is the loudest there is, and audio
+#     quieter than @threshold-db counts as silence.
+#
+# @action: start, wait or stop
+#
+# @timeout-ms: with wait: give up after this long, at most 1500000,
+#     25 minutes (default: 30000)
+#
+# @quiet-ms: with wait: how long it must be quiet after a sound for
+#     the sound to have ended; 0 returns as soon as a sound plays
+#     (default: 1000, at most 60000)
+#
+# @threshold-db: with start: audio quieter than this counts as
+#     silence, from -90 to -10 (default: -50)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# @mcp-read-only: does not change the VM
+#
+# Since: 11.2
+##
+{ 'command': 'sound',
+  'data': { 'action': 'McpSoundAction', '*timeout-ms': 'int',
+            '*quiet-ms': 'int', '*threshold-db': 'int' },
+  'returns': 'McpSound',
+  'features': [ 'mcp', 'mcp-read-only' ],
+  'coroutine': true }
+
+##
+# @McpRecordAction:
+#     What @record does.
+#
+# @start: begin recording a console
+#
+# @mark: note this moment for the edit: a chapter, a caption, a
+#     close-up or a note
+#
+# @status: say how the recording goes
+#
+# @stop: stop, finish the files, and say how to make the video for
+#     YouTube
+#
+# Since: 11.2
+##
+{ 'enum': 'McpRecordAction',
+  'data': [ 'start', 'mark', 'status', 'stop' ],
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @McpRecordMarkKind:
+#     What a mark is.
+#
+# @chapter: a chapter begins: @text is its title.  @stop lists them
+#     as YouTube takes chapters in a video's description.
+#
+# @caption: @text is shown for @duration-ms, as a subtitle
+#
+# @zoom: @region is shown close up for @duration-ms
+#
+# @note: @text is a note for the edit
+#
+# Since: 11.2
+##
+{ 'enum': 'McpRecordMarkKind',
+  'data': [ 'chapter', 'caption', 'zoom', 'note' ],
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @McpRecordFile:
+#     One video file of a recording.  A new one begins when the screen
+#     changes its size, and after 1 GiB.
+#
+# @file: its path
+#
+# @width: its width in pixels
+#
+# @height: its height in pixels
+#
+# @start-ms: where it begins in the recording
+#
+# @length-ms: how long it is
+#
+# Since: 11.2
+##
+{ 'struct': 'McpRecordFile',
+  'data': { 'file': 'str', 'width': 'int', 'height': 'int',
+            'start-ms': 'int', 'length-ms': 'int' },
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @McpRecord:
+#     What @record returns.
+#
+# @recording: whether it records now
+#
+# @length-ms: how long the video is
+#
+# @frames: the frames in it
+#
+# @dropped-frames: frames it could not write in time, because the
+#     disk was too slow: the frame before shows longer instead
+#
+# @bytes: the size of the video files
+#
+# @sound: whether the video has the guest's sound
+#
+# @files: the video files, in order
+#
+# @marks: how many marks it has
+#
+# @skipped-ms: guest time left out by @skip-still-ms
+#
+# @paused-ms: time the VM was paused between calls by @freeze
+#
+# @chapters: with stop: the chapters, to paste into the video's
+#     description on YouTube
+#
+# @render: with stop: an ffmpeg command that makes the video for
+#     YouTube: 4K, sharp pixels, the right shape for old text modes,
+#     and the files joined
+#
+# @sidecar: with stop: a JSON file with the files, the marks, every
+#     MCP call (with at-ms and end-ms, in milliseconds of the video),
+#     the cuts, and the pointer's path for the edit: [ms, x, y, seen]
+#     each time it moved.  The path is the card's cursor where lemu
+#     draws it, else where the mouse tools moved the pointer.  seen is
+#     1 where lemu knew the place: an absolute mouse, the card's
+#     cursor, or a look that found the pointer.  0 is lemu's idea in
+#     the open loop: when a look finds the guest lost motion, the
+#     points since the last known place are corrected, more the later
+#     they are, so the path ends where the look found it.
+#
+# @subtitles: with stop: an SRT file with the captions, if any
+#
+# Since: 11.2
+##
+{ 'struct': 'McpRecord',
+  'base': 'McpResult',
+  'data': { 'recording': 'bool', '*length-ms': 'int', '*frames': 'int',
+            '*dropped-frames': 'int', '*bytes': 'int', '*sound': 'bool',
+            '*files': [ 'McpRecordFile' ], '*marks': 'int',
+            '*skipped-ms': 'int', '*paused-ms': 'int',
+            '*chapters': 'str', '*render': 'str', '*sidecar': 'str',
+            '*subtitles': 'str' },
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @record:
+#     Record a console as a video, with the guest's sound, for a
+#     screencast or a YouTube video.  The video is lossless (ZMBV in
+#     AVI files, which ffmpeg, VLC and video editors read) and runs on
+#     guest time: every frame is there, a busy host only makes the
+#     recording take longer, and a paused VM records nothing.  The
+#     pointer is in it.  Call it with start, use the other tools as
+#     usual, add marks, then call it with stop, which returns the
+#     files, an ffmpeg command that renders them for YouTube, the
+#     chapters, and a contact sheet of the video.  With @freeze, the
+#     VM runs only during MCP calls, so the video has no waits while
+#     you think: let it run with a wait (a 'then', wait-screen) or a
+#     mark's @hold-ms, since screenshots then show no progress.
+#     While it records, the input tools act like a person (see
+#     @human).  To look human, also act like one: don't park the
+#     pointer on one spot between actions, leave it where the last
+#     action left it; move the mouse once before start, so lemu knows
+#     where the pointer is and never pushes it into a corner on the
+#     video.
+#
+# @action: start, mark, status or stop
+#
+# @file: with start: where to write, without an extension: <file>.avi
+#     (then <file>-2.avi and on), <file>.json and <file>.srt.  A
+#     relative path is relative to the VM's working directory
+#     (default: lemu-take-<date>-<time> there)
+#
+# @console: with start: console index (a number) or device id (a
+#     string) (default: the default console)
+#
+# @head: with start: head of a multi-head device (default: 0)
+#
+# @fps: with start: frames per second of guest time, from 1 to 60
+#     (default: 30)
+#
+# @audio: with start: record the sound that the guest plays into its
+#     audiodevs, if it has any (default: true)
+#
+# @freeze: with start: pause the VM between MCP calls (default: false)
+#
+# @human: with start: the input tools act like a person while it
+#     records, unless their own arguments say otherwise: the mouse
+#     moves like a hand (curves, uneven speed, often a little short or
+#     past and a correction, never twice the same) and lands a few
+#     pixels off on a mouse-move; a click comes after a short stop;
+#     type-text types at a person's pace.  false: they act as without
+#     a recording (default: true)
+#
+# @skip-still-ms: with start: when the screen stands still and the
+#     sound is quiet for longer than this, leave the rest of that time
+#     out of the video; a blinking text cursor does not count as a
+#     change.  0 records everything (default: 0)
+#
+# @kind: with mark: chapter, caption, zoom or note (default: chapter)
+#
+# @text: with mark: the chapter's title, the caption or the note
+#
+# @region: with mark: the part of the screen a zoom shows
+#
+# @duration-ms: with mark: how long a caption or a zoom lasts
+#     (default: 3000)
+#
+# @hold-ms: with mark: then record this much more guest time before
+#     returning, also with @freeze, at most 60000 (default: 0)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# Since: 11.2
+##
+{ 'command': 'record',
+  'data': { 'action': 'McpRecordAction', '*file': 'str',
+            '*console': 'any', '*head': 'int', '*fps': 'int',
+            '*audio': 'bool', '*freeze': 'bool', '*human': 'bool',
+            '*skip-still-ms': 'int',
+            '*kind': 'McpRecordMarkKind', '*text': 'str',
+            '*region': 'ScreenRegion', '*duration-ms': 'int',
+            '*hold-ms': 'int' },
+  'returns': 'McpRecord',
+  'features': [ 'mcp' ],
+  'coroutine': true,
+  'if': 'CONFIG_PIXMAN' }
+
+##
+# @McpDebugMemory:
+#     Guest memory that a debug tool shows when the CPU stops.
+#
+# @address: the first address: hex with 0x, or decimal, or a symbol
+#     that @debug-symbols loaded.  It may add and take away registers
+#     of the CPU that stopped, with their values then: sp, sp+16,
+#     r30-0x20, or 0x657500000000+r26 when a register holds only the
+#     offset in a space or a segment; and symbols: jiffies,
+#     proc_table+0x40.  The register names are GDB's (an unknown one
+#     gets the list), and a name that is a register is not taken for a
+#     symbol; pc is where the CPU is, and sp is its stack pointer on
+#     every CPU (esp on x86, rsp on x86-64, r1 on PowerPC).  CPUs
+#     whose registers have no names there (alpha, hppa, mips) take
+#     rN, GDB's register N, which on most CPUs is the general
+#     register N.  To follow a pointer, write it as in a condition:
+#     u32[sp+4] is the address that the word at sp+4 holds (with
+#     string: the C string a char * argument points to),
+#     u32[fp+8]+0x10 a field of what it points to; u8[...] to
+#     u64[...], u32(...), * / % & | ^ ~ << >> work too.  The reads go
+#     through the MMU of the CPU that stopped.
+#
+# @words: how many 32-bit words, up to 256 (default: 8)
+#
+# @physical: a physical address; otherwise a virtual one, through the
+#     MMU of the CPU that stopped (default: false)
+#
+# @string: show a C string there instead, up to its zero byte or 256
+#     bytes; @words does not count then (default: false)
+#
+# Since: 11.2
+##
+{ 'struct': 'McpDebugMemory',
+  'data': { 'address': 'str', '*words': 'int', '*physical': 'bool',
+            '*string': 'bool' },
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpDebugStop:
+#     Where a debug tool left the CPU.  The summary shows the next
+#     instruction, the registers and the memory asked for.
+#
+# @reached: a CPU got to an address or touched watched memory as
+#     often as asked (debug-run), or the CPU did all its steps
+#     (debug-step)
+#
+# @cpu: the CPU, when one stopped; after a device's write, the one
+#     shown
+#
+# @pc: its program counter, in hex
+#
+# @symbol: where @pc is, as a symbol and an offset (panic+0x1c), when
+#     @debug-symbols loaded one there
+#
+# @hits: how often a CPU got to an address or touched watched memory
+#     (debug-run)
+#
+# @skipped: hits that did not meet the condition (debug-run with
+#     @condition)
+#
+# @steps: instructions done (debug-step)
+#
+# @running: the VM is still running
+#
+# @retry: true when this arrival may be the CPU coming back to run the
+#     instruction again (debug-run): when a debug tool last took this
+#     CPU on from the address, the instruction took an interruption
+#     first, such as a TLB miss or a page fault, and the CPU came back
+#     soon after.  Run debug-run again to go on.
+#
+# @watch: what the CPU or a device did to the watched memory, when
+#     that stopped the VM (debug-run)
+#
+# @exception: the exception the CPU took, when that stopped the VM
+#     (debug-run)
+#
+# @history: how the CPU got there (debug-run with @history): the last
+#     blocks of code it ran, oldest first, each as start-end in hex,
+#     with " xN" when it ran N times in a row
+#
+# Since: 11.2
+##
+{ 'struct': 'McpDebugStop',
+  'base': 'McpResult',
+  'data': { 'reached': 'bool', '*cpu': 'int', '*pc': 'str',
+            '*symbol': 'str',
+            '*hits': 'int', '*skipped': 'int', '*steps': 'int',
+            'running': 'bool',
+            '*retry': 'bool', '*watch': 'McpWatchHit',
+            '*exception': 'McpExceptionHit', '*history': [ 'str' ] },
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpWatchAccess:
+#     What a CPU does to watched memory to stop the VM.
+#
+# @write: writes to it
+#
+# @read: reads it
+#
+# @access: reads or writes it
+#
+# Since: 11.2
+##
+{ 'enum': 'McpWatchAccess',
+  'data': [ 'write', 'read', 'access' ],
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpWatch:
+#     Memory to watch (a data watchpoint).
+#
+# @address: the first byte: a virtual address as the CPU sees it,
+#     written like a @McpDebugMemory address; registers in it need the
+#     VM stopped
+#
+# @length: how many bytes, up to 4096 (default: 4)
+#
+# @access: what stops the VM (default: write)
+#
+# @physical: @address is physical, as hmp's xp reads it: CPUs'
+#     accesses are caught through any virtual address that maps it,
+#     as found by memory-search (default: false)
+#
+# @space: @address is in this address space, named as hmp's "info
+#     mtree" names it, such as "I/O" for the I/O ports of x86 and PCI
+#     machines: to watch a device's registers there.  Each access is
+#     seen, whoever makes it.  Where a CPU sees that space in its own
+#     memory, as through an I/O window, the CPU stops right after the
+#     instruction that did it; elsewhere, as for x86's in and out, at
+#     the end of its block of code.  The CPU's own memory space is the
+#     same as @physical.  A device mapped at @address during the call,
+#     as when the guest sets a PCI BAR, is watched from then on.
+#
+# @devices: also stop when no CPU does it: when a device writes to it
+#     itself (DMA), or QEMU writes to it for a CPU, as some CPUs do
+#     for their page tables; and for a device's registers, when a
+#     device or QEMU reads or writes them.  Devices' reads of RAM are
+#     not seen.  The memory is watched where its pages were mapped as
+#     the call began, and a device mapped there later is watched too
+#     (default: true)
+#
+# Since: 11.2
+##
+{ 'struct': 'McpWatch',
+  'data': { 'address': 'str', '*length': 'int',
+            '*access': 'McpWatchAccess', '*physical': 'bool',
+            '*space': 'str', '*devices': 'bool' },
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpAddresses:
+#     One code address, or several.
+#
+# @one: an address
+#
+# @several: a list of addresses
+#
+# Since: 11.2
+##
+{ 'alternate': 'McpAddresses',
+  'data': { 'one': 'str', 'several': [ 'str' ] },
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpWatches:
+#     Memory to watch: one area, or several.
+#
+# @one: an area
+#
+# @several: a list of areas
+#
+# Since: 11.2
+##
+{ 'alternate': 'McpWatches',
+  'data': { 'one': 'McpWatch', 'several': [ 'McpWatch' ] },
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpExceptions:
+#     The exceptions a debug tool stops at or logs.  An exception is a
+#     trap or a fault that a CPU takes: it notes where it was and goes
+#     to the guest's handler for it, as for a page fault, a TLB miss,
+#     an illegal instruction, a divide by zero, a breakpoint
+#     instruction or a system call.  Interrupts from devices are not
+#     exceptions.  The numbers are QEMU's for the CPU, not names:
+#     debug-trace with @exception {} shows which ones a guest takes,
+#     and how often.
+#
+# @numbers: only these, up to 32 (default: all)
+#
+# @skip: all but these, up to 32, such as the ones a guest takes all
+#     the time (default: none)
+#
+# Since: 11.2
+##
+{ 'struct': 'McpExceptions',
+  'data': { '*numbers': [ 'int' ], '*skip': [ 'int' ] },
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpExceptionHit:
+#     An exception a CPU took.
+#
+# @number: QEMU's number for it
+#
+# @pc: the instruction that took it, in hex
+#
+# @handler: where the CPU went, in hex: the first instruction of the
+#     guest's handler
+#
+# Since: 11.2
+##
+{ 'struct': 'McpExceptionHit',
+  'data': { 'number': 'int', 'pc': 'str', 'handler': 'str' },
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpExceptionCount:
+#     How often CPUs took an exception (@debug-trace).
+#
+# @number: QEMU's number for it
+#
+# @count: how often
+#
+# @handler: where the CPU went the first time, in hex
+#
+# Since: 11.2
+##
+{ 'struct': 'McpExceptionCount',
+  'data': { 'number': 'int', 'count': 'int', 'handler': 'str' },
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpDeviceWrite:
+#     An access to watched memory that no CPU did: a device's write to
+#     RAM (DMA), QEMU's for a CPU, or a device's or QEMU's access to a
+#     device's registers.
+#
+# @physical: the physical address of the first watched byte it
+#     touched, in hex; none in another address space
+#
+# @length: how many bytes that one access touched in all; it may have
+#     touched more than the watched memory
+#
+# @from: "cpu" when it came during an I/O access by CPU @cpu, or QEMU
+#     wrote for that CPU (as for a page table); "main-loop" for a
+#     device on its own, as when a timer fires or a disk or network
+#     transfer ends; "io-thread"; or "other-thread"
+#
+# @cpu: the CPU, with "cpu"
+#
+# Since: 11.2
+##
+{ 'struct': 'McpDeviceWrite',
+  'data': { '*physical': 'str', 'length': 'int', 'from': 'str',
+            '*cpu': 'int' },
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpWatchHit:
+#     What a CPU or a device did to watched memory.
+#
+# @address: the first watched byte it touched, in hex
+#
+# @physical: @address is physical
+#
+# @space: the address space of @address, when the watch named one
+#
+# @access: "read" or "write"
+#
+# @pc: the instruction that did it, in hex; the CPU has run it.  None
+#     when a device did it, or with @block-end.
+#
+# @block-end: true when a CPU did it but no watchpoint caught the
+#     instruction, as for x86's in and out: the CPU stopped at the end
+#     of its block of code, right after the instruction that did it or
+#     a few instructions on
+#
+# @device: who did it, when no CPU did
+#
+# @value: for a device's registers, the value read or written, in hex
+#
+# @size: for a device's registers, how many bytes the access had
+#
+# @region: for a device's registers, the memory region they are in, as
+#     "info mtree" names it, and in brackets the type of the device
+#     that has it
+#
+# @offset: for a device's registers, where the access was in @region,
+#     in hex: which register
+#
+# Since: 11.2
+##
+{ 'struct': 'McpWatchHit',
+  'data': { 'address': 'str', '*physical': 'bool', '*space': 'str',
+            'access': 'str', '*pc': 'str', '*block-end': 'bool',
+            '*device': 'McpDeviceWrite', '*value': 'str', '*size': 'int',
+            '*region': 'str', '*offset': 'str' },
+  'if': 'CONFIG_TCG' }
+
+##
+# @debug-run:
+#     Let the guest run until a CPU gets to an address (a breakpoint),
+#     touches watched memory, or takes an exception, then stop the VM
+#     and show where it is, the registers and any @memory.  Use it
+#     instead of a GDB script.  The VM stays stopped: look around with
+#     hmp, go on with debug-step or another debug-run, or resume it
+#     with vm-power.  A CPU that is stopped at one of the addresses
+#     when the call begins first steps past it, so the call stops at
+#     the next arrival.
+#
+# @address: where to stop: hex with 0x, or decimal, or a symbol that
+#     @debug-symbols loaded (panic, panic+0x1c), or a list of up to 64
+#     of them, to stop at whichever a CPU gets to first.  A virtual
+#     address as the CPU sees it (on x86 the linear address: CS base
+#     plus EIP).  Give it, @watch, @exception, or more of them.
+#
+# @address-mask: compare only the bits of each address that are set
+#     in this number, written as an address: a CPU stops at any
+#     address with the same bits there.  Where the top bits of an
+#     address name a space, as on PA-RISC, 0xffffffff stops in every
+#     space, so in every process.  The guest runs one instruction at a
+#     time in each page that matches, so a mask with few bits slows it
+#     down (default: all bits)
+#
+# @watch: stop after a CPU writes or reads this memory, with the
+#     instruction that did it; or a list of up to 16 such areas.  A
+#     device that writes to it itself (DMA) stops the VM too, right
+#     after the write, unless @devices is false: the summary says
+#     where the write came from, and the CPU shown is the one whose
+#     I/O access it came in, if any.  For a device's registers, in
+#     memory or in a @space such as the I/O ports, the summary also
+#     gives the value read or written and which device and register
+#     it was; their memory is not read, as a read may change the
+#     device.
+#
+# @exception: stop right after a CPU takes one of these exceptions,
+#     at the first instruction of the guest's handler; the summary
+#     shows the instruction that took it.  {} stops at any: to catch
+#     a crash, an illegal instruction or a trap the guest does not
+#     expect.
+#
+# @condition: count a hit only when this holds, such as "eax == 5"
+#     or "cr3 == 0x1f000 && u32[esp+4] != 0": to stop in one process,
+#     or for one device.  It is worked out where the CPU would stop:
+#     at the address, after the access to the watched memory, or at
+#     the first instruction of the exception's handler.  It takes
+#     numbers (hex with 0x, or decimal), registers (named as in a
+#     @memory address), symbols from @debug-symbols (their
+#     addresses), memory as the CPU sees it with u8[...], u16[...],
+#     u32[...] or u64[...], the low bits of a value with u8(...) to
+#     u64(...), and C's operators, on 64-bit numbers.  They are
+#     unsigned; s8 to s64 in place of u8 to u64 extend the sign and
+#     make them signed, as in "s32(eax) < 0", and a comparison, /, %
+#     or >> with a signed side works signed.  The CPU works it out
+#     itself at each hit, so a hit where it is false does not stop
+#     the VM.  A device's write stops it for a moment: the condition
+#     is worked out then, with the registers of the CPU the summary
+#     would show.  A hit where it can't be worked out, as when its
+#     memory can't be read, counts as false; the summary says why.
+#
+# @hits: stop at this arrival, watched access or exception, counting
+#     from 1; with @condition, only the ones that meet it count
+#     (default: 1)
+#
+# @cpu: watch only this CPU (default: all)
+#
+# @memory: guest memory to show when it stops
+#
+# @history: note the last this many blocks of code each CPU runs, up
+#     to 1024, and show them when it stops: how the CPU got there.  A
+#     block is the code from where a jump lands to the next jump.  The
+#     guest runs slower while they are noted (default: 0, none)
+#
+# @timeout-ms: give up after this long, at most 1500000, 25 minutes
+#     (default: 30000); the VM then keeps running
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# Since: 11.2
+##
+{ 'command': 'debug-run',
+  'data': { '*address': 'McpAddresses', '*address-mask': 'str',
+            '*watch': 'McpWatches', '*exception': 'McpExceptions',
+            '*condition': 'str', '*hits': 'int',
+            '*cpu': 'int', '*memory': [ 'McpDebugMemory' ],
+            '*history': 'int', '*timeout-ms': 'int' },
+  'returns': 'McpDebugStop',
+  'features': [ 'mcp' ],
+  'coroutine': true,
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpTraceEntry:
+#     One hit that @debug-trace lists.
+#
+# @hit: its number, counting from 1
+#
+# @cpu: the CPU; for a device's write, the one whose registers are
+#     logged
+#
+# @pc: the address it got to, or the instruction that touched the
+#     watched memory or took the exception, in hex; for a device's
+#     write, where the CPU was
+#
+# @watch: what it or a device did to the watched memory, when that was
+#     the hit
+#
+# @value: for a device's registers, the value read or written; else
+#     the watched word after that, in hex
+#
+# @exception: the exception it took, when that was the hit; the
+#     registers and memory are those at the handler
+#
+# @retry: true when the CPU may be back to run the instruction again,
+#     after it took an interruption there (see @McpDebugStop)
+#
+# @values: the registers and memory asked for, as text, in order
+#
+# Since: 11.2
+##
+{ 'struct': 'McpTraceEntry',
+  'data': { 'hit': 'int', 'cpu': 'int', 'pc': 'str',
+            '*watch': 'McpWatchHit', '*value': 'str',
+            '*exception': 'McpExceptionHit', '*retry': 'bool',
+            '*values': [ 'str' ] },
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpTraceInstruction:
+#     An instruction that touched the watched memory or took an
+#     exception, or, with several addresses or an address mask, one
+#     that CPUs got to (@debug-trace).
+#
+# @pc: its address, in hex
+#
+# @count: how often it did, or how often CPUs got there
+#
+# @instruction: the instruction, as it was the first time it could be
+#     read
+#
+# @block-end: true when no watchpoint caught these accesses (see
+#     @McpWatchHit): @pc is where the CPU's block of code that did
+#     them ended, and the instruction is in that block
+#
+# Since: 11.2
+##
+{ 'struct': 'McpTraceInstruction',
+  'data': { 'pc': 'str', 'count': 'int', '*instruction': 'str',
+            '*block-end': 'bool' },
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpTraceRegister:
+#     A device's register that watched accesses went to, and how often
+#     (@debug-trace).
+#
+# @address: the first watched byte the first of them touched, in hex,
+#     as the watch has it
+#
+# @region: the memory region of the register, named as in
+#     @McpWatchHit; none where nothing is
+#
+# @offset: where the accesses were in @region, in hex
+#
+# @access: "read" or "write"
+#
+# @count: how often
+#
+# @value: the value the last one read or wrote, in hex
+#
+# Since: 11.2
+##
+{ 'struct': 'McpTraceRegister',
+  'data': { 'address': 'str', '*region': 'str', '*offset': 'str',
+            'access': 'str', 'count': 'int', 'value': 'str' },
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpTrace:
+#     What @debug-trace returns.
+#
+# @hits: the hits it saw
+#
+# @skipped: hits it left out because they did not meet the condition
+#     (with @condition)
+#
+# @device-writes: of the hits, the ones no CPU did: devices' writes,
+#     and their accesses to registers (with @watch)
+#
+# @ms: how long it traced, in milliseconds
+#
+# @running: the VM is running
+#
+# @instructions: when memory was watched, the instructions that
+#     touched it, most first; with exceptions, the instructions that
+#     took them; with several addresses or an address mask, also each
+#     address the CPUs got to
+#
+# @exceptions: when exceptions were traced, how often CPUs took each
+#     one, most first
+#
+# @device-registers: when watched memory has a device's registers,
+#     how often each register was read and written, most first
+#
+# @entries: the hits it lists
+#
+# Since: 11.2
+##
+{ 'struct': 'McpTrace',
+  'base': 'McpResult',
+  'data': { 'hits': 'int', '*skipped': 'int', '*device-writes': 'int',
+            'ms': 'int',
+            'running': 'bool',
+            '*instructions': [ 'McpTraceInstruction' ],
+            '*exceptions': [ 'McpExceptionCount' ],
+            '*device-registers': [ 'McpTraceRegister' ],
+            'entries': [ 'McpTraceEntry' ] },
+  'if': 'CONFIG_TCG' }
+
+##
+# @debug-trace:
+#     Log each time a CPU gets to an address (a breakpoint), touches
+#     watched memory or takes an exception, with the registers and
+#     memory asked for, and let the guest go on.  For watched memory
+#     it also counts which instructions touched it: use it to find
+#     what overwrites something.  Each hit stops the VM for a moment,
+#     so a busy address slows the guest down while it traces.  It ends
+#     after @count hits or @duration-ms, and the guest keeps running.
+#
+# @address: log arrivals here, or at each address of a list, written
+#     as for debug-run.  Give it, @watch, @exception, or more of them.
+#
+# @address-mask: compare only these bits of each address, as for
+#     debug-run
+#
+# @watch: log the accesses to this memory, or to each area of a list,
+#     with the instruction that did each one, and devices' writes to
+#     it, as for debug-run.  For a device's registers it also counts
+#     the accesses by register, with the last value: use it to see
+#     what a driver does to its device.
+#
+# @exception: log these exceptions as CPUs take them, and count them
+#     by number and by the instruction that took them; {} for all.
+#     Use it to learn which ones a guest takes, and how often, before
+#     debug-run stops at a rare one.
+#
+# @condition: log and count a hit only when this holds, written as
+#     for debug-run.  The CPU works it out itself, so a hit where it
+#     is false does not stop the VM.
+#
+# @count: stop after this many hits, up to 100000 (default: 1000)
+#
+# @list: list this many hits in full, up to 500; after them, only the
+#     first access to the watched memory or exception by each new
+#     instruction, and with several addresses or @address-mask the
+#     first arrival at each new address (default: 20)
+#
+# @cpu: trace only this CPU (default: all)
+#
+# @registers: registers to log at each hit listed, up to 16, named as
+#     in a @McpDebugMemory address
+#
+# @memory: memory to log at each hit listed; @words is 1 unless given
+#
+# @duration-ms: trace for at most this long, at most 1500000, 25
+#     minutes (default: 10000)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# Since: 11.2
+##
+{ 'command': 'debug-trace',
+  'data': { '*address': 'McpAddresses', '*address-mask': 'str',
+            '*watch': 'McpWatches', '*exception': 'McpExceptions',
+            '*condition': 'str', '*count': 'int',
+            '*list': 'int', '*cpu': 'int', '*registers': [ 'str' ],
+            '*memory': [ 'McpDebugMemory' ], '*duration-ms': 'int' },
+  'returns': 'McpTrace',
+  'features': [ 'mcp' ],
+  'coroutine': true,
+  'if': 'CONFIG_TCG' }
+
+##
+# @debug-step:
+#     Run one CPU for some instructions, one at a time, and show each
+#     one, then the next instruction and the registers.  The other
+#     CPUs stay stopped and interrupts wait.  A running VM is stopped
+#     first.
+#
+# @count: how many instructions, up to 10000; the last 200 are shown
+#     (default: 1)
+#
+# @cpu: the CPU (default: the one that stopped last, else the first)
+#
+# @memory: guest memory to show after the last step
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# Since: 11.2
+##
+{ 'command': 'debug-step',
+  'data': { '*count': 'int', '*cpu': 'int',
+            '*memory': [ 'McpDebugMemory' ] },
+  'returns': 'McpDebugStop',
+  'features': [ 'mcp' ],
+  'coroutine': true,
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpProfileEntry:
+#     One program counter in a profile.
+#
+# @pc: the address, in hex
+#
+# @count: samples at it
+#
+# @percent: its share of the samples in which a CPU ran, rounded
+#
+# @physical: the physical address of the code there, in hex, as the
+#     CPU mapped it when it was sampled; the same @pc in two processes
+#     is two entries.  Missing when the CPU had no mapping for it.
+#
+# @instruction: the instruction there, read at @physical when there
+#     is one, as the mapping may have changed since
+#
+# @symbol: @pc as a symbol and an offset (idle+0x8), when
+#     @debug-symbols loaded one there
+#
+# Since: 11.2
+##
+{ 'struct': 'McpProfileEntry',
+  'data': { 'pc': 'str', 'count': 'int', 'percent': 'int',
+            '*physical': 'str', '*instruction': 'str', '*symbol': 'str' },
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpProfile:
+#     What @debug-profile returns.
+#
+# @interval-ms: how long it sampled
+#
+# @samples: samples taken, of all the CPUs sampled
+#
+# @halted-percent: share of the samples in which the CPU was halted
+#
+# @paused-percent: share of the time in which the VM was paused
+#
+# @top: the program counters seen most, most first
+#
+# Since: 11.2
+##
+{ 'struct': 'McpProfile',
+  'base': 'McpResult',
+  'data': { 'interval-ms': 'int', 'samples': 'int',
+            'halted-percent': 'int', 'paused-percent': 'int',
+            'top': [ 'McpProfileEntry' ] },
+  'if': 'CONFIG_TCG' }
+
+##
+# @debug-profile:
+#     Sample for a while where the CPUs run, and list the program
+#     counters seen most, with their instructions.  This finds idle
+#     loops and hot spots.  A sample is the address where a CPU goes
+#     on, which is the start of a block of translated code, so a loop
+#     shows at its start.  The guest keeps running.
+#
+# @interval-ms: how long to sample, from 100 to 1500000 (default:
+#     5000)
+#
+# @cpu: sample only this CPU (default: all)
+#
+# @top: list this many addresses, up to 100 (default: 20)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# @mcp-read-only: does not change the VM
+#
+# Since: 11.2
+##
+{ 'command': 'debug-profile',
+  'data': { '*interval-ms': 'int', '*cpu': 'int', '*top': 'int' },
+  'returns': 'McpProfile',
+  'features': [ 'mcp', 'mcp-read-only' ],
+  'coroutine': true,
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpCoverageAction:
+#     What @debug-coverage does.
+#
+# @start: record the code that runs anyway (@quiet-ms), then begin
+#     recording the code that runs
+#
+# @stop: stop recording, and list the code that ran
+#
+# Since: 11.2
+##
+{ 'enum': 'McpCoverageAction',
+  'data': [ 'start', 'stop' ],
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpCoverageRange:
+#     Blocks of code close together in memory, all on the list.
+#
+# @address: where the first of them starts: the address the CPU ran
+#     it at, in hex
+#
+# @end: the last byte of the last of them, in hex
+#
+# @physical: @address as a physical address, when the code is in RAM
+#     or ROM
+#
+# @symbol: @address as a symbol and an offset (jiffies+0x8), when
+#     @debug-symbols loaded one there
+#
+# @blocks: how many blocks of code
+#
+# @runs: how many times the CPUs ran them, all told, while it recorded
+#     (with @refine and @ran false: in the recording before)
+#
+# Since: 11.2
+##
+{ 'struct': 'McpCoverageRange',
+  'data': { 'address': 'str', 'end': 'str', '*physical': 'str',
+            '*symbol': 'str', 'blocks': 'int', 'runs': 'int' },
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpCoverage:
+#     What @debug-coverage returns.
+#
+# @recording: whether the CPUs note the code they run now
+#
+# @milliseconds: how long the quiet part took (start), or how long it
+#     recorded (stop)
+#
+# @ran: how many blocks of code ran in the quiet part (start), or
+#     while it recorded (stop)
+#
+# @quiet: with stop: how many of the blocks that ran had run in the
+#     quiet part too; they are not on the list
+#
+# @blocks: with stop: how many blocks are on the list now
+#
+# @ranges: with stop: the blocks on the list, as ranges of code close
+#     together, by address, up to @max
+#
+# Since: 11.2
+##
+{ 'struct': 'McpCoverage',
+  'base': 'McpResult',
+  'data': { 'recording': 'bool', '*milliseconds': 'int', '*ran': 'int',
+            '*quiet': 'int', '*blocks': 'int',
+            '*ranges': [ 'McpCoverageRange' ] },
+  'if': 'CONFIG_TCG' }
+
+##
+# @debug-coverage:
+#     Find the code that runs for one thing the guest does, such as
+#     handling a click, a key or a command.  Call it with start, do
+#     the thing (with the other tools), then call it with stop.  Start
+#     first records a quiet part, in which you do nothing, to learn
+#     the code that runs anyway (idle loops, timers, a blinking
+#     cursor); stop leaves that code out and lists the rest: the
+#     blocks of code that ran, as ranges by address.  To narrow the
+#     list down, record again and stop with @refine: do the same thing
+#     again and keep the blocks that ran again, or do something else
+#     (or nothing) and drop the blocks that ran (@ran false).  The
+#     guest runs slower while it records, and recording stops by
+#     itself after 10 minutes.  To stop at a block, give its address
+#     to debug-run.
+#
+# @action: start or stop
+#
+# @quiet-ms: with start: how long the quiet part takes, in
+#     milliseconds; 0 for none.  The VM must run.  (default: 2000, at
+#     most 60000)
+#
+# @refine: with stop: look only at the blocks on the list that the
+#     stop before made (or kept), and keep the ones that ran while it
+#     recorded (see @ran).  (default: false)
+#
+# @ran: with @refine: true keeps the blocks on the list that ran
+#     while it recorded, and not in its quiet part; false keeps the
+#     ones that did not run at all (default: true)
+#
+# @max: with stop: list this many ranges, up to 500 (default: 20)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# Since: 11.2
+##
+{ 'command': 'debug-coverage',
+  'data': { 'action': 'McpCoverageAction', '*quiet-ms': 'int',
+            '*refine': 'bool', '*ran': 'bool', '*max': 'int' },
+  'returns': 'McpCoverage',
+  'features': [ 'mcp' ],
+  'coroutine': true,
+  'if': 'CONFIG_TCG' }
+
+##
+# @McpMemoryWriteResult:
+#     What @memory-write returns.
+#
+# @before: the bytes before, in hex
+#
+# @after: the bytes now, in hex
+#
+# Since: 11.2
+##
+{ 'struct': 'McpMemoryWriteResult',
+  'base': 'McpResult',
+  'data': { 'before': 'str', 'after': 'str' } }
+
+##
+# @memory-write:
+#     Write bytes to guest RAM or ROM, for example to patch code or a
+#     variable.  Devices are never written.  It returns the old bytes,
+#     so you can put them back.  To read memory, use hmp ('x', 'xp').
+#
+# @address: where to write: hex with 0x, or decimal, or a symbol that
+#     @debug-symbols loaded (panic, panic+0x1c)
+#
+# @bytes: the bytes in memory order, in hex, like "08000240" or
+#     "de ad be ef", up to 1024.  A big-endian guest (HP-UX, SunOS,
+#     AIX) stores the word 0x12345678 as "12345678", a little-endian
+#     one (x86, Windows NT) as "78563412".
+#
+# @physical: a physical address; otherwise a virtual one, through the
+#     CPU's MMU (default: false)
+#
+# @cpu: the CPU whose MMU translates a virtual address (default: the
+#     one that stopped last, else the first)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# @mcp-destructive: changes guest memory
+#
+# Since: 11.2
+##
+{ 'command': 'memory-write',
+  'data': { 'address': 'str', 'bytes': 'str', '*physical': 'bool',
+            '*cpu': 'int' },
+  'returns': 'McpMemoryWriteResult',
+  'features': [ 'mcp', 'mcp-destructive' ] }
+
+##
+# @McpMemoryMatch:
+#     A place where @memory-search found the bytes.
+#
+# @address: where they start, in hex: physical, unless the search was
+#     in virtual memory
+#
+# @physical: the physical address, in hex, when @address is virtual
+#
+# @region: the RAM or ROM it is in, as QEMU calls it, such as "pc.ram"
+#
+# @bytes: 16 bytes from there (32 with @wide), in hex; fewer where
+#     RAM or ROM ends
+#
+# @text: those bytes as text, with a dot for each one that is not a
+#     printable character; with @wide, as 16-bit characters
+#
+# @symbol: a virtual @address as a symbol and an offset (jiffies),
+#     when @debug-symbols loaded one there
+#
+# @before: with @refine, what the place held at the last search, in
+#     hex
+#
+# Since: 11.2
+##
+{ 'struct': 'McpMemoryMatch',
+  'data': { 'address': 'str', '*physical': 'str', 'region': 'str',
+            'bytes': 'str', 'text': 'str', '*symbol': 'str',
+            '*before': 'str' } }
+
+##
+# @McpMemorySearchResult:
+#     What @memory-search returns.
+#
+# @matches: where it found them, in address order
+#
+# @count: how many it found, counting up to 100000; more than listed
+#     when there were more than @max.  With @refine, how many places
+#     it kept.
+#
+# @searched: how many bytes it looked at
+#
+# @places: with @refine, how many places it looked at: the ones the
+#     last search found or kept
+#
+# Since: 11.2
+##
+{ 'struct': 'McpMemorySearchResult',
+  'base': 'McpResult',
+  'data': { 'matches': [ 'McpMemoryMatch' ], 'count': 'int',
+            'searched': 'int', '*places': 'int' } }
+
+##
+# @memory-search:
+#     Find bytes or text in guest memory: a message a program shows, a
+#     value a variable holds, a structure with a known signature.  It
+#     reads RAM and ROM, never devices.  The guest may run while it
+#     searches, and change the memory under it: pause it first
+#     (vm-power) to see one moment.  To read what is around a match,
+#     use hmp ('xp', or 'x' for a virtual address).  To find a
+#     variable, such as a counter or a flag: search for its value, let
+#     it change in the guest, then search for the new value with
+#     @refine.
+#
+# @bytes: the bytes in memory order, in hex, like "de ad be ef", up to
+#     256.  A big-endian guest (HP-UX, SunOS, AIX) stores the word
+#     0x12345678 as "12345678", a little-endian one (x86, Windows NT)
+#     as "78563412".  Give it, @text or @value.
+#
+# @text: text to find, up to 256 bytes (128 characters with @wide)
+#
+# @value: a number to find as the guest keeps it: @size bytes, in the
+#     byte order the CPU runs in.  Decimal, hex with 0x, or negative.
+#
+# @size: how many bytes @value takes: 1, 2, 4 or 8 (default: 4)
+#
+# @refine: look only at the places the last search found (or kept),
+#     and keep those that hold @bytes, @text or @value now.  With none
+#     of them, keep the places whose bytes changed since (see
+#     @changed).  The next @refine looks at the places this one kept.
+#     It takes no @address, @length, @physical or @cpu: each place is
+#     as the last search found it.  (default: false)
+#
+# @changed: with @refine and nothing to find: true keeps the places
+#     whose bytes changed, false the ones whose bytes did not
+#     (default: true)
+#
+# @wide: find @text as 16-bit characters (UTF-16) in the byte order
+#     the CPU runs in, as Windows NT keeps most of its strings
+#     (default: false)
+#
+# @ignore-case: letters A to Z in @text match in either case
+#     (default: false)
+#
+# @address: search from here on: hex with 0x, or decimal, or a symbol
+#     that @debug-symbols loaded; a virtual address through the CPU's
+#     MMU, unless @physical.  Without it, it searches all RAM and ROM
+#     by physical address.
+#
+# @length: how many bytes from @address (default: 1048576, 1 MiB);
+#     virtual memory at most 4 GiB at a time
+#
+# @physical: @address is a physical address (default: false)
+#
+# @cpu: the CPU whose MMU maps a virtual @address (default: the one
+#     that stopped last, else the first)
+#
+# @max: list at most this many matches, up to 500; 0 only counts them
+#     (default: 20)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# @mcp-read-only: does not change the VM
+#
+# Since: 11.2
+##
+{ 'command': 'memory-search',
+  'data': { '*bytes': 'str', '*text': 'str', '*value': 'str',
+            '*size': 'int', '*wide': 'bool', '*ignore-case': 'bool',
+            '*refine': 'bool', '*changed': 'bool', '*address': 'str',
+            '*length': 'size', '*physical': 'bool', '*cpu': 'int',
+            '*max': 'int' },
+  'returns': 'McpMemorySearchResult',
+  'features': [ 'mcp', 'mcp-read-only' ],
+  'coroutine': true }
+
+##
+# @McpSymbols:
+#     What @debug-symbols did.
+#
+# @loaded: symbols it added in this call
+#
+# @count: symbols there are now
+#
+# @skipped: lines it left out: ones it did not understand, undefined
+#     symbols, and symbols it had already
+#
+# @lookups: the answer to each @lookup, in order, such as
+#     "panic = 0x80123400 (T, 0x120 bytes)" or "0x80123456 =
+#     panic+0x56"
+#
+# Since: 11.2
+##
+{ 'struct': 'McpSymbols',
+  'base': 'McpResult',
+  'data': { 'loaded': 'int', 'count': 'int', 'skipped': 'int',
+            '*lookups': [ 'str' ] } }
+
+##
+# @debug-symbols:
+#     Load names for guest addresses, such as the functions and
+#     variables of a kernel, from a symbol list.  Then the debug
+#     tools take a name wherever they take an address (panic,
+#     panic+0x1c, jiffies), and show the name next to the addresses
+#     they print, also in disassembly (and in hmp's x /i).  Get the
+#     list from nm in the guest or on the host, from a System.map, or
+#     from a link map.  Its addresses are virtual ones, as the
+#     guest's MMU maps them.  The names stay until @clear, also when
+#     the guest reboots.  With no arguments, it says how many there
+#     are.
+#
+#     Each line is one symbol: "ADDR TYPE NAME" (BSD nm,
+#     System.map), "ADDR SIZE TYPE NAME" (nm -S), "NAME TYPE ADDR
+#     [SIZE]" (nm -P), "ADDR NAME", "NAME ADDR", a line of a System V
+#     nm table ("[45] | 0x10004000 | 0x120 | FUNC | GLOB | ... |
+#     panic", or the HP-UX one, "panic | 0x00012345 | extern | entry
+#     | $CODE$"), or a line of a Microsoft link map ("0001:00000a10
+#     _main 00401a10 f main.obj").  Addresses are hex, with or
+#     without 0x; System V nm prints decimal unless given -x.  TYPE is
+#     nm's letter: undefined symbols (U) are left out, and absolute
+#     ones (A) are found by name but never shown for an address.
+#     Other lines are skipped.
+#
+#     A name finds that symbol, else _name, else .name (a.out, COFF
+#     and AIX put those in front).  Where code is wanted, as for a
+#     breakpoint, a function goes before data of the same name.
+#
+#     A 64-bit CPU that runs a 32-bit system may extend addresses
+#     with the sign, as MIPS and Alpha do: 0x80123400 in the list is
+#     0xffffffff80123400 there.  The tools see that by themselves, so
+#     give the list as it is.
+#
+#     In disassembly, a jump or a call gets the name of the place it
+#     goes to, also inside a function (panic+0x1c); other
+#     instructions get a name only for a symbol's own address.
+#
+# @file: a file on the host with the list
+#
+# @text: the list itself, one symbol to a line
+#
+# @base: add this to each address in the list, as for a module or a
+#     DLL loaded somewhere else than the list says: hex with 0x, or
+#     decimal (default: 0)
+#
+# @clear: forget the symbols loaded before (default: false)
+#
+# @lookup: up to 64 names or addresses to look up, after loading
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# @mcp-read-only: does not change the VM
+#
+# Since: 11.2
+##
+{ 'command': 'debug-symbols',
+  'data': { '*file': 'str', '*text': 'str', '*base': 'str',
+            '*clear': 'bool', '*lookup': [ 'str' ] },
+  'returns': 'McpSymbols',
+  'features': [ 'mcp', 'mcp-read-only' ] }
+
+##
+# @McpRegisterWriteResult:
+#     What @register-write returns.
+#
+# @before: the value before, in hex
+#
+# @after: the value now, in hex
+#
+# Since: 11.2
+##
+{ 'struct': 'McpRegisterWriteResult',
+  'base': 'McpResult',
+  'data': { 'before': 'str', 'after': 'str' },
+  'if': 'CONFIG_TCG' }
+
+##
+# @register-write:
+#     Set a register of a CPU while the VM is stopped (by debug-run,
+#     debug-step or vm-power pause), for example to change what a
+#     function returns, or to go on at another instruction.  It
+#     returns the old value, so you can put it back, and it says what
+#     else changed with it.
+#
+# @register: pc, or a register named as in a @McpDebugMemory
+#     address.  pc is where the CPU is, as the debug tools show it:
+#     setting it changes the registers that hold it, such as a code
+#     segment's offset or a next-instruction register, but never the
+#     CPU's mode.  When it can't, nothing changes, and the error says
+#     why.
+#
+# @value: the new value: hex with 0x, decimal, or a negative decimal
+#     for a register of up to 8 bytes
+#
+# @cpu: the CPU (default: the one that stopped last, else the first)
+#
+# Features:
+#
+# @mcp: offered as an MCP tool
+#
+# @mcp-destructive: changes the CPU's registers
+#
+# Since: 11.2
+##
+{ 'command': 'register-write',
+  'data': { 'register': 'str', 'value': 'str', '*cpu': 'int' },
+  'returns': 'McpRegisterWriteResult',
+  'features': [ 'mcp', 'mcp-destructive' ],
+  'if': 'CONFIG_TCG' }

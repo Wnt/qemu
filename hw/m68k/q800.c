@@ -103,14 +103,22 @@
 #define Q800_MACHINE_ID    0xa55a2bad
 
 
+/*
+ * At reset the Quadra maps its ROM at address 0, so the CPU takes its
+ * stack pointer and PC from the ROM, not from RAM, which the guest has
+ * written over by then. They are kept here, so a system reset starts
+ * the ROM again like the first start.
+ */
 static void main_cpu_reset(void *opaque)
 {
-    M68kCPU *cpu = opaque;
-    CPUState *cs = CPU(cpu);
+    Q800MachineState *m = opaque;
+    M68kCPU *cpu = &m->cpu;
 
-    cpu_reset(cs);
-    cpu->env.aregs[7] = ldl_phys(cs->as, 0);
-    cpu->env.pc = ldl_phys(cs->as, 4);
+    cpu_reset(CPU(cpu));
+    m->aux_root = 0;
+    m->aux_seen = false;
+    cpu->env.aregs[7] = m->reset_sp;
+    cpu->env.pc = m->reset_pc;
 }
 
 static void rerandomize_rng_seed(void *opaque)
@@ -243,6 +251,137 @@ static const MemoryRegionOps ramio_ops = {
     },
 };
 
+/*
+ * The absolute Mac OS mouse reads and writes memory as Mac OS sees it: in
+ * supervisor mode, whatever mode the CPU is in. MachTen runs its UNIX
+ * processes in user mode, with page tables of their own, and there address
+ * 0 is not Mac OS's low memory.
+ *
+ * A/UX runs the Toolbox as a UNIX process too (startmac, in user mode):
+ * Mac OS's low memory is at that process's address 0, and the other
+ * Toolbox processes (CommandShell) share it. A/UX's kernel moves the
+ * cursor from MTemp, RawMouse and CrsrNew there, as Mac OS's cursor task
+ * does, and JCrsrTask is 0. Supervisor address 0 keeps what Mac OS left
+ * when it started A/UX: it looks like Mac OS's, but nothing reads it.
+ *
+ * So the board looks for the Toolbox's low memory in the process the CPU
+ * has now: ROMBase points at the ROM, CrsrPin is a screen, JCrsrTask is 0,
+ * and the page is not supervisor page 0. Then it keeps that process's root
+ * pointer and walks its page tables, also while other processes run. Once
+ * it found the Toolbox, until the next reset, it takes the supervisor view
+ * no more: with no Toolbox (after a logout, on the console) the mouse is
+ * relative.
+ */
+#define MAC_ROMBASE     0x2ae
+#define MAC_CRSRPIN     0x834
+#define MAC_JCRSRTASK   0x8ee
+
+/* @root 0: as Mac OS sees it; else as the process with that root pointer */
+static bool q800_mac_rw(CPUState *cs, uint32_t root, uint32_t addr,
+                        void *buf, int len, bool is_write)
+{
+    uint8_t *p = buf;
+
+    while (len > 0) {
+        TranslateForDebugResult tres;
+        int l = MIN(len, 0x1000 - (addr & 0xfff));     /* the 68040's page */
+
+        if (!(root ? m68k_cpu_translate_root(cs, addr, root, &tres)
+                   : m68k_cpu_translate_debug(cs, addr, true, &tres)) ||
+            address_space_rw(cs->as, tres.physaddr, tres.attrs, p, l,
+                             is_write) != MEMTX_OK) {
+            return false;
+        }
+        addr += l;
+        p += l;
+        len -= l;
+    }
+    return true;
+}
+
+/* Is A/UX's Toolbox at address 0 of the process with root pointer @root? */
+static bool q800_is_toolbox(Q800MachineState *m, uint32_t root)
+{
+    CPUState *cs = CPU(&m->cpu);
+    TranslateForDebugResult u, k;
+    uint8_t rom[4], pin[8], task[4];
+    uint32_t rombase;
+    int16_t top, left, bottom, right;
+
+    if (!root || !m68k_cpu_translate_root(cs, 0, root, &u) ||
+        (m68k_cpu_translate_debug(cs, 0, true, &k) &&
+         k.physaddr == u.physaddr) ||
+        !q800_mac_rw(cs, root, MAC_ROMBASE, rom, 4, false) ||
+        !q800_mac_rw(cs, root, MAC_CRSRPIN, pin, 8, false) ||
+        !q800_mac_rw(cs, root, MAC_JCRSRTASK, task, 4, false)) {
+        return false;
+    }
+    rombase = ldl_be_p(rom);
+    top = lduw_be_p(pin);
+    left = lduw_be_p(pin + 2);
+    bottom = lduw_be_p(pin + 4);
+    right = lduw_be_p(pin + 6);
+    return (rombase & 0x00ffffff) == 0x00800000 &&
+           ((rombase >> 24) == 0x00 || (rombase >> 24) == 0x40) &&
+           bottom > top && right > left &&
+           bottom - top <= 8192 && right - left <= 8192 &&
+           !ldl_be_p(task);
+}
+
+static ADBMouseMacKind q800_macos_look(void *opaque)
+{
+    Q800MachineState *m = opaque;
+    uint32_t urp = m->cpu.env.mmu.urp;
+
+    if (m->aux_root && !q800_is_toolbox(m, m->aux_root)) {
+        /* it ended, as at a logout */
+        m->aux_root = 0;
+    }
+    if (!m->aux_root && q800_is_toolbox(m, urp)) {
+        m->aux_root = urp;
+        m->aux_seen = true;
+    }
+    if (m->aux_root) {
+        return ADB_MAC_TOOLBOX;
+    }
+    return m->aux_seen ? ADB_MAC_NONE : ADB_MAC_MACOS;
+}
+
+static bool q800_macos_mem(void *opaque, uint32_t addr, void *buf, int len,
+                           bool is_write)
+{
+    Q800MachineState *m = opaque;
+
+    return q800_mac_rw(CPU(&m->cpu), m->aux_root, addr, buf, len, is_write);
+}
+
+/*
+ * The CPU's RESET instruction resets the cards in the NuBus slots, as the
+ * NuBus /RESET line does. The ROM runs it at every start, also when a
+ * guest restarts without a power cycle, so a card stops its interrupts
+ * before its driver is loaded again. The built-in video (slot 9) is left
+ * alone: the ROM sets it up itself. The absolute Mac OS mouse writes
+ * nothing while the ROM tests RAM.
+ */
+static void q800_reset_insn(void *opaque, int n, int level)
+{
+    Q800MachineState *m = opaque;
+    NubusBus *nubus = m->nubus;
+    BusChild *kid;
+
+    if (!level) {
+        return;
+    }
+    adb_mouse_guest_reset(m->adb_mouse);
+    m->aux_root = 0;
+    m->aux_seen = false;
+    QTAILQ_FOREACH(kid, &BUS(nubus)->children, sibling) {
+        if (NUBUS_DEVICE(kid->child)->slot != 9) {
+            device_cold_reset(kid->child);
+        }
+    }
+}
+
 static void q800_machine_init(MachineState *machine)
 {
     Q800MachineState *m = Q800_MACHINE(machine);
@@ -285,7 +424,7 @@ static void q800_machine_init(MachineState *machine)
     /* init CPUs */
     object_initialize_child(OBJECT(machine), "cpu", &m->cpu, machine->cpu_type);
     qdev_realize(DEVICE(&m->cpu), NULL, &error_fatal);
-    qemu_register_reset(main_cpu_reset, &m->cpu);
+    qemu_register_reset(main_cpu_reset, m);
 
     /* RAM */
     memory_region_init_io(&m->ramio, OBJECT(machine), &ramio_ops, &m->ramio,
@@ -358,7 +497,10 @@ static void q800_machine_init(MachineState *machine)
     dev = qdev_new(TYPE_ADB_KEYBOARD);
     qdev_realize_and_unref(dev, adb_bus, &error_fatal);
     dev = qdev_new(TYPE_ADB_MOUSE);
+    qdev_prop_set_bit(dev, "macos-abs", m->abs_mouse);
     qdev_realize_and_unref(dev, adb_bus, &error_fatal);
+    adb_mouse_set_macos_mem(dev, q800_macos_mem, q800_macos_look, m);
+    m->adb_mouse = dev;
 
     /* VIA 2 */
     object_initialize_child(OBJECT(machine), "via2", &m->via2,
@@ -516,6 +658,29 @@ static void q800_machine_init(MachineState *machine)
     sysbus_realize(sysbus, &error_fatal);
     memory_region_add_subregion(&m->macio, SWIM_BASE - IO_BASE,
                                 sysbus_mmio_get_region(sysbus, 0));
+    qdev_connect_gpio_out_named(DEVICE(&m->via1), "headsel", 0,
+                                qdev_get_gpio_in_named(DEVICE(&m->swim),
+                                                       "headsel", 0));
+
+    /*
+     * The internal SuperDrive (unit 0) is always there, empty or not, and
+     * takes its disk from -drive if=floppy.  A second, external one is
+     * there when -drive if=floppy,index=1 or -device swim-drive asks for
+     * it.
+     */
+    for (i = 0; i < SWIM_MAX_FD; i++) {
+        dinfo = drive_get(IF_FLOPPY, 0, i);
+        if (!dinfo && i > 0) {
+            continue;
+        }
+        dev = qdev_new(TYPE_SWIM_DRIVE);
+        qdev_prop_set_int32(dev, "unit", i);
+        if (dinfo) {
+            qdev_prop_set_drive_err(dev, "drive", blk_by_legacy_dinfo(dinfo),
+                                    &error_fatal);
+        }
+        qdev_realize_and_unref(dev, BUS(&m->swim.ctrl.bus), &error_fatal);
+    }
 
     /* NuBus */
 
@@ -553,6 +718,9 @@ static void q800_machine_init(MachineState *machine)
                                                  VIA2_NUBUS_IRQ_9));
 
     nubus = NUBUS_BUS(qdev_get_child_bus(dev, "nubus-bus.0"));
+    m->nubus = nubus;
+    qdev_connect_gpio_out_named(DEVICE(&m->cpu), "reset-out", 0,
+                                qemu_allocate_irq(q800_reset_insn, m, 0));
 
     /* framebuffer in nubus slot #9 */
 
@@ -563,6 +731,9 @@ static void q800_machine_init(MachineState *machine)
     qdev_prop_set_uint32(dev, "width", graphic_width ?: 800);
     qdev_prop_set_uint32(dev, "height", graphic_height ?: 600);
     qdev_prop_set_uint8(dev, "depth", graphic_depth ?: 8);
+    if (!m->builtin_video) {
+        qdev_prop_set_uint8(dev, "display", MACFB_DISPLAY_NONE);
+    }
     qdev_realize(dev, BUS(nubus), &error_fatal);
 
     macfb_mode = (NUBUS_MACFB(dev)->macfb).mode;
@@ -585,7 +756,7 @@ static void q800_machine_init(MachineState *machine)
             error_report("could not load kernel '%s'", kernel_filename);
             exit(1);
         }
-        stl_phys(cs->as, 4, elf_entry); /* reset initial PC */
+        m->reset_pc = elf_entry;
         parameters_base = (high + 1) & ~1;
         param_ptr = param_blob;
 
@@ -598,12 +769,14 @@ static void q800_machine_init(MachineState *machine)
         BOOTINFO1(param_ptr,
                   BI_MAC_MEMSIZE, ram_size >> 20); /* in MB */
         BOOTINFO2(param_ptr, BI_MEMCHUNK, 0, ram_size);
-        BOOTINFO1(param_ptr, BI_MAC_VADDR,
-                  VIDEO_BASE + macfb_mode->offset);
-        BOOTINFO1(param_ptr, BI_MAC_VDEPTH, macfb_mode->depth);
-        BOOTINFO1(param_ptr, BI_MAC_VDIM,
-                  (graphic_height << 16) | macfb_mode->width);
-        BOOTINFO1(param_ptr, BI_MAC_VROW, macfb_mode->stride);
+        if (macfb_mode) {
+            BOOTINFO1(param_ptr, BI_MAC_VADDR,
+                      VIDEO_BASE + macfb_mode->offset);
+            BOOTINFO1(param_ptr, BI_MAC_VDEPTH, macfb_mode->depth);
+            BOOTINFO1(param_ptr, BI_MAC_VDIM,
+                      (graphic_height << 16) | macfb_mode->width);
+            BOOTINFO1(param_ptr, BI_MAC_VROW, macfb_mode->stride);
+        }
         BOOTINFO1(param_ptr, BI_MAC_SCCBASE, SCC_BASE);
 
         memory_region_init_ram_ptr(&m->rom, NULL, "m68k_fake_mac.rom",
@@ -670,18 +843,15 @@ static void q800_machine_init(MachineState *machine)
             bios_size = -1;
         }
 
-        /* Remove qtest_enabled() check once firmware files are in the tree */
-        if (!qtest_enabled()) {
-            if (bios_size <= 0 || bios_size > MACROM_SIZE) {
-                error_report("could not load MacROM '%s'", bios_name);
-                exit(1);
-            }
-
+        if (bios_size > 0 && bios_size <= MACROM_SIZE) {
             ptr = rom_ptr(MACROM_ADDR, bios_size);
             assert(ptr != NULL);
-            stl_phys(cs->as, 0, ldl_be_p(ptr));    /* reset initial SP */
-            stl_phys(cs->as, 4,
-                     MACROM_ADDR + ldl_be_p(ptr + 4)); /* reset initial PC */
+            m->reset_sp = ldl_be_p(ptr);
+            m->reset_pc = MACROM_ADDR + ldl_be_p(ptr + 4);
+        } else if (!qtest_enabled()) {
+            /* qtest runs without a ROM until firmware files are in the tree */
+            error_report("could not load MacROM '%s'", bios_name);
+            exit(1);
         }
     }
 }
@@ -700,12 +870,33 @@ static void q800_set_easc(Object *obj, bool value, Error **errp)
     ms->easc = value;
 }
 
+static bool q800_get_builtin_video(Object *obj, Error **errp)
+{
+    return Q800_MACHINE(obj)->builtin_video;
+}
+
+static void q800_set_builtin_video(Object *obj, bool value, Error **errp)
+{
+    Q800_MACHINE(obj)->builtin_video = value;
+}
+
+static bool q800_get_abs_mouse(Object *obj, Error **errp)
+{
+    return Q800_MACHINE(obj)->abs_mouse;
+}
+
+static void q800_set_abs_mouse(Object *obj, bool value, Error **errp)
+{
+    Q800_MACHINE(obj)->abs_mouse = value;
+}
+
 static void q800_init(Object *obj)
 {
     Q800MachineState *ms = Q800_MACHINE(obj);
 
     /* Default to EASC */
     ms->easc = true;
+    ms->builtin_video = true;
 }
 
 static GlobalProperty hw_compat_q800[] = {
@@ -746,6 +937,19 @@ static void q800_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "easc", q800_get_easc, q800_set_easc);
     object_class_property_set_description(oc, "easc",
         "Set to off to use ASC rather than EASC");
+    object_class_property_add_bool(oc, "builtin-video",
+                                   q800_get_builtin_video,
+                                   q800_set_builtin_video);
+    object_class_property_set_description(oc, "builtin-video",
+        "Set to off for no monitor on the built-in video port: then a NuBus "
+        "video card is the only screen");
+    object_class_property_add_bool(oc, "abs-mouse", q800_get_abs_mouse,
+                                   q800_set_abs_mouse);
+    object_class_property_set_description(oc, "abs-mouse",
+        "Set to on for a seamless mouse in classic Mac OS: the host pointer "
+        "moves the Mac pointer to the same place, through Mac OS's low "
+        "memory. For Mac OS (also with MachTen) and A/UX's Finder: leave "
+        "it off for NetBSD and Linux");
 }
 
 static const TypeInfo q800_machine_typeinfo = {

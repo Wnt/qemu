@@ -20,6 +20,7 @@
 #include "qemu/osdep.h"
 #include "cpu.h"
 #include "migration/qemu-file-types.h"
+#include "migration/cpu.h"
 #include "migration/vmstate.h"
 #include "qemu/timer.h"
 
@@ -223,12 +224,16 @@ static const VMStateField vmstate_cpu_fields[] = {
     VMSTATE_END_OF_LIST()
 };
 
-static int cpu_post_load(void *opaque, int version_id)
+static int hppa_cpu_post_load(void *opaque, int version_id)
 {
     HPPACPU *cpu = opaque;
 
-    /* CR_IT holds the absolute expiry of the interval timer; re-arm it */
-    if (cpu->env.cr[CR_IT]) {
+    /*
+     * The interval timer deadline is saved in cr[CR_IT], but not the QEMU
+     * timer that raises the interrupt.  Without this the guest clock stays
+     * dead after a load until the guest happens to program the timer again.
+     */
+    if (cpu->alarm_timer && cpu->env.cr[CR_IT]) {
         timer_mod(cpu->alarm_timer, cpu->env.cr[CR_IT]);
     }
     return 0;
@@ -238,6 +243,6 @@ const VMStateDescription vmstate_hppa_cpu = {
     .name = "cpu",
     .version_id = 1,
     .minimum_version_id = 1,
-    .post_load = cpu_post_load,
+    .post_load = hppa_cpu_post_load,
     .fields = vmstate_cpu_fields,
 };

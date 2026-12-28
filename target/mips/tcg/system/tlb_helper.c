@@ -113,6 +113,125 @@ static void r4k_helper_tlbinvf(CPUMIPSState *env)
     cpu_mips_tlb_flush(env);
 }
 
+/* MIPS-I/R3000 TLB.  Unlike R4000 it has one EntryLo and single pages. */
+#define R3000_EH_VPN  0xfffff000U
+#define R3000_EH_ASID 0x00000fc0U
+#define R3000_EL_PFN  0xfffff000U
+#define R3000_EL_N    0x00000800U
+#define R3000_EL_D    0x00000400U
+#define R3000_EL_V    0x00000200U
+#define R3000_EL_G    0x00000100U
+#define R3000_PAGE_MASK 0x00000fffU
+
+static void r3000_flush_tlb_entry(CPUMIPSState *env, int idx)
+{
+    r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[idx];
+
+    if (tlb->V0 && !tlb->EHINV) {
+        tlb_flush_page(env_cpu(env), tlb->VPN);
+    }
+}
+
+static void r3000_fill_tlb(CPUMIPSState *env, int idx)
+{
+    r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[idx];
+    uint32_t entrylo = env->CP0_EntryLo0;
+
+    tlb->VPN = env->CP0_EntryHi & R3000_EH_VPN;
+    tlb->ASID = env->CP0_EntryHi & env->CP0_EntryHi_ASID_mask;
+    tlb->MMID = env->CP0_MemoryMapID;
+    tlb->PageMask = 0;
+    tlb->G = (entrylo & R3000_EL_G) != 0;
+    tlb->V0 = (entrylo & R3000_EL_V) != 0;
+    tlb->D0 = (entrylo & R3000_EL_D) != 0;
+    /* LEMU does not emulate caches; mark MIPS-I non-cachable pages. */
+    tlb->C0 = (entrylo & R3000_EL_N) ? 2 : 3;
+    tlb->C1 = 0;
+    tlb->V1 = 0;
+    tlb->D1 = 0;
+    tlb->XI0 = tlb->XI1 = tlb->RI0 = tlb->RI1 = 0;
+    tlb->EHINV = 0;
+    tlb->PFN[0] = entrylo & R3000_EL_PFN;
+    tlb->PFN[1] = 0;
+}
+
+static void r3000_helper_tlbwi(CPUMIPSState *env)
+{
+    int idx = (env->CP0_Index >> 8) % env->tlb->nb_tlb;
+
+    r3000_flush_tlb_entry(env, idx);
+    r3000_fill_tlb(env, idx);
+}
+
+static void r3000_helper_tlbwr(CPUMIPSState *env)
+{
+    int idx = cpu_mips_get_random(env) % env->tlb->nb_tlb;
+
+    r3000_flush_tlb_entry(env, idx);
+    r3000_fill_tlb(env, idx);
+}
+
+static void r3000_helper_tlbp(CPUMIPSState *env)
+{
+    uint32_t key = env->CP0_EntryHi & (R3000_EH_VPN | R3000_EH_ASID);
+    int i;
+
+    env->CP0_Index = 0x80000000;
+    for (i = 0; i < env->tlb->nb_tlb; i++) {
+        r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[i];
+        uint32_t mask = R3000_EH_VPN | (tlb->G ? 0 : R3000_EH_ASID);
+
+        if (!tlb->EHINV && (tlb->VPN & mask) == (key & mask)) {
+            env->CP0_Index = i << 8;
+            break;
+        }
+    }
+}
+
+static void r3000_helper_tlbr(CPUMIPSState *env)
+{
+    int idx = (env->CP0_Index >> 8) % env->tlb->nb_tlb;
+    r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[idx];
+
+    if (tlb->EHINV) {
+        env->CP0_EntryHi = 0;
+        env->CP0_EntryLo0 = 0;
+    } else {
+        env->CP0_EntryHi = (tlb->VPN & R3000_EH_VPN) |
+                           (tlb->ASID & env->CP0_EntryHi_ASID_mask);
+        env->CP0_EntryLo0 = (tlb->PFN[0] & R3000_EL_PFN) |
+                            (tlb->C0 == 2 ? R3000_EL_N : 0) |
+                            (tlb->D0 ? R3000_EL_D : 0) |
+                            (tlb->V0 ? R3000_EL_V : 0) |
+                            (tlb->G ? R3000_EL_G : 0);
+    }
+}
+
+static void r3000_helper_tlbinv(CPUMIPSState *env)
+{
+    uint16_t ASID = env->CP0_EntryHi & env->CP0_EntryHi_ASID_mask;
+    int i;
+
+    for (i = 0; i < env->tlb->nb_tlb; i++) {
+        r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[i];
+
+        if (!tlb->G && tlb->ASID == ASID) {
+            tlb->EHINV = 1;
+        }
+    }
+    cpu_mips_tlb_flush(env);
+}
+
+static void r3000_helper_tlbinvf(CPUMIPSState *env)
+{
+    int i;
+
+    for (i = 0; i < env->tlb->nb_tlb; i++) {
+        env->tlb->mmu.r4k.tlb[i].EHINV = 1;
+    }
+    cpu_mips_tlb_flush(env);
+}
+
 static void r4k_helper_tlbwi(CPUMIPSState *env)
 {
     bool mi = !!((env->CP0_Config5 >> CP0C5_MI) & 1);
@@ -167,6 +286,58 @@ static void r4k_helper_tlbwr(CPUMIPSState *env)
 
     r4k_invalidate_tlb(env, r, 1);
     r4k_fill_tlb(env, r);
+}
+
+static bool r4k_tlb_matches(CPUMIPSState *env, const r4k_tlb_t *tlb,
+                            target_ulong addr)
+{
+    bool mi = !!((env->CP0_Config5 >> CP0C5_MI) & 1);
+    uint32_t asid = env->CP0_EntryHi & env->CP0_EntryHi_ASID_mask;
+    /* 1k pages are not supported. */
+    target_ulong mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
+
+#if defined(TARGET_MIPS64)
+    addr &= env->SEGMask;
+#endif
+    return !tlb->EHINV && ((tlb->VPN ^ addr) & ~mask) == 0 &&
+           (tlb->G || (mi ? tlb->MMID == env->CP0_MemoryMapID
+                          : tlb->ASID == asid));
+}
+
+/*
+ * Put the entry of a program's code page into the TLB again when tlbwr made
+ * it a hidden one (r4k_invalidate_tlb).
+ *
+ * On a real CPU the page of an instruction is in the TLB when that
+ * instruction takes its exception, and a kernel can rely on it: IRIX 6.5
+ * writes the wired entry of its stack (tlbwi, which drops all hidden ones),
+ * and then loads the instruction at EPC with EXL set, where it can't take a
+ * miss.  The entry goes to a random place, as after the refill that a real
+ * CPU would have done, and the one that was there becomes the hidden one.
+ */
+static void r4k_unhide_tlb(CPUMIPSState *env, target_ulong pc)
+{
+    r4k_tlb_t *tlb = env->tlb->mmu.r4k.tlb;
+    r4k_tlb_t hidden;
+    int i, r;
+
+    for (i = env->tlb->nb_tlb; i < env->tlb->tlb_in_use; i++) {
+        if (r4k_tlb_matches(env, &tlb[i], pc)) {
+            break;
+        }
+    }
+    if (i == env->tlb->tlb_in_use) {
+        return;
+    }
+    for (r = 0; r < env->tlb->nb_tlb; r++) {
+        if (r4k_tlb_matches(env, &tlb[r], pc)) {
+            return;
+        }
+    }
+    r = cpu_mips_get_random(env);
+    hidden = tlb[i];
+    tlb[i] = tlb[r];
+    tlb[r] = hidden;
 }
 
 static void r4k_helper_tlbp(CPUMIPSState *env)
@@ -390,6 +561,40 @@ static int fixed_mmu_map_address(const CPUMIPSState *env, hwaddr *physical,
     return TLBRET_MATCH;
 }
 
+/* MIPS-I/R3000 MMU emulation */
+static int r3000_map_address(const CPUMIPSState *env, hwaddr *physical,
+                             int *prot, target_ulong address,
+                             MMUAccessType access_type)
+{
+    uint16_t ASID = env->CP0_EntryHi & env->CP0_EntryHi_ASID_mask;
+    int i;
+
+    for (i = 0; i < env->tlb->tlb_in_use; i++) {
+        r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[i];
+
+        if (tlb->EHINV || (address & R3000_EH_VPN) != tlb->VPN) {
+            continue;
+        }
+        if (!tlb->G && tlb->ASID != ASID) {
+            continue;
+        }
+        if (!tlb->V0) {
+            return TLBRET_INVALID;
+        }
+        if (access_type == MMU_DATA_STORE && !tlb->D0) {
+            return TLBRET_DIRTY;
+        }
+
+        *physical = tlb->PFN[0] | (address & R3000_PAGE_MASK);
+        *prot = PAGE_READ | PAGE_EXEC;
+        if (tlb->D0) {
+            *prot |= PAGE_WRITE;
+        }
+        return TLBRET_MATCH;
+    }
+    return TLBRET_NOMATCH;
+}
+
 /* MIPS32/MIPS64 R4000-style MMU emulation */
 static int r4k_map_address(const CPUMIPSState *env, hwaddr *physical, int *prot,
                            target_ulong address, MMUAccessType access_type)
@@ -444,6 +649,154 @@ static int r4k_map_address(const CPUMIPSState *env, hwaddr *physical, int *prot,
     return TLBRET_NOMATCH;
 }
 
+/*
+ * R2000/R3000 MMU: 64 fully associative entries of one 4 KiB page each.
+ * EntryHi: VPN 31:12, ASID 11:6. EntryLo: PFN 31:12, N 11, D 10, V 9, G 8.
+ * Index and Random hold the entry number in bits 13:8; Random runs
+ * from 63 down to 8, so entries 0-7 are only written with TLBWI.
+ * The entries are kept in r4k_tlb_t, using the even-page fields.
+ */
+#define R3K_VPN_MASK     (~(target_ulong)0xfff)
+#define R3000_ENLO_N        (1 << 11)
+#define R3000_ENLO_D        (1 << 10)
+#define R3000_ENLO_V        (1 << 9)
+#define R3000_ENLO_G        (1 << 8)
+
+static inline unsigned r3k_asid(target_ulong entryhi)
+{
+    return (entryhi >> 6) & 0x3f;
+}
+
+static inline unsigned r3k_index(uint32_t reg)
+{
+    return (reg >> 8) & 0x3f;
+}
+
+static int r3k_map_address(const CPUMIPSState *env, hwaddr *physical,
+                           int *prot, target_ulong address,
+                           MMUAccessType access_type)
+{
+    unsigned asid = r3k_asid(env->CP0_EntryHi);
+    target_ulong vpn = address & R3K_VPN_MASK;
+    int i;
+
+    for (i = 0; i < env->tlb->nb_tlb; i++) {
+        const r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[i];
+
+        if (tlb->VPN != vpn || (!tlb->G && tlb->ASID != asid)) {
+            continue;
+        }
+        if (!tlb->V0) {
+            return TLBRET_INVALID;
+        }
+        if (access_type == MMU_DATA_STORE && !tlb->D0) {
+            return TLBRET_DIRTY;
+        }
+        *physical = tlb->PFN[0] | (address & 0xfff);
+        *prot = PAGE_READ | PAGE_EXEC | (tlb->D0 ? PAGE_WRITE : 0);
+        return TLBRET_MATCH;
+    }
+    return TLBRET_NOMATCH;
+}
+
+static void r3k_helper_tlbwrite(CPUMIPSState *env, unsigned idx)
+{
+    r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[idx];
+    uint32_t lo = env->CP0_EntryLo0;
+
+    /* QEMU may hold the page the entry mapped until now */
+    if (tlb->V0) {
+        tlb_flush_page(env_cpu(env), tlb->VPN);
+    }
+    memset(tlb, 0, sizeof(*tlb));
+    tlb->VPN = env->CP0_EntryHi & R3K_VPN_MASK;
+    tlb->ASID = r3k_asid(env->CP0_EntryHi);
+    tlb->G = !!(lo & R3000_ENLO_G);
+    tlb->V0 = !!(lo & R3000_ENLO_V);
+    tlb->D0 = !!(lo & R3000_ENLO_D);
+    tlb->C0 = !!(lo & R3000_ENLO_N);
+    tlb->PFN[0] = lo & 0xfffff000;
+    /* ...or a page it cached as missing or read-only */
+    tlb_flush_page(env_cpu(env), tlb->VPN);
+}
+
+static void r3k_helper_tlbwi(CPUMIPSState *env)
+{
+    r3k_helper_tlbwrite(env, r3k_index(env->CP0_Index));
+}
+
+static void r3k_helper_tlbwr(CPUMIPSState *env)
+{
+    env->r3000_random += 1;
+    r3k_helper_tlbwrite(env, cpu_mips_get_random(env));
+}
+
+static void r3k_helper_tlbp(CPUMIPSState *env)
+{
+    unsigned asid = r3k_asid(env->CP0_EntryHi);
+    target_ulong vpn = env->CP0_EntryHi & R3K_VPN_MASK;
+    int i;
+
+    for (i = 0; i < env->tlb->nb_tlb; i++) {
+        const r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[i];
+
+        if (tlb->VPN == vpn && (tlb->G || tlb->ASID == asid)) {
+            env->CP0_Index = i << 8;
+            return;
+        }
+    }
+    env->CP0_Index |= 0x80000000;
+}
+
+static void r3k_helper_tlbr(CPUMIPSState *env)
+{
+    const r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[r3k_index(env->CP0_Index)];
+    target_ulong old_hi = env->CP0_EntryHi;
+
+    env->CP0_EntryHi = tlb->VPN | (tlb->ASID << 6);
+    env->CP0_EntryLo0 = tlb->PFN[0] |
+                        (tlb->C0 ? R3000_ENLO_N : 0) |
+                        (tlb->D0 ? R3000_ENLO_D : 0) |
+                        (tlb->V0 ? R3000_ENLO_V : 0) |
+                        (tlb->G ? R3000_ENLO_G : 0);
+    if (r3k_asid(old_hi) != tlb->ASID) {
+        tlb_flush(env_cpu(env));
+    }
+}
+
+/* whether a load or store at this address goes through the data cache */
+static bool r3k_cached(const CPUMIPSState *env, target_ulong address)
+{
+    unsigned asid = r3k_asid(env->CP0_EntryHi);
+    target_ulong vpn = address & R3K_VPN_MASK;
+    int i;
+
+    switch ((uint32_t)address >> 29) {
+    case 4:         /* kseg0 */
+        return true;
+    case 5:         /* kseg1 */
+        return false;
+    }
+    for (i = 0; i < env->tlb->nb_tlb; i++) {
+        const r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[i];
+
+        if (tlb->VPN == vpn && (tlb->G || tlb->ASID == asid)) {
+            return !tlb->C0;    /* the N bit */
+        }
+    }
+    return true;
+}
+
+static void r3k_mmu_init(CPUMIPSState *env, const mips_def_t *def)
+{
+    env->tlb->nb_tlb = 64;
+    env->tlb->map_address = &r3k_map_address;
+    env->tlb->helper_tlbwi = r3k_helper_tlbwi;
+    env->tlb->helper_tlbwr = r3k_helper_tlbwr;
+    env->tlb->helper_tlbp = r3k_helper_tlbp;
+    env->tlb->helper_tlbr = r3k_helper_tlbr;
+}
+
 static void no_mmu_init(CPUMIPSState *env, const mips_def_t *def)
 {
     env->tlb->nb_tlb = 1;
@@ -468,6 +821,18 @@ static void r4k_mmu_init(CPUMIPSState *env, const mips_def_t *def)
     env->tlb->helper_tlbinvf = r4k_helper_tlbinvf;
 }
 
+static void r3000_mmu_init(CPUMIPSState *env, const mips_def_t *def)
+{
+    env->tlb->nb_tlb = 64;
+    env->tlb->map_address = &r3000_map_address;
+    env->tlb->helper_tlbwi = r3000_helper_tlbwi;
+    env->tlb->helper_tlbwr = r3000_helper_tlbwr;
+    env->tlb->helper_tlbp = r3000_helper_tlbp;
+    env->tlb->helper_tlbr = r3000_helper_tlbr;
+    env->tlb->helper_tlbinv = r3000_helper_tlbinv;
+    env->tlb->helper_tlbinvf = r3000_helper_tlbinvf;
+}
+
 void mmu_init(CPUMIPSState *env, const mips_def_t *def)
 {
     env->tlb = g_malloc0(sizeof(CPUMIPSTLBContext));
@@ -483,6 +848,12 @@ void mmu_init(CPUMIPSState *env, const mips_def_t *def)
         fixed_mmu_init(env, def);
         break;
     case MMU_TYPE_R3000:
+        if (def->insn_flags & INSN_R3000) {
+            r3k_mmu_init(env, def);
+        } else {
+            r3000_mmu_init(env, def);
+        }
+        break;
     case MMU_TYPE_R6000:
     case MMU_TYPE_R8000:
     default:
@@ -557,14 +928,36 @@ static void raise_mmu_exception(CPUMIPSState *env, target_ulong address,
         break;
     }
     /* Raise exception */
+    if (env->insn_flags & INSN_R3000) {
+        env->CP0_BadVAddr = address;
+        if (tlb_error == TLBRET_NOMATCH || tlb_error == TLBRET_INVALID ||
+            tlb_error == TLBRET_DIRTY) {
+            /* Context: PTEBase 31:21, BadVPN 20:2 */
+            env->CP0_Context = (env->CP0_Context & ~0x001fffff) |
+                               ((address >> 10) & 0x001ffffc);
+            env->CP0_EntryHi = (env->CP0_EntryHi & 0xfc0) |
+                               (address & R3K_VPN_MASK);
+        }
+        cs->exception_index = exception;
+        env->error_code = error_code;
+        return;
+    }
     if (!(env->hflags & MIPS_HFLAG_DM)) {
         env->CP0_BadVAddr = address;
     }
-    env->CP0_Context = (env->CP0_Context & ~0x007fffff) |
-                       ((address >> 9) & 0x007ffff0);
-    env->CP0_EntryHi = (env->CP0_EntryHi & env->CP0_EntryHi_ASID_mask) |
-                       (env->CP0_EntryHi & (1 << CP0EnHi_EHINV)) |
-                       (address & (TARGET_PAGE_MASK << 1));
+    if (mips_is_r3000a(env)) {
+        /* MIPS-I Context.BadVPN2 holds VPN bits 31:12 in bits 21:2. */
+        env->CP0_Context = (env->CP0_Context & 0xffe00000) |
+                           ((address >> 10) & 0x001ffffc);
+        env->CP0_EntryHi = (env->CP0_EntryHi & env->CP0_EntryHi_ASID_mask) |
+                           (address & R3000_EH_VPN);
+    } else {
+        env->CP0_Context = (env->CP0_Context & ~0x007fffff) |
+                           ((address >> 9) & 0x007ffff0);
+        env->CP0_EntryHi = (env->CP0_EntryHi & env->CP0_EntryHi_ASID_mask) |
+                           (env->CP0_EntryHi & (1 << CP0EnHi_EHINV)) |
+                           (address & (TARGET_PAGE_MASK << 1));
+    }
 #if defined(TARGET_MIPS64)
     env->CP0_EntryHi &= env->SEGMask;
     env->CP0_XContext =
@@ -932,7 +1325,37 @@ bool mips_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                       ret);
         break;
     }
+    if (ret == TLBRET_MATCH &&
+        (mmu_idx == MMU_ISC_IDX ||
+         (mmu_idx >= MMU_DC_KERNEL_IDX && r3k_cached(env, address)))) {
+        /* R3000 caches: see target/mips/system/r3000.c */
+        hwaddr base = mmu_idx == MMU_ISC_IDX ? R3000_ISC_BASE : R3000_DC_BASE;
+
+        if (mmu_idx == MMU_DC_USER_IDX) {
+            r3000_dcache_user_access(env_archcpu(env));
+        }
+
+        tlb_set_page(cs, address & TARGET_PAGE_MASK,
+                     base + (physical & 0xfffff000),
+                     prot & (PAGE_READ | PAGE_WRITE), mmu_idx,
+                     TARGET_PAGE_SIZE);
+        return true;
+    }
+    if (ret == TLBRET_MATCH && mmu_idx >= MMU_DC_KERNEL_IDX &&
+        r3000_parity_page(env_archcpu(env), physical)) {
+        /* uncached data access to a page with bad parity: r3000.c checks */
+        tlb_set_page(cs, address & TARGET_PAGE_MASK,
+                     R3000_UC_BASE + (physical & 0xfffff000),
+                     prot & (PAGE_READ | PAGE_WRITE), mmu_idx,
+                     TARGET_PAGE_SIZE);
+        return true;
+    }
     if (ret == TLBRET_MATCH) {
+#if defined(TARGET_MIPS64)
+        if (address != (int32_t)address) {
+            env->tlb_has_xaddr = true;
+        }
+#endif
         tlb_set_page(cs, address & TARGET_PAGE_MASK,
                      physical & TARGET_PAGE_MASK, prot,
                      mmu_idx, TARGET_PAGE_SIZE);
@@ -1037,14 +1460,140 @@ static inline void set_badinstr_registers(CPUMIPSState *env)
     }
 }
 
+/*
+ * R2000/R3000 exceptions: no EXL, the KU/IE pairs in Status bits 5:0 are
+ * pushed, and there are two vectors: the UTLB miss vector for TLB misses
+ * in kuseg, and the general vector for everything else.
+ */
+static void r3000_do_interrupt(CPUState *cs)
+{
+    CPUMIPSState *env = cpu_env(cs);
+    uint64_t last_pc = env->active_tc.PC;
+    bool utlb = false;
+    int cause;
+
+    switch (cs->exception_index) {
+    case EXCP_RESET:
+        cpu_reset(cs);
+        cs->exception_index = EXCP_NONE;
+        return;
+    case EXCP_EXT_INTERRUPT:
+        cause = 0;
+        break;
+    case EXCP_LTLBL:
+        cause = 1;
+        break;
+    case EXCP_TLBL:
+    case EXCP_TLBS:
+        cause = cs->exception_index == EXCP_TLBL ? 2 : 3;
+        utlb = (env->error_code & EXCP_TLB_NOMATCH) &&
+               (int32_t)env->CP0_BadVAddr >= 0;
+        break;
+    case EXCP_AdEL:
+        cause = 4;
+        break;
+    case EXCP_AdES:
+        cause = 5;
+        break;
+    case EXCP_IBE:
+        cause = 6;
+        break;
+    case EXCP_DBE:
+        cause = 7;
+        break;
+    case EXCP_SYSCALL:
+        cause = 8;
+        break;
+    case EXCP_BREAK:
+        cause = 9;
+        break;
+    case EXCP_CpU:
+        cause = 11;
+        env->CP0_Cause = (env->CP0_Cause & ~(0x3 << CP0Ca_CE)) |
+                         (env->error_code << CP0Ca_CE);
+        break;
+    case EXCP_OVERFLOW:
+        cause = 12;
+        break;
+    default:
+        qemu_log_mask(LOG_GUEST_ERROR, "R3000: exception %s taken as "
+                      "a reserved instruction\n",
+                      mips_exception_name(cs->exception_index));
+        /* fall through */
+    case EXCP_RI:
+        cause = 10;
+        break;
+    }
+
+    env->r3000_random += 23;
+    env->CP0_EPC = exception_resume_pc(env);
+    if (env->hflags & MIPS_HFLAG_BMASK) {
+        env->CP0_Cause |= 1U << CP0Ca_BD;
+    } else {
+        env->CP0_Cause &= ~(1U << CP0Ca_BD);
+    }
+    env->CP0_Cause = (env->CP0_Cause & ~(0x1f << CP0Ca_EC)) |
+                     (cause << CP0Ca_EC);
+    env->CP0_Status = (env->CP0_Status & ~0x3f) |
+                      ((env->CP0_Status << 2) & 0x3c);
+    env->hflags &= ~MIPS_HFLAG_BMASK;
+    compute_hflags(env);
+    if (env->CP0_Status & (1 << CP0St_BEV)) {
+        env->active_tc.PC = (int32_t)0xbfc00100;
+    } else {
+        env->active_tc.PC = (int32_t)0x80000000;
+    }
+    if (!utlb) {
+        env->active_tc.PC += 0x80;
+    }
+
+    if (qemu_loglevel_mask(CPU_LOG_INT)
+        && cs->exception_index != EXCP_EXT_INTERRUPT) {
+        qemu_log("%s: PC " TARGET_FMT_lx " EPC " TARGET_FMT_lx " cause %d\n"
+                 "    S %08x C %08x A " TARGET_FMT_lx "\n",
+                 __func__, env->active_tc.PC, env->CP0_EPC, cause,
+                 env->CP0_Status, env->CP0_Cause, env->CP0_BadVAddr);
+    }
+    if (cs->exception_index == EXCP_EXT_INTERRUPT) {
+        qemu_plugin_vcpu_interrupt_cb(cs, last_pc);
+    } else {
+        qemu_plugin_vcpu_exception_cb(cs, last_pc);
+    }
+    cs->exception_index = EXCP_NONE;
+}
+
 void mips_cpu_do_interrupt(CPUState *cs)
 {
     MIPSCPU *cpu = MIPS_CPU(cs);
     CPUMIPSState *env = &cpu->env;
     bool update_badinstr = 0;
+    bool r3000 = mips_is_r3000a(env);
+    bool r3000_refill = false;
     target_ulong offset;
     int cause = -1;
     uint64_t last_pc = env->active_tc.PC;
+
+    if (r3000) {
+        /*
+         * MIPS-I faults use the three-level Status pipeline rather than the
+         * MIPS32 EXL/ERL model.  The refill vector is selected by the fault
+         * address, not by EXL, and EPC is always overwritten.
+         */
+        r3000_refill = (cs->exception_index == EXCP_TLBL ||
+                        cs->exception_index == EXCP_TLBS) &&
+                       (env->error_code & EXCP_TLB_NOMATCH) &&
+                       !(env->CP0_BadVAddr & 0x80000000);
+        env->CP0_EPC = exception_resume_pc(env);
+        if (env->hflags & MIPS_HFLAG_BMASK) {
+            env->CP0_Cause |= 1U << CP0Ca_BD;
+        } else {
+            env->CP0_Cause &= ~(1U << CP0Ca_BD);
+        }
+        env->CP0_Status = (env->CP0_Status & ~0x3f) |
+                          ((env->CP0_Status << 2) & 0x3c);
+        env->hflags |= MIPS_HFLAG_CP0;
+        env->hflags &= ~MIPS_HFLAG_KSU;
+    }
 
     if (qemu_loglevel_mask(CPU_LOG_INT)
         && cs->exception_index != EXCP_EXT_INTERRUPT) {
@@ -1052,6 +1601,10 @@ void mips_cpu_do_interrupt(CPUState *cs)
                  " %s exception\n",
                  __func__, env->active_tc.PC, env->CP0_EPC,
                  mips_exception_name(cs->exception_index));
+    }
+    if (env->insn_flags & INSN_R3000) {
+        r3000_do_interrupt(cs);
+        return;
     }
     if (cs->exception_index == EXCP_EXT_INTERRUPT &&
         (env->hflags & MIPS_HFLAG_DM)) {
@@ -1300,8 +1853,15 @@ void mips_cpu_do_interrupt(CPUState *cs)
         cause = 30;
         offset = 0x100;
  set_EPC:
-        if (!(env->CP0_Status & (1 << CP0St_EXL))) {
+        if (!r3000 && !(env->CP0_Status & (1 << CP0St_EXL))) {
             env->CP0_EPC = exception_resume_pc(env);
+            /* a refill and an interrupt don't look at the instruction */
+            if (offset == 0x180 && cause != 0) {
+                r4k_unhide_tlb(env, env->active_tc.PC);
+                if ((env->CP0_EPC ^ env->active_tc.PC) & TARGET_PAGE_MASK) {
+                    r4k_unhide_tlb(env, env->CP0_EPC);
+                }
+            }
             if (update_badinstr) {
                 set_badinstr_registers(env);
             }
@@ -1333,6 +1893,18 @@ void mips_cpu_do_interrupt(CPUState *cs)
         }
 
         env->active_tc.PC += offset;
+        if (r3000) {
+            /*
+             * MIPS-I refill/general vectors are 0x80000000/0x80000080 with
+             * BEV=0 and 0xBFC00100/0xBFC00180 with BEV=1, unlike MIPS32's
+             * 0x80000100/0x80000180 and 0xBFC00200/0xBFC00380.
+             */
+            bool bev = env->CP0_Status & (1 << CP0St_BEV);
+            target_ulong base = bev ? env->exception_base : KSEG0_BASE;
+
+            env->active_tc.PC = base + (r3000_refill ? (bev ? 0x100 : 0) :
+                                        (bev ? 0x180 : 0x80));
+        }
         set_hflags_for_handler(env);
         env->CP0_Cause = (env->CP0_Cause & ~(0x1f << CP0Ca_EC)) |
                          (cause << CP0Ca_EC);

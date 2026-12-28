@@ -68,7 +68,7 @@ static void debug_post_eret(CPUMIPSState *env)
         if (env->hflags & MIPS_HFLAG_DM) {
             qemu_log(" DEPC " TARGET_FMT_lx, env->CP0_DEPC);
         }
-        switch (mips_env_mmu_index(env)) {
+        switch (mips_mmu_index_mode(mips_env_mmu_index(env))) {
         case 3:
             qemu_log(", ERL\n");
             break;
@@ -122,6 +122,14 @@ void HELPER(eret)(CPUMIPSState *env)
     env->lladdr = 1;
 }
 
+/* R2000/R3000: pop the KU/IE stack in Status bits 5:0 */
+void HELPER(rfe)(CPUMIPSState *env)
+{
+    env->CP0_Status = (env->CP0_Status & ~0xf) |
+                      ((env->CP0_Status >> 2) & 0xf);
+    compute_hflags(env);
+}
+
 void HELPER(eretnc)(CPUMIPSState *env)
 {
     exception_return(env);
@@ -169,5 +177,13 @@ void HELPER(cache)(CPUMIPSState *env, target_ulong addr, uint32_t op)
         qemu_log_mask(LOG_UNIMP, "cache operation:%u (type: %s cache)\n",
                       cache_operation, type_name[cache_type]);
         break;
+    }
+}
+
+/* A system call of a user program on a board that has calls of its own */
+void HELPER(hostcall)(CPUMIPSState *env)
+{
+    if (!env_archcpu(env)->hostcall(env)) {
+        do_raise_exception(env, EXCP_SYSCALL, 0);
     }
 }

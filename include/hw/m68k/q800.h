@@ -48,6 +48,14 @@ struct Q800MachineState {
     MachineState parent_obj;
 
     bool easc;
+    bool builtin_video;
+    bool abs_mouse;
+    uint32_t aux_root;          /* abs-mouse: A/UX's Toolbox process */
+    bool aux_seen;              /* ... was found since the last reset */
+    DeviceState *adb_mouse;
+    NubusBus *nubus;
+    uint32_t reset_sp;
+    uint32_t reset_pc;
     M68kCPU cpu;
     MemoryRegion rom;
     MemoryRegion rom_alias;

@@ -18,6 +18,9 @@ config VGA_CIRRUS
 config G364FB
     bool
 
+config G300FB
+    bool
+
 config JAZZ_LED
     bool
 
@@ -41,6 +44,12 @@ config SSD0303
 config SSD0323
     bool
 
+config S3_TRIO
+    bool
+    default y if PCI_DEVICES
+    depends on PCI
+    select VGA
+
 config VGA_PCI
     bool
     default y if PCI_DEVICES
@@ -52,6 +61,25 @@ config VGA_ISA
     bool
     depends on ISA_BUS
     select VGA
+
+config S3_928
+    bool
+    depends on ISA_BUS
+    select VGA
+
+config ET3000
+    bool
+    depends on ISA_BUS
+    select VGA
+
+config IBM8514
+    bool
+    depends on ISA_BUS
+    select VGA
+
+config LASERVIEW
+    bool
+    depends on ISA_BUS
 
 config VGA_MMIO
     bool
@@ -86,8 +114,20 @@ config TCX
 config CG3
     bool
 
+config P9100
+    bool
+    default y if PCI_DEVICES
+    depends on PCI
+
+config CG14
+    bool
+
+config CG6
+    bool
+
 config ARTIST
     bool
+    depends on PCI
     select FRAMEBUFFER
 
 config VGA
@@ -137,6 +177,26 @@ config ATI_VGA
     select BITBANG_I2C
     select DDC
 
+config ATI_RAGE_PRO
+    bool
+    depends on PCI
+
+config S3_VGA
+    bool
+    default y if PCI_DEVICES
+    depends on PCI && ISA_BUS
+    select VGA
+    select BITBANG_I2C
+    select DDC
+
+config NVIDIA_QUADRO2
+    bool
+    default y if PCI_DEVICES
+    depends on PCI
+    select VGA
+    select BITBANG_I2C
+    select DDC
+
 config MACFB
     bool
     select FRAMEBUFFER
@@ -158,3 +218,9 @@ config MAC_PVG_PCI
     bool
     depends on MAC_PVG && PCI
     default y if PCI_DEVICES
+
+config HOSTGL
+    bool
+
+config SGI_NEWPORT
+    bool

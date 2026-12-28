@@ -233,6 +233,9 @@ enum {
     QEMU_PCI_CAP_PM = (1 << QEMU_PCI_CAP_PM_BITNR),
 #define QEMU_PCI_SKIP_RESET_ON_CPR_BITNR 15
     QEMU_PCI_SKIP_RESET_ON_CPR = (1 << QEMU_PCI_SKIP_RESET_ON_CPR_BITNR),
+    /* Bus Master is on after reset, as old PC BIOSes left it */
+#define QEMU_PCI_BIOS_BUS_MASTER_BITNR 16
+    QEMU_PCI_BIOS_BUS_MASTER = (1 << QEMU_PCI_BIOS_BUS_MASTER_BITNR),
 };
 
 typedef struct PCIINTxRoute {
@@ -341,6 +344,7 @@ void pci_device_reset(PCIDevice *dev);
 void pci_init_nic_devices(PCIBus *bus, const char *default_model);
 bool pci_init_nic_in_slot(PCIBus *rootbus, const char *default_model,
                           const char *alias, const char *devaddr);
+PCIDevice *pci_vga_new(void);
 PCIDevice *pci_vga_init(PCIBus *bus);
 
 static inline PCIBus *pci_get_bus(const PCIDevice *dev)
@@ -379,6 +383,7 @@ void pci_for_each_bus(PCIBus *bus, pci_bus_fn fn, void *opaque)
 
 PCIBus *pci_device_root_bus(const PCIDevice *d);
 const char *pci_root_bus_path(PCIDevice *dev);
+int pci_root_bus_hose(PCIDevice *dev);
 bool pci_bus_bypass_iommu(PCIBus *bus);
 PCIDevice *pci_find_device(PCIBus *bus, int bus_num, uint8_t devfn);
 int pci_qdev_find_device(const char *id, PCIDevice **pdev);

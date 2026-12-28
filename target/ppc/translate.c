@@ -3,6 +3,7 @@
  *
  *  Copyright (c) 2003-2007 Jocelyn Mayer
  *  Copyright (C) 2011 Freescale Semiconductor, Inc.
+ *  Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -168,6 +169,9 @@ void ppc_translate_init(void)
 /* internal defines */
 struct DisasContext {
     DisasContextBase base;
+    bool fetch_shadow;
+    bool os_idle;
+    bool idle_yield;
     target_ulong cia;  /* current instruction address */
     uint32_t opcode;
     /* Routine used to access memory */
@@ -824,6 +828,56 @@ void spr_write_tbu40(DisasContext *ctx, int sprn, int gprn)
 }
 
 #endif
+#endif
+
+#if !defined(CONFIG_USER_ONLY)
+/* PowerPC 601 RTC, unified BATs and HID0 */
+void spr_write_601_hid0(DisasContext *ctx, int sprn, int gprn)
+{
+    /*
+     * HID0[LM] may have changed. The 601 keeps fetching what it has already
+     * prefetched in the old order and only switches when that stream is
+     * refetched, so the helper holds the old order until then.
+     */
+    gen_helper_store_hid0_601(tcg_env, cpu_gpr[gprn]);
+    ctx->base.is_jmp = DISAS_EXIT_UPDATE;
+}
+
+void spr_read_601_rtcl(DisasContext *ctx, int gprn, int sprn)
+{
+    translator_io_start(&ctx->base);
+    gen_helper_load_601_rtcl(cpu_gpr[gprn], tcg_env);
+}
+
+void spr_read_601_rtcu(DisasContext *ctx, int gprn, int sprn)
+{
+    translator_io_start(&ctx->base);
+    gen_helper_load_601_rtcu(cpu_gpr[gprn], tcg_env);
+}
+
+void spr_write_601_rtcl(DisasContext *ctx, int sprn, int gprn)
+{
+    translator_io_start(&ctx->base);
+    gen_helper_store_601_rtcl(tcg_env, cpu_gpr[gprn]);
+}
+
+void spr_write_601_rtcu(DisasContext *ctx, int sprn, int gprn)
+{
+    translator_io_start(&ctx->base);
+    gen_helper_store_601_rtcu(tcg_env, cpu_gpr[gprn]);
+}
+
+void spr_write_601_ubatu(DisasContext *ctx, int sprn, int gprn)
+{
+    TCGv_i32 t0 = tcg_constant_i32((sprn - SPR_IBAT0U) / 2);
+    gen_helper_store_601_batu(tcg_env, t0, cpu_gpr[gprn]);
+}
+
+void spr_write_601_ubatl(DisasContext *ctx, int sprn, int gprn)
+{
+    TCGv_i32 t0 = tcg_constant_i32((sprn - SPR_IBAT0L) / 2);
+    gen_helper_store_601_batl(tcg_env, t0, cpu_gpr[gprn]);
+}
 #endif
 
 #if !defined(CONFIG_USER_ONLY)
@@ -2832,6 +2886,11 @@ static void gen_mtspr(DisasContext *ctx)
     if (likely(write_cb != NULL)) {
         if (likely(write_cb != SPR_NOACCESS)) {
             (*write_cb)(ctx, sprn, rS(ctx->opcode));
+        } else if ((ctx->insns_flags & PPC_POWER_BR) && !ctx->pr) {
+            /* The 601 only traps such writes in user mode */
+            qemu_log_mask(LOG_GUEST_ERROR, "Ignoring write to read-only spr "
+                          "%d (0x%03x) at " TARGET_FMT_lx "\n", sprn, sprn,
+                          ctx->cia);
         } else {
             /* Privilege exception */
             qemu_log_mask(LOG_GUEST_ERROR, "Trying to write privileged spr "
@@ -3098,6 +3157,19 @@ static void gen_ecowx(DisasContext *ctx)
     gen_addr_reg_index(ctx, t0);
     tcg_gen_qemu_st_tl(cpu_gpr[rD(ctx->opcode)], t0, ctx->mem_idx,
                        DEF_MEMOP(MO_UL | MO_ALIGN));
+}
+
+/* PowerPC 601 POWER bridge instructions */
+static void gen_power(DisasContext *ctx)
+{
+    gen_set_access_type(ctx, ACCESS_INT);
+    gen_helper_power(tcg_env, tcg_constant_i32(ctx->opcode));
+}
+
+static void gen_clcs(DisasContext *ctx)
+{
+    gen_helper_clcs(cpu_gpr[rD(ctx->opcode)], tcg_env,
+                    tcg_constant_i32(rA(ctx->opcode)));
 }
 
 /* 602 - 603 - G2 TLB management */
@@ -4276,6 +4348,11 @@ static bool trans_DCBF(DisasContext *ctx, arg_X_l *a)
 
     gen_set_access_type(ctx, ACCESS_CACHE);
     EA = do_ea_calc(ctx, a->ra, cpu_gpr[a->rb]);
+#if !defined(CONFIG_USER_ONLY)
+    if (ctx->insns_flags & PPC_POWER_BR) {
+        gen_helper_dcache_discard_601(tcg_env, EA, tcg_constant_i32(1));
+    }
+#endif
     gen_qemu_ld8u(ctx, EA, EA);
 
     return true;
@@ -4342,6 +4419,9 @@ static bool trans_DCBI(DisasContext *ctx, arg_X_ea *a)
 
     gen_qemu_ld8u(ctx, val, EA);
     gen_qemu_st8(ctx, val, EA);
+    if (ctx->insns_flags & PPC_POWER_BR) {
+        gen_helper_dcache_discard_601(tcg_env, EA, tcg_constant_i32(0));
+    }
 
     return true;
 #endif
@@ -4461,6 +4541,40 @@ GEN_HANDLER(tlbia, 0x1F, 0x12, 0x0B, 0x03FFFC01, PPC_MEM_TLBIA),
  */
 GEN_HANDLER(tlbsync, 0x1F, 0x16, 0x11, 0x03FFF801, PPC_MEM_TLBSYNC),
 GEN_HANDLER(eciwx, 0x1F, 0x16, 0x0D, 0x00000001, PPC_EXTERN),
+GEN_HANDLER2(power, "abs", 0x1F, 0x08, 0x0B, 0x0000F800, PPC_POWER_BR),
+GEN_HANDLER2(power, "abso", 0x1F, 0x08, 0x1B, 0x0000F800, PPC_POWER_BR),
+GEN_HANDLER(clcs, 0x1F, 0x13, 0x10, 0x0000F800, PPC_POWER_BR),
+GEN_HANDLER2(power, "div", 0x1F, 0x0B, 0x0A, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "divo", 0x1F, 0x0B, 0x1A, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "divs", 0x1F, 0x0B, 0x0B, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "divso", 0x1F, 0x0B, 0x1B, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "doz", 0x1F, 0x08, 0x08, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "dozo", 0x1F, 0x08, 0x18, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "dozi", 0x09, 0xFF, 0xFF, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "lscbx", 0x1F, 0x15, 0x08, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "maskg", 0x1F, 0x1D, 0x00, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "maskir", 0x1F, 0x1D, 0x10, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "mul", 0x1F, 0x0B, 0x03, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "mulo", 0x1F, 0x0B, 0x13, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "nabs", 0x1F, 0x08, 0x0F, 0x0000F800, PPC_POWER_BR),
+GEN_HANDLER2(power, "nabso", 0x1F, 0x08, 0x1F, 0x0000F800, PPC_POWER_BR),
+GEN_HANDLER2(power, "rlmi", 0x16, 0xFF, 0xFF, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "rrib", 0x1F, 0x19, 0x10, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "sle", 0x1F, 0x19, 0x04, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "sleq", 0x1F, 0x19, 0x06, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "sliq", 0x1F, 0x18, 0x05, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "slliq", 0x1F, 0x18, 0x07, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "sllq", 0x1F, 0x18, 0x06, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "slq", 0x1F, 0x18, 0x04, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "sraiq", 0x1F, 0x18, 0x1D, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "sraq", 0x1F, 0x18, 0x1C, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "sre", 0x1F, 0x19, 0x14, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "srea", 0x1F, 0x19, 0x1C, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "sreq", 0x1F, 0x19, 0x16, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "sriq", 0x1F, 0x18, 0x15, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "srliq", 0x1F, 0x18, 0x17, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "srlq", 0x1F, 0x18, 0x16, 0x00000000, PPC_POWER_BR),
+GEN_HANDLER2(power, "srq", 0x1F, 0x18, 0x14, 0x00000000, PPC_POWER_BR),
 GEN_HANDLER(ecowx, 0x1F, 0x16, 0x09, 0x00000001, PPC_EXTERN),
 GEN_HANDLER2(tlbld_6xx, "tlbld", 0x1F, 0x12, 0x1E, 0x03FF0001, PPC_6xx_TLB),
 GEN_HANDLER2(tlbli_6xx, "tlbli", 0x1F, 0x12, 0x1F, 0x03FF0001, PPC_6xx_TLB),
@@ -4998,6 +5112,8 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     CPUPPCState *env = cpu_env(cs);
     uint32_t hflags = ctx->base.tb->flags;
 
+    ctx->fetch_shadow = false;
+
     ctx->spr_cb = env->spr_cb;
     ctx->pr = (hflags >> HFLAGS_PR) & 1;
     ctx->mem_idx = (hflags >> HFLAGS_DMMU_IDX) & 7;
@@ -5008,7 +5124,8 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->access_type = -1;
     ctx->need_access_type = !mmu_is_64bit(env->mmu_model);
     ctx->le_mode = (hflags >> HFLAGS_LE) & 1;
-    ctx->default_tcg_memop_mask = ctx->le_mode ? MO_LE : MO_BE;
+    ctx->default_tcg_memop_mask =
+        (ctx->le_mode && !((hflags >> HFLAGS_DATA_BE) & 1)) ? MO_LE : MO_BE;
     ctx->flags = env->flags;
 #if defined(TARGET_PPC64)
     ctx->excp_model = env->excp_model;
@@ -5017,6 +5134,7 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->has_bhrb = !!(env->flags & POWERPC_FLAG_BHRB);
 #endif
     ctx->lazy_tlb_flush = env->mmu_model == POWERPC_MMU_32B
+        || env->mmu_model == POWERPC_MMU_BOOKE
         || env->mmu_model & POWERPC_MMU_64;
 
     ctx->fpu_enabled = (hflags >> HFLAGS_FP) & 1;
@@ -5041,6 +5159,17 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     if ((hflags >> HFLAGS_BE) & 1) {
         ctx->singlestep_flags |= CPU_BRANCH_STEP;
     }
+
+    ctx->os_idle = env->os_idle && !ctx->pr && !ctx->singlestep_flags &&
+                   !(tb_cflags(ctx->base.tb) & CF_SINGLE_STEP);
+    /*
+     * Not while single-stepping, by MSR[SE]/[BE] or by gdb, or the step
+     * would never end. Not with icount, where the clock only moves as
+     * instructions run.
+     */
+    ctx->idle_yield = env->idle_yield && !ctx->singlestep_flags &&
+                      !(tb_cflags(ctx->base.tb) &
+                        (CF_SINGLE_STEP | CF_USE_ICOUNT));
 }
 
 static void ppc_tr_tb_start(DisasContextBase *db, CPUState *cs)
@@ -5057,6 +5186,284 @@ static bool is_prefix_insn(DisasContext *ctx, uint32_t insn)
     REQUIRE_INSNS_FLAGS2(ctx, ISA310);
     return opc1(insn) == 1;
 }
+
+static bool insn_refetches(uint32_t insn)
+{
+    switch (insn >> 26) {
+    case 16: /* bc */
+    case 17: /* sc */
+    case 18: /* b */
+        return true;
+    case 19:
+        switch ((insn >> 1) & 0x3ff) {
+        case 16:  /* bclr */
+        case 18:  /* rfid */
+        case 50:  /* rfi */
+        case 150: /* isync */
+        case 528: /* bcctr */
+            return true;
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+#if !defined(CONFIG_USER_ONLY)
+/*
+ * AIX waits for work in waitproc, which spins until an interrupt
+ * dispatches a thread.  It sets MSR[POW] only through power management
+ * hardware that the 40p lacks, and the 7006's 601 has no POW at all, so
+ * halt at the loop's back branch instead.  Each loop runs from the branch
+ * target to the branch; 0 matches any bl.
+ */
+static const struct {
+    int crbit;    /* CR bit that makes the branch fall through, or -1 */
+    int len;
+    uint32_t insn[19];
+} aix_idle_loops[] = {
+    /* 4.3.3 */
+    { 30, 6, { 0x40820000, 0x4fda2342, 0x419efff8, 0x4096000c, 0x2f840400,
+               0x409effec } },
+    /* 5.1 */
+    { 22, 6, { 0x40860000, 0x4080fffc, 0x419afff8, 0x409e000c, 0x2e850400,
+               0x4096ffec } },
+    /* 3.2.5: a lone b ., which only an interrupt can leave */
+    { -1, 1, { 0x48000000 } },
+    /* 4.1.5 */
+    { -1, 19, { 0x801f006c, 0x807e0030, 0x2c000002, 0x2c830020, 0x41820008,
+                0x40820000, 0x4184000c, 0x4182fffc, 0x4bfffff4, 0x387d0000,
+                0x38800001, 0, 0x817e0004, 0, 0x80410014, 0x387d0000,
+                0x3880ffff, 0, 0x4bffffb8 } },
+};
+
+static void gen_aix_idle(DisasContext *ctx, CPUPPCState *env, uint32_t insn,
+                         MemOp mo_endian)
+{
+    for (int i = 0; i < ARRAY_SIZE(aix_idle_loops); i++) {
+        const uint32_t *loop = aix_idle_loops[i].insn;
+        int len = aix_idle_loops[i].len;
+        target_ulong start = ctx->cia - (len - 1) * 4;
+        int j;
+
+        if (insn != loop[len - 1] || tb_page_addr0(ctx->base.tb) == -1 ||
+            !translator_is_same_page(&ctx->base, start)) {
+            continue;
+        }
+        for (j = 0; j < len - 1; j++) {
+            uint32_t w = translator_ldl_end(env, &ctx->base, start + j * 4,
+                                            mo_endian);
+
+            if (loop[j] ? w != loop[j] : (w & 0xfc000003) != 0x48000001) {
+                break;
+            }
+        }
+        if (j == len - 1) {
+            gen_helper_aix_idle(tcg_env,
+                                tcg_constant_i32(aix_idle_loops[i].crbit),
+                                tcg_constant_tl(start));
+            return;
+        }
+    }
+}
+
+/*
+ * Windows NT, Solaris and OS/2 for PowerPC run little-endian and spin in
+ * their idle loops too. These are the loops' words, each with its mask;
+ * the masks skip offsets, displacements and registers that differ between
+ * builds.
+ *
+ * NT 4.0's KiIdleLoop enables interrupts for an isync, disables them to
+ * check its DPC list and its next thread, and calls HalProcessorIdle,
+ * which only enables interrupts again. This loop starts at the mtmsr that
+ * enables interrupts, and the helper goes right after it.
+ */
+static const uint32_t nt_idle_loop[][2] = {
+    { 0x7e400124, 0xffffffff },     /* mtmsr r18           enable */
+    { 0x4c00012c, 0xffffffff },     /* isync */
+    { 0x7e200124, 0xffffffff },     /* mtmsr r17           disable */
+    { 0x4c000382, 0xffffffff },     /* cror  0,0,0 */
+    { 0x80790000, 0xffffffff },     /* lwz   r3,0(r25)     DPC list */
+    { 0x7c03c800, 0xffffffff },     /* cmpw  r3,r25        empty */
+    { 0x41820000, 0xffff0003 },     /* beq   1f */
+    { 0x633f0000, 0xffffffff },     /* ori   r31,r25,0 */
+    { 0x48000001, 0xfc000003 },     /* bl    KiProcessDpcList */
+    { 0x9ae00000, 0xffff0000 },     /* stb   r23,DispatchInterrupt */
+    { 0x83fd0000, 0xffff0000 },     /* 1: lwz r31,n(r29)   next thread */
+    { 0x2c1f0000, 0xffffffff },     /* cmpwi r31,0 */
+    { 0x41820000, 0xffff0003 },     /* beq   idle */
+};
+#define NT_IDLE_NEXT    10
+
+/*
+ * NT 3.51's KiIdleLoop has interrupts disabled while it checks its DPC
+ * list and its next thread. Interrupts are enabled only by
+ * HalProcessorIdle, after which the loop branches back to its top. This
+ * loop runs from the top to that back branch, where the helper goes.
+ */
+static const uint32_t nt351_idle_loop[][2] = {
+    { 0x7e200124, 0xffffffff },     /* mtmsr r17           disable */
+    { 0x80790000, 0xffffffff },     /* lwz   r3,0(r25)     DPC list */
+    { 0x7c03c800, 0xffffffff },     /* cmpw  r3,r25        empty */
+    { 0x41820000, 0xffff0003 },     /* beq   1f */
+    { 0x7f3fcb78, 0xffffffff },     /* mr    r31,r25 */
+    { 0x48000001, 0xfc000003 },     /* bl    KiProcessDpcList */
+    { 0x9ae00000, 0xffff0000 },     /* stb   r23,DispatchInterrupt */
+    { 0x83fd0000, 0xffff0000 },     /* 1: lwz r31,n(r29)   next thread */
+    { 0x2c1f0000, 0xffffffff },     /* cmpwi r31,0 */
+    { 0x41820000, 0xffff0003 },     /* beq   idle */
+    { 0x7e400124, 0xffffffff },     /* mtmsr r18           enable */
+    { 0x83dd0000, 0xffff0000 },     /* lwz   r30,n(r29)    this thread */
+    { 0x92fd0000, 0xffff0000 },     /* stw   r23,n(r29)    next thread */
+    { 0x93fd0000, 0xffff0000 },     /* stw   r31,n(r29)    this thread */
+    { 0x48000001, 0xfc000003 },     /* bl    SwapContext */
+    { 0x4bffffc4, 0xffffffff },     /* b     loop */
+    { 0x7e6903a6, 0xffffffff },     /* idle: mtctr r19     HalProcessorIdle */
+    { 0x7e82a378, 0xffffffff },     /* mr    r2,r20        its TOC */
+    { 0x4e800421, 0xffffffff },     /* bctrl */
+    { 0x4c00012c, 0xffffffff },     /* isync */
+    { 0x7e028378, 0xffffffff },     /* mr    r2,r16 */
+    { 0x4bffffac, 0xffffffff },     /* b     loop */
+};
+#define NT351_IDLE_NEXT 7
+
+/*
+ * Solaris 2.5.1 checks disp_nrunnable and calls idle_cpu, a blr. This
+ * loop and the next run from the branch target to the back branch, where
+ * the helper goes.
+ */
+static const uint32_t sol_idle_loop[][2] = {
+    { 0x819f0048, 0xffffffff },     /* lwz   r12,0x48(r31) disp_nrunnable */
+    { 0x2c0c0000, 0xffffffff },     /* cmpwi r12,0 */
+    { 0x4082fff4, 0xffffffff },     /* bne   swtch */
+    { 0x819e0000, 0xffffffff },     /* lwz   r12,0(r30)    idle_cpu */
+    { 0x7d8803a6, 0xffffffff },     /* mtlr  r12 */
+    { 0x4e800021, 0xffffffff },     /* blrl */
+    { 0x4bffffe8, 0xffffffff },     /* b     loop */
+};
+
+/*
+ * OS/2 Warp for PowerPC takes an AST if one is due, calls processor_idle,
+ * which does nothing without power management, and checks its next
+ * thread and the run queue counts of its processor set and processor.
+ */
+static const uint32_t os2_idle_loop[][2] = {
+    { 0x819f0858, 0xffffffff },     /* lwz   r12,0x858(r31) slot */
+    { 0x558b103a, 0xffffffff },     /* slwi  r11,r12,2 */
+    { 0x81800000, 0xffe00000 },     /* lwz   r12,n(rG)     &need_ast[0] */
+    { 0x7c0006ac, 0xffffffff },     /* eieio */
+    { 0x7d8c582e, 0xffffffff },     /* lwzx  r12,r12,r11 */
+    { 0x2c0c0000, 0xffffffff },     /* cmpwi r12,0 */
+    { 0x4182000c, 0xffffffff },     /* beq   1f */
+    { 0x48000001, 0xfc000003 },     /* bl    processor_disable_ints */
+    { 0x48000001, 0xfc000003 },     /* bl    ast_taken */
+    { 0x63e30000, 0xffffffff },     /* 1: ori r3,r31,0 */
+    { 0x48000001, 0xfc000003 },     /* bl    processor_idle */
+    { 0x7c0006ac, 0xffffffff },     /* eieio */
+    { 0x81800000, 0xffe0ffff },     /* lwz   r12,0(rN)     next thread */
+    { 0x2c0c0000, 0xffffffff },     /* cmpwi r12,0 */
+    { 0x40820024, 0xffffffff },     /* bne   out */
+    { 0x7c0006ac, 0xffffffff },     /* eieio */
+    { 0x81800000, 0xffe0ffff },     /* lwz   r12,0(rS)     set's count */
+    { 0x2c0c0000, 0xffffffff },     /* cmpwi r12,0 */
+    { 0x40820014, 0xffffffff },     /* bne   out */
+    { 0x7c0006ac, 0xffffffff },     /* eieio */
+    { 0x81800000, 0xffe0ffff },     /* lwz   r12,0(rP)     processor's */
+    { 0x2c0c0000, 0xffffffff },     /* cmpwi r12,0 */
+    { 0x4182ffa8, 0xffffffff },     /* beq   loop */
+};
+#define OS2_IDLE_GOT    2
+#define OS2_IDLE_NEXT   12
+#define OS2_IDLE_SET    16
+#define OS2_IDLE_PROC   20
+
+/* rA and the displacement of a D-form load */
+#define IDLE_RA(w)      extract32(w, 16, 5)
+#define IDLE_D(w)       sextract32(w, 0, 16)
+
+/* Check that the len words from start match loop, and return them in w */
+static bool idle_loop_match(DisasContext *ctx, CPUPPCState *env,
+                            MemOp mo_endian, target_ulong start,
+                            const uint32_t (*loop)[2], int len, uint32_t *w)
+{
+    int i;
+
+    /* Off RAM, translator_ldl_end() would record these words as code */
+    if (tb_page_addr0(ctx->base.tb) == -1 ||
+        !translator_is_same_page(&ctx->base, start) ||
+        !translator_is_same_page(&ctx->base, start + 4 * (len - 1))) {
+        return false;
+    }
+    for (i = 0; i < len; i++) {
+        w[i] = translator_ldl_end(env, &ctx->base, start + 4 * i, mo_endian);
+        if ((w[i] & loop[i][1]) != loop[i][0]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* After the mtmsr that enables interrupts, let helper_nt_idle() halt */
+static void gen_nt_idle(DisasContext *ctx, CPUPPCState *env, MemOp mo_endian)
+{
+    uint32_t w[ARRAY_SIZE(nt_idle_loop)];
+
+    if (idle_loop_match(ctx, env, mo_endian, ctx->cia, nt_idle_loop,
+                        ARRAY_SIZE(nt_idle_loop), w)) {
+        gen_helper_nt_idle(tcg_env, tcg_constant_tl(ctx->base.pc_next),
+                           tcg_constant_i32(IDLE_D(w[NT_IDLE_NEXT])));
+    }
+}
+
+/*
+ * At the back branch of the Solaris, OS/2 or NT 3.51 idle loop, let a
+ * helper halt
+ */
+static void gen_le_idle(DisasContext *ctx, CPUPPCState *env, uint32_t insn,
+                        MemOp mo_endian)
+{
+    const int sol_len = ARRAY_SIZE(sol_idle_loop);
+    const int os2_len = ARRAY_SIZE(os2_idle_loop);
+    const int nt351_len = ARRAY_SIZE(nt351_idle_loop);
+    uint32_t w[MAX_CONST(ARRAY_SIZE(os2_idle_loop),
+                         ARRAY_SIZE(nt351_idle_loop))];
+    target_ulong start;
+
+    if (insn == sol_idle_loop[sol_len - 1][0]) {
+        start = ctx->cia - 4 * (sol_len - 1);
+        if (idle_loop_match(ctx, env, mo_endian, start, sol_idle_loop,
+                            sol_len, w)) {
+            /* The helpers read the clock: end the TB with the branch */
+            translator_io_start(&ctx->base);
+            gen_helper_sol_idle(tcg_env, tcg_constant_tl(start),
+                                tcg_constant_i32(IDLE_RA(w[0])),
+                                tcg_constant_i32(IDLE_D(w[0])));
+        }
+    } else if (insn == os2_idle_loop[os2_len - 1][0]) {
+        start = ctx->cia - 4 * (os2_len - 1);
+        if (idle_loop_match(ctx, env, mo_endian, start, os2_idle_loop,
+                            os2_len, w)) {
+            translator_io_start(&ctx->base);
+            gen_helper_os2_idle(tcg_env, tcg_constant_tl(start),
+                tcg_constant_i32(IDLE_RA(w[0]) |
+                                 IDLE_RA(w[OS2_IDLE_GOT]) << 5 |
+                                 IDLE_RA(w[OS2_IDLE_NEXT]) << 10 |
+                                 IDLE_RA(w[OS2_IDLE_SET]) << 15 |
+                                 IDLE_RA(w[OS2_IDLE_PROC]) << 20),
+                tcg_constant_i32(extract32(w[0], 0, 16) |
+                                 extract32(w[OS2_IDLE_GOT], 0, 16) << 16));
+        }
+    } else if (insn == nt351_idle_loop[nt351_len - 1][0]) {
+        start = ctx->cia - 4 * (nt351_len - 1);
+        if (idle_loop_match(ctx, env, mo_endian, start, nt351_idle_loop,
+                            nt351_len, w)) {
+            translator_io_start(&ctx->base);
+            gen_helper_nt_idle(tcg_env, tcg_constant_tl(start),
+                               tcg_constant_i32(IDLE_D(w[NT351_IDLE_NEXT])));
+        }
+    }
+}
+#endif
 
 static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
 {
@@ -5075,6 +5482,20 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     ctx->cia = pc = ctx->base.pc_next;
     insn = translator_ldl_end(env, dcbase, pc, mo_endian);
     ctx->base.pc_next = pc += 4;
+
+    if (env->fetch_shadow > 0) {
+        gen_helper_fetch_shadow_step(tcg_env,
+                                     tcg_constant_i32(insn_refetches(insn)));
+        ctx->fetch_shadow = true;
+    }
+
+#if !defined(CONFIG_USER_ONLY)
+    if (ctx->os_idle && ctx->le_mode) {
+        gen_le_idle(ctx, env, insn, mo_endian);
+    } else if (ctx->os_idle) {
+        gen_aix_idle(ctx, env, insn, mo_endian);
+    }
+#endif
 
     if (!is_prefix_insn(ctx, insn)) {
         ctx->opcode = insn;
@@ -5095,6 +5516,16 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     }
     if (!ok) {
         gen_invalid(ctx);
+    }
+#if !defined(CONFIG_USER_ONLY)
+    if (ctx->os_idle && ctx->le_mode && insn == nt_idle_loop[0][0] &&
+        ctx->base.is_jmp == DISAS_EXIT_UPDATE) {
+        gen_nt_idle(ctx, env, mo_endian);
+    }
+#endif
+
+    if (ctx->fetch_shadow && ctx->base.is_jmp == DISAS_NEXT) {
+        ctx->base.is_jmp = DISAS_EXIT_UPDATE;
     }
 
     /* End the TB when crossing a page boundary. */

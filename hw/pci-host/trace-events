@@ -30,9 +30,18 @@ mv64361_region_enable(const char *op, int num) "Should %s region %d"
 mv64361_reg_read(uint64_t addr, uint32_t val) "0x%"PRIx64" -> 0x%x"
 mv64361_reg_write(uint64_t addr, uint64_t val) "0x%"PRIx64" <- 0x%"PRIx64
 
+# mpc105.c
+mpc105_config_write(uint32_t addr, uint32_t val, int len) "addr 0x%02x val 0x%08x len %d"
+mpc105_ram_bank(int bank, uint32_t start, uint32_t end, uint64_t offset) "bank %d 0x%08x-0x%08x from RAM offset 0x%" PRIx64
+
+# raven.c
+raven_mmcfg_read(uint64_t addr, uint32_t devfn_addr, unsigned size, uint64_t val) "addr 0x%" PRIx64 " -> devfn addr 0x%x size %u val 0x%" PRIx64
+raven_mmcfg_write(uint64_t addr, uint32_t devfn_addr, unsigned size, uint64_t val) "addr 0x%" PRIx64 " -> devfn addr 0x%x size %u val 0x%" PRIx64
+
 # sabre.c
 sabre_set_request(int irq_num) "request irq %d"
 sabre_clear_request(int irq_num) "clear request irq %d"
+sabre_ivec_taken(int irq_num) "irq %d taken, pending until cleared"
 sabre_config_write(uint64_t addr, uint64_t val) "addr 0x%"PRIx64" val 0x%"PRIx64
 sabre_config_read(uint64_t addr, uint64_t val) "addr 0x%"PRIx64" val 0x%"PRIx64
 sabre_pci_config_write(uint64_t addr, uint64_t val) "addr 0x%"PRIx64" val 0x%"PRIx64
@@ -74,9 +83,14 @@ dino_chip_write(uint64_t addr, uint32_t val) "addr 0x%"PRIx64" val 0x%08x"
 astro_chip_mem_valid(uint64_t addr, uint32_t val) "access to addr 0x%"PRIx64" is %d"
 astro_chip_read(uint64_t addr, int size, uint64_t val) "addr 0x%"PRIx64" size %d val 0x%"PRIx64
 astro_chip_write(uint64_t addr, int size, uint64_t val) "addr 0x%"PRIx64" size %d val 0x%"PRIx64
+astro_int_txn(uint64_t addr, uint64_t val) "PCI interrupt transaction to 0x%"PRIx64" data 0x%"PRIx64
 elroy_read(uint64_t addr, int size, uint64_t val) "addr 0x%"PRIx64" size %d val 0x%"PRIx64
 elroy_write(uint64_t addr, int size, uint64_t val) "addr 0x%"PRIx64" size %d val 0x%"PRIx64
 elroy_pci_config_data_read(uint64_t addr, int size, uint64_t val) "addr 0x%"PRIx64" size %d val 0x%"PRIx64
 elroy_pci_config_data_write(uint64_t addr, int size, uint64_t val) "addr 0x%"PRIx64" size %d val 0x%"PRIx64
 iosapic_reg_write(uint64_t reg_select, int size, uint64_t val) "reg_select 0x%"PRIx64" size %d val 0x%"PRIx64
 iosapic_reg_read(uint64_t reg_select, int size, uint64_t val) "reg_select 0x%"PRIx64" size %d val 0x%"PRIx64
+
+# hp-zx1-mio.c
+hp_zx1_mio_read(uint64_t addr, uint64_t value, unsigned size, bool ok) "addr=0x%04" PRIx64 " value=0x%016" PRIx64 " size=%u ok=%d"
+hp_zx1_mio_write(uint64_t addr, uint64_t value, unsigned size, bool ok) "addr=0x%04" PRIx64 " value=0x%016" PRIx64 " size=%u ok=%d"

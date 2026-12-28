@@ -571,6 +571,7 @@ struct MemoryRegion {
     bool rom_device;
     bool flush_coalesced_mmio;
     bool lockless_io;
+    bool io_in_tb;
     bool unmergeable;
     uint8_t dirty_log_mask;
     bool is_iommu;
@@ -2039,6 +2040,21 @@ void memory_region_clear_flush_coalesced(MemoryRegion *mr);
 void memory_region_enable_lockless_io(MemoryRegion *mr);
 
 /**
+ * memory_region_enable_io_in_tb: Let TCG access the region from anywhere in
+ * a translation block, without the BQL.
+ *
+ * TCG makes an I/O access the last instruction of a translation block: it
+ * leaves the block, and runs that instruction again in a block of its own.
+ * That is slow for a device that takes millions of accesses each second. It
+ * is not necessary for a region whose accesses never change the address space
+ * or the state of the CPU, other than by raising an interrupt. This implies
+ * memory_region_enable_lockless_io(). With icount, nothing changes.
+ *
+ * @mr: the memory region to be updated.
+ */
+void memory_region_enable_io_in_tb(MemoryRegion *mr);
+
+/**
  * memory_region_add_eventfd: Request an eventfd to be triggered when a word
  *                            is written to a location.
  *
@@ -2414,6 +2430,44 @@ MemTxResult memory_region_dispatch_write(MemoryRegion *mr,
  *        output.
  */
 void address_space_init(AddressSpace *as, MemoryRegion *root, const char *name);
+
+/**
+ * address_space_find_by_name: LEMU: find an address space by its name
+ *
+ * The first one called @name, as 'info mtree' lists them, else the
+ * first one called so but for case; NULL when there is none.
+ *
+ * @name: the name
+ */
+AddressSpace *address_space_find_by_name(const char *name);
+
+/**
+ * address_space_names: LEMU: the names of all address spaces
+ *
+ * Each name once, joined with ", ".  The caller frees the string.
+ */
+char *address_space_names(void);
+
+/**
+ * address_space_is_live: LEMU: whether @as is an address space still
+ *
+ * False once address_space_destroy() has begun on it: then @as must
+ * not be used any more.  The BQL is held.
+ *
+ * @as: an address space that was initialized
+ */
+bool address_space_is_live(AddressSpace *as);
+
+/**
+ * memory_region_is_unassigned: LEMU: whether nothing is mapped there
+ *
+ * True for the region that address_space_translate() gives where no
+ * RAM, ROM or device is, and for the I/O ports' own region, which takes
+ * the ports that no device has.
+ *
+ * @mr: the memory region
+ */
+bool memory_region_is_unassigned(MemoryRegion *mr);
 
 /**
  * address_space_destroy: destroy an address space

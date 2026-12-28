@@ -29,6 +29,7 @@
 #include "exec/translation-block.h"
 #include "exec/target_page.h"
 #include "exec/log.h"
+#include "trace.h"
 
 #define HELPER_H "helper.h"
 #include "exec/helper-info.c.inc"
@@ -91,6 +92,8 @@ typedef struct DisasContext {
     bool psw_b_next;
     bool is_pa20;
     bool insn_start_updated;
+    bool hpux_idle;
+    bool hpux_x11_pace;
 
     MemOp mo_align;
 } DisasContext;
@@ -1729,6 +1732,10 @@ static bool do_floadw(DisasContext *ctx, unsigned rt, unsigned rb,
 
     if (rt == 0) {
         gen_helper_loaded_fr0(tcg_env);
+#ifndef CONFIG_USER_ONLY
+        /* FPSR.T may have changed: TB_FLAG_FP_TRAP. */
+        ctx->base.is_jmp = DISAS_IAQ_N_STALE_EXIT;
+#endif
     }
 
     return nullify_end(ctx);
@@ -1758,6 +1765,9 @@ static bool trans_fldw(DisasContext *ctx, arg_ldst *a)
     if (ctx->tb_flags & TB_FLAG_FPU_DISABLED) {
         return gen_fmem_excp(ctx, a, MO_UL, PAGE_READ);
     }
+    if (ctx->tb_flags & TB_FLAG_FP_TRAP) {
+        return gen_excp_iir(ctx, EXCP_ASSIST);
+    }
     return do_floadw(ctx, a->t, a->b, a->x, a->scale ? 2 : 0,
                      a->disp, a->sp, a->m);
 }
@@ -1776,6 +1786,10 @@ static bool do_floadd(DisasContext *ctx, unsigned rt, unsigned rb,
 
     if (rt == 0) {
         gen_helper_loaded_fr0(tcg_env);
+#ifndef CONFIG_USER_ONLY
+        /* FPSR.T may have changed: TB_FLAG_FP_TRAP. */
+        ctx->base.is_jmp = DISAS_IAQ_N_STALE_EXIT;
+#endif
     }
 
     return nullify_end(ctx);
@@ -1785,6 +1799,9 @@ static bool trans_fldd(DisasContext *ctx, arg_ldst *a)
 {
     if (ctx->tb_flags & TB_FLAG_FPU_DISABLED) {
         return gen_fmem_excp(ctx, a, MO_UQ, PAGE_READ);
+    }
+    if (ctx->tb_flags & TB_FLAG_FP_TRAP) {
+        return gen_excp_iir(ctx, EXCP_ASSIST);
     }
     return do_floadd(ctx, a->t, a->b, a->x, a->scale ? 3 : 0,
                      a->disp, a->sp, a->m);
@@ -1818,6 +1835,9 @@ static bool trans_fstw(DisasContext *ctx, arg_ldst *a)
     if (ctx->tb_flags & TB_FLAG_FPU_DISABLED) {
         return gen_fmem_excp(ctx, a, MO_UL, PAGE_WRITE);
     }
+    if (ctx->tb_flags & TB_FLAG_FP_TRAP) {
+        return gen_excp_iir(ctx, EXCP_ASSIST);
+    }
     return do_fstorew(ctx, a->t, a->b, a->x, a->scale ? 2 : 0,
                       a->disp, a->sp, a->m);
 }
@@ -1847,6 +1867,16 @@ static bool do_fstored(DisasContext *ctx, unsigned rt, unsigned rb,
     }
 #endif
 
+#ifndef CONFIG_USER_ONLY
+    if (rt == 0) {
+        /* Storing the status register clears FPSR.T. */
+        gen_helper_stored_fr0(tcg_env);
+        if (ctx->tb_flags & TB_FLAG_FP_TRAP) {
+            ctx->base.is_jmp = DISAS_IAQ_N_STALE_EXIT;
+        }
+    }
+#endif
+
     return nullify_end(ctx);
 }
 
@@ -1854,6 +1884,10 @@ static bool trans_fstd(DisasContext *ctx, arg_ldst *a)
 {
     if (ctx->tb_flags & TB_FLAG_FPU_DISABLED) {
         return gen_fmem_excp(ctx, a, MO_UQ, PAGE_WRITE);
+    }
+    /* With a delayed trap pending, only a store of fr0 runs. */
+    if ((ctx->tb_flags & TB_FLAG_FP_TRAP) && a->t != 0) {
+        return gen_excp_iir(ctx, EXCP_ASSIST);
     }
     return do_fstored(ctx, a->t, a->b, a->x, a->scale ? 3 : 0,
                       a->disp, a->sp, a->m);
@@ -1880,7 +1914,7 @@ static bool do_fop_wed(DisasContext *ctx, unsigned rt, unsigned ra,
     TCGv_i64 src;
 
     fp_nullify_over(ctx);
-    src = load_frd(ra);
+    src = load_frd0(ra);
     dst = tcg_temp_new_i32();
 
     func(dst, tcg_env, src);
@@ -3785,6 +3819,17 @@ static bool trans_shrp_sar(DisasContext *ctx, arg_shrp_sar *a)
     return nullify_end(ctx);
 }
 
+/*
+ * PA 1.1 forms of the variable shift, extract and deposit: the CPU
+ * ignores bits 22-26.  See the comment in insns.decode.
+ */
+static bool trans_shrp_sar_pa11(DisasContext *ctx, arg_shrp_sar_pa11 *a)
+{
+    arg_shrp_sar b = { .r1 = a->r1, .r2 = a->r2, .c = a->c, .t = a->t };
+
+    return !ctx->is_pa20 && trans_shrp_sar(ctx, &b);
+}
+
 static bool trans_shrp_imm(DisasContext *ctx, arg_shrp_imm *a)
 {
     unsigned width, sa;
@@ -3865,6 +3910,15 @@ static bool trans_extr_sar(DisasContext *ctx, arg_extr_sar *a)
     /* Install the new nullification.  */
     ctx->null_cond = do_sed_cond(ctx, a->c, a->d, dest);
     return nullify_end(ctx);
+}
+
+static bool trans_extr_sar_pa11(DisasContext *ctx, arg_extr_sar_pa11 *a)
+{
+    arg_extr_sar b = {
+        .r = a->r, .t = a->t, .c = a->c, .se = a->se, .len = a->len
+    };
+
+    return !ctx->is_pa20 && trans_extr_sar(ctx, &b);
 }
 
 static bool trans_extr_imm(DisasContext *ctx, arg_extr_imm *a)
@@ -4026,6 +4080,24 @@ static bool trans_depi_sar(DisasContext *ctx, arg_depi_sar *a)
     }
     return do_dep_sar(ctx, a->t, a->c, a->d, a->nz, a->len,
                       tcg_constant_i64(a->i));
+}
+
+static bool trans_dep_sar_pa11(DisasContext *ctx, arg_dep_sar_pa11 *a)
+{
+    arg_dep_sar b = {
+        .t = a->t, .r = a->r, .c = a->c, .nz = a->nz, .len = a->len
+    };
+
+    return !ctx->is_pa20 && trans_dep_sar(ctx, &b);
+}
+
+static bool trans_depi_sar_pa11(DisasContext *ctx, arg_depi_sar_pa11 *a)
+{
+    arg_depi_sar b = {
+        .t = a->t, .i = a->i, .c = a->c, .nz = a->nz, .len = a->len
+    };
+
+    return !ctx->is_pa20 && trans_depi_sar(ctx, &b);
 }
 
 static bool trans_be(DisasContext *ctx, arg_be *a)
@@ -4277,7 +4349,7 @@ static bool trans_fnegabs_d(DisasContext *ctx, arg_fclass01 *a)
 static bool trans_fcnv_d_f(DisasContext *ctx, arg_fclass01 *a)
 {
     fp_nullify_over(ctx);
-    gen_helper_fcnv_d_s(tcg_env, load_frd(a->r), tcg_constant_i32(a->t),
+    gen_helper_fcnv_d_s(tcg_env, load_frd0(a->r), tcg_constant_i32(a->t),
                        tcg_constant_i32(ctx->insn));
     return nullify_end(ctx);
 }
@@ -4594,6 +4666,7 @@ static bool do_fmpyadd_s(DisasContext *ctx, arg_mpyadd *a, bool is_sub)
     int ta = fmpyadd_s_reg(a->ta);
     int rm2 = fmpyadd_s_reg(a->rm2);
     int rm1 = fmpyadd_s_reg(a->rm1);
+    TCGv_i32 x, y, u, v;
 
 #ifndef CONFIG_USER_ONLY
     /* A zero addend field in FMPYADD encodes FMPYCFXT on PA7300LC. */
@@ -4609,9 +4682,26 @@ static bool do_fmpyadd_s(DisasContext *ctx, arg_mpyadd *a, bool is_sub)
 #endif
     nullify_over(ctx);
 
-    do_fop_weww(ctx, tm, rm1, rm2, gen_helper_fmpy_s);
-    do_fop_weww(ctx, ta, ta, ra,
-                is_sub ? gen_helper_fsub_s : gen_helper_fadd_s);
+    /*
+     * The multiply and the add or subtract run in parallel: both read their
+     * operands before either one writes its result. The target of the
+     * multiply can be the operand RA of the add, which then sees the old
+     * value (a software pipelined loop does that).
+     */
+    x = load_frw0_i32(rm1);
+    y = load_frw0_i32(rm2);
+    u = load_frw0_i32(ta);
+    v = load_frw0_i32(ra);
+
+    gen_helper_fmpy_s(x, tcg_env, x, y);
+    if (is_sub) {
+        gen_helper_fsub_s(u, tcg_env, u, v);
+    } else {
+        gen_helper_fadd_s(u, tcg_env, u, v);
+    }
+
+    save_frw_i32(tm, x);
+    save_frw_i32(ta, u);
 
     return nullify_end(ctx);
 }
@@ -4628,6 +4718,8 @@ static bool trans_fmpysub_f(DisasContext *ctx, arg_mpyadd *a)
 
 static bool do_fmpyadd_d(DisasContext *ctx, arg_mpyadd *a, bool is_sub)
 {
+    TCGv_i64 x, y, u, v;
+
 #ifndef CONFIG_USER_ONLY
     if (!ctx->is_pa20 && (is_sub || a->ra != 0)) {
         fp_nullify_over(ctx);
@@ -4641,9 +4733,21 @@ static bool do_fmpyadd_d(DisasContext *ctx, arg_mpyadd *a, bool is_sub)
 #endif
     nullify_over(ctx);
 
-    do_fop_dedd(ctx, a->tm, a->rm1, a->rm2, gen_helper_fmpy_d);
-    do_fop_dedd(ctx, a->ta, a->ta, a->ra,
-                is_sub ? gen_helper_fsub_d : gen_helper_fadd_d);
+    /* Both operations read their operands before either one writes. */
+    x = load_frd0(a->rm1);
+    y = load_frd0(a->rm2);
+    u = load_frd0(a->ta);
+    v = load_frd0(a->ra);
+
+    gen_helper_fmpy_d(x, tcg_env, x, y);
+    if (is_sub) {
+        gen_helper_fsub_d(u, tcg_env, u, v);
+    } else {
+        gen_helper_fadd_d(u, tcg_env, u, v);
+    }
+
+    save_frd(a->tm, x);
+    save_frd(a->ta, u);
 
     return nullify_end(ctx);
 }
@@ -4803,6 +4907,15 @@ static void hppa_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
 
     ctx->zero = tcg_constant_i64(0);
 
+#ifndef CONFIG_USER_ONLY
+    ctx->hpux_idle = env_archcpu(cpu_env(cs))->hpux_idle
+                     && ctx->privilege == PRIV_KERNEL
+                     && !(tb_cflags(ctx->base.tb) & CF_SINGLE_STEP);
+    ctx->hpux_x11_pace = env_archcpu(cpu_env(cs))->hpux_x11_pace
+                         && ctx->privilege == PRIV_USER
+                         && !(tb_cflags(ctx->base.tb) & CF_SINGLE_STEP);
+#endif
+
     /* Bound the number of instructions by those left on the page.  */
     bound = -(ctx->base.pc_first | TARGET_PAGE_MASK) / 4;
     ctx->base.max_insns = MIN(ctx->base.max_insns, bound);
@@ -4845,6 +4958,620 @@ static void hppa_tr_insn_start(DisasContextBase *dcbase, CPUState *cs)
     ctx->insn_start_updated = false;
 }
 
+#ifndef CONFIG_USER_ONLY
+/*
+ * The idle loop of the HP-UX 10.20 kernel (B2352B, built 9 June 1996) spins
+ * on a handful of flags and queue lengths, see hpux_idle.c. These are its
+ * words, as offsets from the first one, which is where the loop checks the
+ * run queue of this processor: that check, the exits to the code that looks
+ * for work, and the tail of the loop with its checks of the flags. Nothing is
+ * masked: a kernel built differently keeps spinning.
+ */
+typedef struct {
+    int16_t off;
+    uint32_t insn;
+} HpuxInsnWord;
+
+static const HpuxInsnWord hpux_idle_loop[] = {
+    /* the run queue counts */
+    { 0x000, 0x49750010 },      /* ldw   8(r11),r21           queue length */
+    { 0x004, 0x49700018 },      /* ldw   c(r11),r16 */
+    { 0x008, 0x0a150618 },      /* add   r21,r16,r24 */
+    { 0x00c, 0x6bd83f39 },      /* stw   r24,-64(sp) */
+    { 0x010, 0x49770a30 },      /* ldw   518(r11),r23         other count */
+    { 0x014, 0x49790a38 },      /* ldw   51c(r11),r25 */
+    { 0x018, 0x0b370614 },      /* add   r23,r25,r20 */
+    { 0x01c, 0x6bd43e99 },      /* stw   r20,-b4(sp) */
+    { 0x020, 0x8b148120 },      /* cmpb,>>= r20,r24,done */
+    { 0x024, 0x6bd43f41 },      /* stw   r20,-60(sp) */
+    { 0x0b8, 0x4bd33e99 },      /* ldw   -b4(sp),r19 */
+    { 0x0bc, 0x8e60815a },      /* cmpib,>>=,n 0,r19,tail */
+    /* the tail: tick count, stop flag, work flag, back to the top */
+    { 0x170, 0x2b6cbfff },      /* addil L%-66800,dp,r1 */
+    { 0x174, 0x48330f60 },      /* ldw   7b0(r1),r19          lbolt */
+    { 0x178, 0x68730270 },      /* stw   r19,138(r3) */
+    { 0x17c, 0x2b7fdfff },      /* addil L%-1800,dp,r1 */
+    { 0x180, 0x483600d0 },      /* ldw   68(r1),r22           stop flag */
+    { 0x184, 0x86c021c2 },      /* cmpib,=,n 0,r22,... */
+    { 0x26c, 0x48610138 },      /* ldw   9c(r3),r1            work flag */
+    { 0x270, 0x84202012 },      /* cmpib,=,n 0,r1,... */
+    { 0x274, 0x487a0138 },      /* ldw   9c(r3),r26 */
+    { 0x278, 0xe84009a0 },      /* b,l   ...,rp */
+    { 0x27c, 0x37d93ef9 },      /* ldo   -84(sp),r25 */
+    { 0x280, 0x2b7fdfff },      /* addil L%-1800,dp,r1 */
+    { 0x284, 0x483c0b30 },      /* ldw   598(r1),ret0         owner */
+    { 0x288, 0x938037ff },      /* cmpiclr,<> -1,ret0,r0 */
+    { 0x28c, 0x68240b30 },      /* stw   r4,598(r1) */
+    { 0x290, 0x2b7fdfff },      /* addil L%-1800,dp,r1 */
+    { 0x294, 0x483c0b28 },      /* ldw   594(r1),ret0         run again */
+    { 0x298, 0x8f8038e7 },      /* cmpib,<>,n 0,ret0,top */
+    { 0x29c, 0x6bc93ee1 },      /* stw   r9,-90(sp) */
+    { 0x2a0, 0x2b7fdfff },      /* addil L%-1800,dp,r1 */
+    { 0x2a4, 0x48350b30 },      /* ldw   598(r1),r21 */
+    { 0x2a8, 0x8aa438c7 },      /* cmpb,<>,n r4,r21,top */
+    { 0x2ac, 0x6bc93ee1 },      /* stw   r9,-90(sp) */
+};
+
+/*
+ * The idle loop of the HP-UX 9.05 kernel (A.09.05, B2352A) is the second half
+ * of loop_till_process_found_to_run(): with interrupts on it adds up the
+ * four run queue counts of the one struct in r4 to r7 (mpproc_info), calls
+ * check_watchdog() (which looks at EIRR bit 28) and starts again. These are
+ * its words from the sum to the branch back, with the call and its delay
+ * slot before them. Nothing is masked: a kernel built differently keeps
+ * spinning.
+ */
+static const HpuxInsnWord hpux9_idle_loop[] = {
+    { -0x08, 0xe8400108 },      /* b,l   check_watchdog,rp */
+    { -0x04, 0x08000240 },      /* nop */
+    { 0x00, 0x489f0218 },       /* ldw   10c(r4),r31          im_numproc */
+    { 0x04, 0x48b80220 },       /* ldw   110(r5),r24          tr_numproc */
+    { 0x08, 0x0b1f061a },       /* add   r31,r24,r26 */
+    { 0x0c, 0x48d30228 },       /* ldw   114(r6),r19          pe_numproc */
+    { 0x10, 0x0a7a0615 },       /* add   r26,r19,r21 */
+    { 0x14, 0x48fc0230 },       /* ldw   118(r7),ret0         id_numproc */
+    { 0x18, 0x0b950602 },       /* add   r21,ret0,rp */
+    { 0x1c, 0x84403fad },       /* cmpib,= 0,rp,again */
+    { 0x20, 0x08000240 },       /* nop */
+};
+#define HPUX9_RUNQ_COUNTS           0x10c
+
+/*
+ * The same loop in the 9.05 kernel that is built with the patches of the
+ * July 1997 bundle (XSW700GR0905): mpproc_info has grown, so the run queue
+ * counts are at 0x194 to 0x1a0. The rest of the loop and check_watchdog()
+ * are the same.
+ */
+static const HpuxInsnWord hpux9_idle_loop_patched[] = {
+    { -0x08, 0xe8400108 },      /* b,l   check_watchdog,rp */
+    { -0x04, 0x08000240 },      /* nop */
+    { 0x00, 0x489f0328 },       /* ldw   194(r4),r31          im_numproc */
+    { 0x04, 0x48b80330 },       /* ldw   198(r5),r24          tr_numproc */
+    { 0x08, 0x0b1f061a },       /* add   r31,r24,r26 */
+    { 0x0c, 0x48d30338 },       /* ldw   19c(r6),r19          pe_numproc */
+    { 0x10, 0x0a7a0615 },       /* add   r26,r19,r21 */
+    { 0x14, 0x48fc0340 },       /* ldw   1a0(r7),ret0         id_numproc */
+    { 0x18, 0x0b950602 },       /* add   r21,ret0,rp */
+    { 0x1c, 0x84403fad },       /* cmpib,= 0,rp,again */
+    { 0x20, 0x08000240 },       /* nop */
+};
+#define HPUX9_RUNQ_COUNTS_PATCHED   0x194
+
+/*
+ * The idle loop of the HP-UX 11.11 kernel (pset_idle_loop() in the kernel of
+ * LEMU's 11i v1 kit: B.11.11 with the scheduler patches PHKL_30033 and
+ * PHKL_30037 of December 2003): where r4 and r5 are set at its start, its
+ * top, which is where helper_hpux11_idle() looks (each round starts there),
+ * and its loads of the globals that the helper reads too. Nothing is masked:
+ * a kernel built or linked differently keeps spinning.
+ */
+static const HpuxInsnWord hpux11_idle_loop[] = {
+    { -0x38, 0x030008a4 },      /* mfctl tr0,r4               per-processor */
+    { -0x30, 0x34850ce8 },      /* ldo   674(r4),r5           run queue */
+    { 0x000, 0x48f914d8 },      /* ldw   a6c(r7),r25          processor set */
+    { 0x004, 0x4b350048 },      /* ldw   24(r25),r21          its RT queue */
+    { 0x008, 0x4ab60040 },      /* ldw   20(r21),r22 */
+    { 0x00c, 0x8816207a },      /* cmpb,<>,n r22,r0,found */
+    { 0x010, 0x48fc1550 },      /* ldw   aa8(r7),ret0         request */
+    { 0x014, 0x881c206a },      /* cmpb,<>,n ret0,r0,found */
+    { 0x018, 0x48e114e0 },      /* ldw   a70(r7),r1           in the set */
+    { 0x01c, 0x800136e0 },      /* cmpb,= r1,r0,... */
+    { 0x020, 0x08000240 },      /* nop */
+    { 0x024, 0x2b7a1000 },      /* addil L%34800,dp,r1 */
+    { 0x028, 0x483106d8 },      /* ldw   36c(r1),r17          kernel daemons */
+    { 0x02c, 0x4a380040 },      /* ldw   20(r17),r24 */
+    { 0x030, 0x931f2000 },      /* cmpiclr,= 0,r24,r31 */
+    { 0x034, 0x341f0002 },      /* ldi   1,r31 */
+    { 0x038, 0x88182012 },      /* cmpb,<>,n r24,r0,... */
+    { 0x03c, 0x48e21558 },      /* ldw   aac(r7),rp           request */
+    { 0x040, 0x905f2000 },      /* cmpiclr,= 0,rp,r31 */
+    { 0x044, 0x341f0002 },      /* ldi   1,r31 */
+    { 0x048, 0x83e02050 },      /* cmpb,= r0,r31,... */
+    { 0x04c, 0x08000240 },      /* nop */
+    { 0x0bc, 0x2b7edfff },      /* addil L%-3800,dp,r1 */
+    { 0x0c0, 0x48370250 },      /* ldw   128(r1),r23          mpproc_info */
+    { 0x128, 0x48b10010 },      /* ldw   8(r5),r17            run queue counts */
+    { 0x12c, 0x48b00020 },      /* ldw   10(r5),r16 */
+    { 0x130, 0x0a110a15 },      /* add,l r17,r16,r21 */
+    { 0x134, 0x48b60018 },      /* ldw   c(r5),r22 */
+    { 0x138, 0x48bc0028 },      /* ldw   14(r5),ret0 */
+    { 0x13c, 0x0b960a0d },      /* add,l r22,ret0,r13 */
+    { 0x140, 0x81b5a0ca },      /* cmpb,<<=,n r21,r13,... */
+    { 0x350, 0x2b7fcfff },      /* addil L%-2000,dp,r1 */
+    { 0x354, 0x483a0300 },      /* ldw   180(r1),r26          no_other_runqs */
+    { 0x390, 0x2b7edfff },      /* addil L%-3800,dp,r1 */
+    { 0x394, 0x483a0258 },      /* ldw   12c(r1),r26          nmpinfo */
+    { 0x44c, 0x2b7fcfff },      /* addil L%-2000,dp,r1 */
+    { 0x450, 0x483c0318 },      /* ldw   18c(r1),ret0         run_as_up */
+};
+
+/*
+ * The idle loop of the HP-UX 11.00 kernel (idle() in the kernel of LEMU's
+ * 11.00 kit: B.11.00 with the Quality Pack of March 2004): the top of a
+ * round, which is where helper_hpux1100_idle() looks (each round starts
+ * there), where r4 and r7 are set at the start of idle(), the stop request
+ * that -d8(sp) points to, and the loads of the words that the helper reads
+ * too. Nothing is masked: a kernel built or linked differently keeps
+ * spinning.
+ */
+static const HpuxInsnWord hpux1100_idle_loop[] = {
+    { 0x000, 0x4bd13ef1 },      /* ldw   -88(sp),r17          per-processor */
+    { -0x158, 0x030008a6 },     /* mfctl tr0,r6 */
+    { -0x150, 0x48c40058 },     /* ldw   2c(r6),r4            its number */
+    { -0x14c, 0x48c80218 },     /* ldw   10c(r6),r8           its thread */
+    { -0x090, 0x34c70cb8 },     /* ldo   65c(r6),r7           run queue */
+    { 0x01c, 0x88043178 },      /* cmpb,<> r4,r0,...          not the first */
+    { 0x024, 0x4bd93e51 },      /* ldw   -d8(sp),r25 */
+    { 0x028, 0x0b310a1d },      /* add,l r17,r25,ret1 */
+    { 0x030, 0x4bb30000 },      /* ldw   0(ret1),r19          stop request */
+    { 0x034, 0x92603004 },      /* cmpiclr,<> 2,r19,r0 */
+    { 0x040, 0x2b750000 },      /* addil L%2a000,dp,r1 */
+    { 0x044, 0x483f0580 },      /* ldw   2c0(r1),r31          rtsched_info */
+    { 0x050, 0x48fa0018 },      /* ldw   c(r7),r26            queue counts */
+    { 0x058, 0x48fd0028 },      /* ldw   14(r7),ret1 */
+    { 0x068, 0x48f60010 },      /* ldw   8(r7),r22 */
+    { 0x070, 0x48fc0020 },      /* ldw   10(r7),ret0 */
+    { 0x098, 0x2b7fcfff },      /* addil L%-2000,dp,r1 */
+    { 0x09c, 0x483209f0 },      /* ldw   4f8(r1),r18          in reboot */
+    { 0x0a8, 0x4a3201b0 },      /* ldw   d8(r17),r18          a call */
+    { 0x0b4, 0x4b7724f1 },      /* ldw   -d88(dp),r23 */
+    { 0x0c0, 0x2b7fcfff },      /* addil L%-2000,dp,r1 */
+    { 0x0c4, 0x483101e8 },      /* ldw   f4(r1),r17           owner */
+    { 0x0c8, 0x863f33c0 },      /* cmpib,= -1,r17,... */
+    { 0x0d0, 0x2b7fcfff },      /* addil L%-2000,dp,r1 */
+    { 0x0d4, 0x483801b0 },      /* ldw   d8(r1),r24           no_other_runqs */
+    { 0x0dc, 0x88183e3f },      /* cmpb,<>,n r24,r0,top */
+    { 0x0e4, 0x2b7fcfff },      /* addil L%-2000,dp,r1 */
+    { 0x0e8, 0x482101e8 },      /* ldw   f4(r1),r1 */
+    { 0x0f0, 0x88813e17 },      /* cmpb,<>,n r1,r4,top */
+    { 0x0fc, 0x2b7fcfff },      /* addil L%-2000,dp,r1 */
+    { 0x100, 0x483f0728 },      /* ldw   394(r1),r31          runningprocs */
+    { 0x114, 0x2b7fcfff },      /* addil L%-2000,dp,r1 */
+    { 0x118, 0x48210718 },      /* ldw   38c(r1),r1           mpproc_info */
+    { 0x124, 0x22e10000 },      /* ldil  L%2000,r23 */
+    { 0x128, 0x36f71480 },      /* ldo   a40(r23),r23         its stride */
+    { 0x148, 0x81403d67 },      /* cmpb,=,n r0,r10,top */
+    { 0x1fc, 0x4bdc3e29 },      /* ldw   -ec(sp),ret0         another one */
+    { 0x200, 0x0b1c0a0c },      /* add,l ret0,r24,r12 */
+    { 0x204, 0x358b0cb8 },      /* ldo   65c(r12),r11 */
+    { 0x208, 0x49610010 },      /* ldw   8(r11),r1 */
+    { 0x8d0, 0x20c10000 },      /* ldil  L%2000,r6 */
+    { 0x8d4, 0x34c213f0 },      /* ldo   9f8(r6),rp */
+    { 0x8dc, 0x6bc23e51 },      /* stw   rp,-d8(sp) */
+    { 0x8e0, 0x2b7fcfff },      /* addil L%-2000,dp,r1 */
+    { 0x8e4, 0x483501d8 },      /* ldw   ec(r1),r21           run_as_up */
+};
+
+/*
+ * The idle loops of the 64-bit HP-UX kernels on PA-RISC 2.0, at the top of a
+ * round: idle() of 11.11 (December 2006 MCOE with the Support Plus patches of
+ * December 2009), 11.23 (June 2008 MCOE with Support Pack 1012) and 11.31
+ * (May 2020 DC-OE). Each round of these passes here once, see
+ * helper_hpux64_idle(). The words are the round's first ones and some of its
+ * tests, as offsets from the first one. Nothing is masked.
+ */
+static const HpuxInsnWord hpux64_idle_1111[] = {
+    { 0x000, 0x8005200a },      /* cmpb,=,n r5,r0,...         top */
+    { -0x014, 0x2b7edfff },     /* addil L%-3800,dp,r1 */
+    { -0x010, 0x73d03ce1 },     /* std   r16,-190(sp) */
+    { -0x00c, 0x342c0000 },     /* ldo   0(r1),r12 */
+    { -0x008, 0x34cd64d0 },     /* ldo   3268(r6),r13         idle state */
+    { 0x004, 0x498f09e0 },      /* ldw   4f0(r12),r15 */
+    { 0x008, 0x89e02c02 },      /* cmpb,<>,n r0,r15,... */
+    { 0x00c, 0x49b70000 },      /* ldw   0(r13),r23 */
+    { 0x010, 0x92e03002 },      /* cmpiclr,<> 1,r23,r0 */
+    { 0x014, 0xe8000cea },      /* b,l,n ...,r0               a full round */
+    { 0x018, 0xe8000c32 },      /* b,l,n ...,r0               a short one */
+};
+
+/*
+ * A round of 11.23 starts at -0x10, but it gets there in the middle of a TB
+ * (after the delay slot of a branch that is not taken): the hook is at the
+ * first insn after the test of r9, where every round starts a TB.
+ */
+static const HpuxInsnWord hpux64_idle_1123[] = {
+    { 0x000, 0x34153fff },      /* ldi   -1,r21               hook */
+    { -0x010, 0x48741a20 },     /* ldw   d10(r3),r20          top */
+    { -0x00c, 0x487a1a30 },     /* ldw   d18(r3),r26 */
+    { -0x008, 0x0b540a17 },     /* add,l r20,r26,r23 */
+    { -0x004, 0x81205a0a },     /* cmpb,<,n r0,r9,... */
+    { 0x004, 0x6bd53b19 },      /* stw   r21,-274(sp) */
+    { 0x008, 0x50773090 },      /* ldd   1848(r3),r23 */
+    { 0x014, 0x486131c0 },      /* ldw   18e0(r3),r1 */
+    { 0x020, 0x48f80a48 },      /* ldw   524(r7),r24 */
+    { 0x120, 0x34c60002 },      /* ldo   1(r6),r6             rounds */
+    { 0x178, 0x80187ce5 },      /* cmpb,<= r24,r0,top */
+    { 0x17c, 0x340d3fff },      /* ldi   -1,r13 */
+};
+
+static const HpuxInsnWord hpux64_idle_1131[] = {
+    { 0x000, 0x50740050 },      /* ldd   28(r3),r20           top */
+    { 0x004, 0x9e802286 },      /* cmpb,*=,n r0,r20,... */
+    { 0x008, 0x48751270 },      /* ldw   938(r3),r21 */
+    { 0x00c, 0xc7d542de },      /* bb,<,n r21,1e,... */
+    { 0x010, 0x48760068 },      /* ldw   34(r3),r22 */
+    { 0x014, 0x8ec22316 },      /* cmpib,<>,n 1,r22,... */
+    { 0x0c8, 0x35ef0002 },      /* ldo   1(r15),r15           rounds */
+    { 0x0e0, 0x020008b7 },      /* mfctl itmr,r23 */
+    { 0x0e4, 0x80802578 },      /* cmpb,= r0,r4,... */
+    { 0x100, 0x9ee29df7 },      /* cmpb,*<<,n rp,r23,top */
+    { 0x104, 0x37dd3fa1 },      /* ldo   -30(sp),ret1 */
+    { 0x108, 0x34070002 },      /* ldi   1,r7 */
+};
+
+/*
+ * At the first insn of a TB: if it starts the idle loop's check of the run
+ * queue, let the helper for HP-UX @version (9: 9.05, 10: 10.20, 1100: 11.00,
+ * 11: 11.11, 64: the 64-bit 11.11, 11.23 and 11.31) halt the vCPU before the
+ * loop runs it. When the vCPU wakes up,
+ * the insn queue says to run it again. For 9.05, @runq is where the four run
+ * queue counts start in mpproc_info.
+ */
+static void gen_hpux_idle(DisasContext *ctx, CPUHPPAState *env,
+                          const HpuxInsnWord *words, int n, int version,
+                          uint32_t runq)
+{
+    vaddr pc = ctx->base.pc_next;
+
+    if (tb_page_addr0(ctx->base.tb) == -1) {
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        vaddr addr = pc + words[i].off;
+
+        if (!translator_is_same_page(&ctx->base, addr) ||
+            translator_ldl_end(env, &ctx->base, addr, mo_endian(ctx))
+            != words[i].insn) {
+            return;
+        }
+    }
+
+    trace_hppa_hpux_match("idle loop", pc);
+    install_iaq_entries(ctx, &ctx->iaq_f, &ctx->iaq_b);
+    nullify_save(ctx);
+    switch (version) {
+    case 9:
+        gen_helper_hpux9_idle(tcg_env, tcg_constant_i32(runq));
+        break;
+    case 10:
+        gen_helper_hpux_idle(tcg_env);
+        break;
+    case 11:
+        gen_helper_hpux11_idle(tcg_env);
+        break;
+    case 1100:
+        gen_helper_hpux1100_idle(tcg_env);
+        break;
+    case 64:
+        gen_helper_hpux64_idle(tcg_env);
+        break;
+    default:
+        g_assert_not_reached();
+    }
+}
+
+/*
+ * The X server of HP-UX 10.20 (X11R6, built 12 September 1999) calibrates
+ * the interval timer in calibrate_cr16(). Six times it reads the time of day,
+ * counts a variable in memory up to 200000, reads the time of day again and
+ * adds up the elapsed time in whole milliseconds. In the end it divides the
+ * timer ticks by that sum. A 160 MHz PA-7300LC needs about 6 ms for the
+ * count. Emulated at full speed it needs less than 1 ms, so every round
+ * counts as 0 ms, the division traps, and the server dies with SIGFPE each
+ * time VUE starts it. These are the words from the store that clears the
+ * counter to the end of the counting loop, as offsets from the first one.
+ * Nothing is masked: another build of the server is left alone.
+ */
+static const HpuxInsnWord hpux_x11_calibrate[] = {
+    { 0x00, 0x6bc03f99 },       /* stw   r0,-34(sp)           count = 0 */
+    { 0x04, 0x4bd73f99 },       /* ldw   -34(sp),r23 */
+    { 0x08, 0x88f74030 },       /* cmpb,>>= r23,r7,done */
+    { 0x0c, 0x08000240 },       /* nop */
+    { 0x10, 0x4bdf3f99 },       /* ldw   -34(sp),r31 */
+    { 0x14, 0x37f80002 },       /* ldo   1(r31),r24 */
+    { 0x18, 0x6bd83f99 },       /* stw   r24,-34(sp)          count++ */
+    { 0x1c, 0x4bca3f99 },       /* ldw   -34(sp),r10 */
+    { 0x20, 0x80ea5fdf },       /* cmpb,<,n r10,r7,loop */
+};
+
+/*
+ * The X server of HP-UX 9.05 (X11R5, built in 1995) does the same count in
+ * a loop of two insns that keeps the counter in r31, with the bound 200000
+ * in r7.
+ */
+static const HpuxInsnWord hpux9_x11_calibrate[] = {
+    { 0x00, 0x0800025f },       /* copy  r0,r31               count = 0 */
+    { 0x04, 0x37ff0002 },       /* ldo   1(r31),r31           count++ */
+    { 0x08, 0x8be77ff7 },       /* cmpb,>,n r7,r31,loop */
+    { 0x0c, 0x37ff0002 },       /* ldo   1(r31),r31 */
+};
+
+/*
+ * The X server that patch PHSS_8883 (DLD X server, November 1996) puts on
+ * HP-UX 9.05 counts like the one of 10.20, in memory at -34(sp), but the
+ * compiler gave it other registers: the bound 200000 is in r6 and the loop
+ * has a different shape. The first word is the same as in the 10.20 server.
+ * The X server of 9.07 (X11-SERV A.B9.07.1P, October 1996, which the C
+ * SoftBench CD installs) has the same loop.
+ */
+static const HpuxInsnWord hpux9_x11_calibrate_dld[] = {
+    { 0x00, 0x6bc03f99 },       /* stw   r0,-34(sp)           count = 0 */
+    { 0x04, 0x4bc93f99 },       /* ldw   -34(sp),r9 */
+    { 0x08, 0x88c9402a },       /* cmpb,>=,n r9,r6,done */
+    { 0x0c, 0x4bdc3f99 },       /* ldw   -34(sp),ret0 */
+    { 0x10, 0x37810002 },       /* ldo   1(ret0),r1 */
+    { 0x14, 0x6bc13f99 },       /* stw   r1,-34(sp)           count++ */
+    { 0x18, 0x4bd63f99 },       /* ldw   -34(sp),r22 */
+    { 0x1c, 0x80d65fdf },       /* cmpb,<,n r22,r6,loop */
+};
+
+/*
+ * The X servers of HP-UX 11.00 count up to 200000 in r7 the same way, but
+ * the compiler puts the address of the counter in a register before each
+ * access. The counter is at -34(sp) in the server of patches PHSS_26608 and
+ * PHSS_26620 (built 18 October 2002) and at -54(sp) in the one of PHSS_20141
+ * (built 13 September 1999). The words start where gettimeofday() returns,
+ * one insn before the store that clears the counter.
+ */
+static const HpuxInsnWord hpux11_x11_calibrate[] = {
+    { 0x00, 0x37dc3f99 },       /* ldo   -34(sp),ret0 */
+    { 0x04, 0x0f8012a0 },       /* stw   r0,0(ret0)           count = 0 */
+    { 0x08, 0x37d63f99 },       /* ldo   -34(sp),r22 */
+    { 0x0c, 0x0ec010b4 },       /* ldw   0(r22),r20 */
+    { 0x10, 0x88f44042 },       /* cmpb,>=,n r20,r7,done */
+    { 0x14, 0x37d33f99 },       /* ldo   -34(sp),r19 */
+    { 0x18, 0x0e6010ba },       /* ldw   0(r19),r26 */
+    { 0x1c, 0x374a0002 },       /* ldo   1(r26),r10 */
+    { 0x20, 0x37df3f99 },       /* ldo   -34(sp),r31 */
+    { 0x24, 0x0fea12a0 },       /* stw   r10,0(r31)           count++ */
+    { 0x28, 0x37dd3f99 },       /* ldo   -34(sp),ret1 */
+    { 0x2c, 0x0fa010b9 },       /* ldw   0(ret1),r25 */
+    { 0x30, 0x80f95fc7 },       /* cmpb,<,n r25,r7,loop */
+};
+
+static const HpuxInsnWord hpux11_x11_calibrate_1999[] = {
+    { 0x00, 0x37dc3f59 },       /* ldo   -54(sp),ret0 */
+    { 0x04, 0x0f8012a0 },       /* stw   r0,0(ret0)           count = 0 */
+    { 0x08, 0x37d63f59 },       /* ldo   -54(sp),r22 */
+    { 0x0c, 0x0ec010b4 },       /* ldw   0(r22),r20 */
+    { 0x10, 0x88f44042 },       /* cmpb,>=,n r20,r7,done */
+    { 0x14, 0x37d33f59 },       /* ldo   -54(sp),r19 */
+    { 0x18, 0x0e6010ba },       /* ldw   0(r19),r26 */
+    { 0x1c, 0x374a0002 },       /* ldo   1(r26),r10 */
+    { 0x20, 0x37df3f59 },       /* ldo   -54(sp),r31 */
+    { 0x24, 0x0fea12a0 },       /* stw   r10,0(r31)           count++ */
+    { 0x28, 0x37dd3f59 },       /* ldo   -54(sp),ret1 */
+    { 0x2c, 0x0fa010b9 },       /* ldw   0(ret1),r25 */
+    { 0x30, 0x80f95fc7 },       /* cmpb,<,n r25,r7,loop */
+};
+
+/*
+ * At the first insn of a TB: if it starts that counting, let
+ * helper_hpux_x11_pace() make the round last long enough to count.
+ * Returns true if the words matched.
+ */
+static bool gen_hpux_x11_pace(DisasContext *ctx, CPUHPPAState *env,
+                              const HpuxInsnWord *words, int n)
+{
+    vaddr pc = ctx->base.pc_next;
+
+    for (int i = 0; i < n; i++) {
+        vaddr addr = pc + words[i].off;
+
+        if (!translator_is_same_page(&ctx->base, addr) ||
+            translator_ldl_end(env, &ctx->base, addr, mo_endian(ctx))
+            != words[i].insn) {
+            return false;
+        }
+    }
+
+    trace_hppa_hpux_match("x11 calibration", pc);
+    gen_helper_hpux_x11_pace(tcg_env);
+    return true;
+}
+
+/*
+ * The only two places where the HP-UX 10.20 scheduler hands a thread to a
+ * processor: it adds one to the length of one of the two run queues of the
+ * processor structure at r24 - 0x518. An idle processor gets no interrupt,
+ * so helper_hpux_bell() wakes its vCPU after each of these stores. Each word
+ * is given as the offset from the store, which is the third one.
+ */
+static const HpuxInsnWord hpux_bell_stores[2][9] = {
+    {
+        { -8, 0x4b1a0010 },     /* ldw   8(r24),r26 */
+        { -4, 0x375d0002 },     /* ldo   1(r26),ret1 */
+        { 0, 0x0f1d1290 },      /* stw   ret1,8(r24) */
+        { 4, 0x489301d0 },      /* ldw   e8(r4),r19 */
+        { 8, 0x86603caf },      /* cmpib,=,n 0,r19,... */
+        { 12, 0x2b61cfff },     /* addil L%-3e000,dp,r1 */
+        { 16, 0x4b140a30 },     /* ldw   518(r24),r20 */
+        { 20, 0x36950002 },     /* ldo   1(r20),r21 */
+        { 24, 0x6b150a30 },     /* stw   r21,518(r24) */
+    }, {
+        { -8, 0x4b150018 },     /* ldw   c(r24),r21 */
+        { -4, 0x36b60002 },     /* ldo   1(r21),r22 */
+        { 0, 0x0f161298 },      /* stw   r22,c(r24) */
+        { 4, 0x489401d0 },      /* ldw   e8(r4),r20 */
+        { 8, 0x86803c57 },      /* cmpib,=,n 0,r20,... */
+        { 12, 0x2b61cfff },     /* addil L%-3e000,dp,r1 */
+        { 16, 0x4b1c0a38 },     /* ldw   51c(r24),ret0 */
+        { 20, 0x37810002 },     /* ldo   1(ret0),r1 */
+        { 24, 0x6b010a38 },     /* stw   r1,51c(r24) */
+    },
+};
+
+/*
+ * The places where the HP-UX 11.11 scheduler (_setrq()) hands a thread to a
+ * processor: it adds one to a count of the run queue at r7, which is the
+ * processor structure + 0x674, or to the count of the real-time queue at r10
+ * of a processor set (in the delay slot of a branch). helper_hpux11_bell()
+ * wakes the vCPU that waits for it after each of these stores. Each word is
+ * given as the offset from the store, which is the third one.
+ */
+typedef struct {
+    bool rt;
+    HpuxInsnWord words[6];
+} HpuxBellStore;
+
+static const HpuxBellStore hpux11_bell_stores[] = {
+    { false, {
+        { -8, 0x48e20010 },     /* ldw   8(r7),rp */
+        { -4, 0x34490002 },     /* ldo   1(rp),r9 */
+        { 0, 0x0ce91290 },      /* stw   r9,8(r7) */
+        { -24, 0x37070ce8 },    /* ldo   674(r24),r7 */
+        { 4, 0x487701f0 },      /* ldw   f8(r3),r23 */
+        { 12, 0x48f80018 },     /* ldw   c(r7),r24 */
+    } }, { false, {
+        { -8, 0x48e90020 },     /* ldw   10(r7),r9 */
+        { -4, 0x353f0002 },     /* ldo   1(r9),r31 */
+        { 0, 0x68ff0020 },      /* stw   r31,10(r7) */
+        { 4, 0x487f01f0 },      /* ldw   f8(r3),r31 */
+        { 12, 0x48f70028 },     /* ldw   14(r7),r23 */
+        { 20, 0x68f80028 },     /* stw   r24,14(r7) */
+    } }, { true, {
+        { -8, 0x34220002 },     /* ldo   1(r1),rp */
+        { -4, 0xe81f1e05 },     /* b,l   ...,r0 */
+        { 0, 0x69420040 },      /* stw   rp,20(r10) */
+        { -12, 0x49410040 },    /* ldw   20(r10),r1 */
+        { 4, 0x48e90020 },      /* ldw   10(r7),r9 */
+        { 12, 0x68ff0020 },     /* stw   r31,10(r7) */
+    } },
+};
+
+/*
+ * The places where the HP-UX 11.00 scheduler (_setrq()) hands a thread to a
+ * processor: it adds one to a count of the run queue at r8, which is the
+ * processor structure + 0x65c (for a thread that is bound to the processor
+ * or not), or to the count of the real-time queue (rtsched_info).
+ * helper_hpux1100_bell() wakes the vCPU that waits for it after each of
+ * these stores. Each word is given as the offset from the store, which is
+ * the third one.
+ */
+static const HpuxBellStore hpux1100_bell_stores[] = {
+    { false, {
+        { -8, 0x49170010 },     /* ldw   8(r8),r23 */
+        { -4, 0x36f80002 },     /* ldo   1(r23),r24 */
+        { 0, 0x0d181290 },      /* stw   r24,8(r8) */
+        { -24, 0x35280cb8 },    /* ldo   65c(r9),r8 */
+        { 4, 0x489901b8 },      /* ldw   dc(r4),r25 */
+        { 16, 0x491c0018 },     /* ldw   c(r8),ret0 */
+    } }, { false, {
+        { -8, 0x49020020 },     /* ldw   10(r8),rp */
+        { -4, 0x344a0002 },     /* ldo   1(rp),r10 */
+        { 0, 0x690a0020 },      /* stw   r10,10(r8) */
+        { 4, 0x489601b8 },      /* ldw   dc(r4),r22 */
+        { 16, 0x49140028 },     /* ldw   14(r8),r20 */
+        { 24, 0x69150028 },     /* stw   r21,14(r8) */
+    } }, { true, {
+        { -8, 0x4ab60000 },     /* ldw   0(r21),r22 */
+        { -4, 0x36dc0002 },     /* ldo   1(r22),ret0 */
+        { 0, 0x6bfc0580 },      /* stw   ret0,2c0(r31) */
+        { -20, 0x37e80588 },    /* ldo   2c4(r31),r8 */
+        { -16, 0x37f50580 },    /* ldo   2c0(r31),r21 */
+        { 4, 0xe81f1c3d },      /* b,l   ...,r0 */
+    } }, { true, {
+        { -8, 0x49580000 },     /* ldw   0(r10),r24 */
+        { -4, 0x37190002 },     /* ldo   1(r24),r25 */
+        { 0, 0x6bf90580 },      /* stw   r25,2c0(r31) */
+        { -20, 0x37e80588 },    /* ldo   2c4(r31),r8 */
+        { -16, 0x37ea0580 },    /* ldo   2c0(r31),r10 */
+        { 4, 0xe81f199d },      /* b,l   ...,r0 */
+    } },
+};
+
+/* Do the words around the insn just translated (at offset 0) match @w? */
+static bool hpux_words_match(DisasContext *ctx, CPUHPPAState *env,
+                             const HpuxInsnWord *w, int n)
+{
+    vaddr pc = ctx->base.pc_next;
+
+    if (tb_page_addr0(ctx->base.tb) == -1) {
+        return false;
+    }
+    for (int i = 0; i < n; i++) {
+        vaddr addr = pc + w[i].off;
+
+        if (w[i].off
+            && (!translator_is_same_page(&ctx->base, addr)
+                || translator_ldl_end(env, &ctx->base, addr, mo_endian(ctx))
+                   != w[i].insn)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Which of the @n stores @s is the insn just translated, or -1 */
+static int hpux_bell_store(DisasContext *ctx, CPUHPPAState *env,
+                           uint32_t insn, const HpuxBellStore *s, int n)
+{
+    for (int k = 0; k < n; k++) {
+        if (insn == s[k].words[2].insn
+            && hpux_words_match(ctx, env, s[k].words,
+                                ARRAY_SIZE(s[k].words))) {
+            trace_hppa_hpux_match("queue store", ctx->base.pc_next);
+            return k;
+        }
+    }
+    return -1;
+}
+
+/*
+ * If the insn just translated is one of the stores above, ring the bell
+ * after it.
+ */
+static void gen_hpux_bell(DisasContext *ctx, CPUHPPAState *env, uint32_t insn)
+{
+    int k;
+
+    for (k = 0; k < ARRAY_SIZE(hpux_bell_stores); k++) {
+        if (insn == hpux_bell_stores[k][2].insn
+            && hpux_words_match(ctx, env, hpux_bell_stores[k],
+                                ARRAY_SIZE(hpux_bell_stores[k]))) {
+            trace_hppa_hpux_match("queue store", ctx->base.pc_next);
+            gen_helper_hpux_bell(tcg_env, cpu_gr[24]);
+            return;
+        }
+    }
+    k = hpux_bell_store(ctx, env, insn, hpux11_bell_stores,
+                        ARRAY_SIZE(hpux11_bell_stores));
+    if (k >= 0) {
+        bool rt = hpux11_bell_stores[k].rt;
+
+        gen_helper_hpux11_bell(tcg_env, cpu_gr[rt ? 10 : 7],
+                               tcg_constant_i32(rt));
+        return;
+    }
+    k = hpux_bell_store(ctx, env, insn, hpux1100_bell_stores,
+                        ARRAY_SIZE(hpux1100_bell_stores));
+    if (k >= 0) {
+        gen_helper_hpux1100_bell(tcg_env, cpu_gr[8],
+                                 tcg_constant_i32(hpux1100_bell_stores[k].rt));
+    }
+}
+#endif
+
 static bool decode_insn(DisasContext *ctx, uint32_t insn)
 {
 #ifndef CONFIG_USER_ONLY
@@ -4864,6 +5591,30 @@ static bool decode_insn(DisasContext *ctx, uint32_t insn)
         case 0x26:
         case 0x2e:
             return gen_excp_iir(ctx, EXCP_ASSIST_EMU);
+        }
+    }
+    if (ctx->tb_flags & (TB_FLAG_FP_TRAP | TB_FLAG_FP_ENA)) {
+        switch (insn >> 26) {
+        case 0x0c:
+            if (extract32(insn, 7, 2)) {
+                break;
+            }
+            /* fall through */
+        case 0x06:
+        case 0x0e:
+        case 0x26:
+        case 0x2e:
+            if (ctx->tb_flags & TB_FLAG_FP_TRAP) {
+                /*
+                 * A delayed FP trap is pending: the next FP insn takes it.
+                 * The FP loads and stores check this in their trans
+                 * functions.
+                 */
+                return gen_excp_iir(ctx, EXCP_ASSIST);
+            }
+            /* This FP op may cause a delayed trap. */
+            gen_helper_fp_sync();
+            break;
         }
     }
 #endif
@@ -4890,6 +5641,60 @@ static void hppa_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
         uint32_t insn = translator_ldl_end(env, &ctx->base, ctx->base.pc_next,
                                            mo_endian(ctx));
 
+#ifndef CONFIG_USER_ONLY
+        if (ctx->hpux_idle && ctx->base.num_insns == 1
+            && ctx->null_cond.c == TCG_COND_NEVER
+            && !iaqe_variable(&ctx->iaq_b)
+            && ctx->iaq_b.disp == ctx->iaq_f.disp + 4) {
+            if (insn == hpux_idle_loop[0].insn) {
+                gen_hpux_idle(ctx, env, hpux_idle_loop,
+                              ARRAY_SIZE(hpux_idle_loop), 10, 0);
+            } else if (insn == hpux9_idle_loop[2].insn) {
+                gen_hpux_idle(ctx, env, hpux9_idle_loop,
+                              ARRAY_SIZE(hpux9_idle_loop), 9,
+                              HPUX9_RUNQ_COUNTS);
+            } else if (insn == hpux9_idle_loop_patched[2].insn) {
+                gen_hpux_idle(ctx, env, hpux9_idle_loop_patched,
+                              ARRAY_SIZE(hpux9_idle_loop_patched), 9,
+                              HPUX9_RUNQ_COUNTS_PATCHED);
+            } else if (insn == hpux11_idle_loop[2].insn) {
+                gen_hpux_idle(ctx, env, hpux11_idle_loop,
+                              ARRAY_SIZE(hpux11_idle_loop), 11, 0);
+            } else if (insn == hpux1100_idle_loop[0].insn) {
+                gen_hpux_idle(ctx, env, hpux1100_idle_loop,
+                              ARRAY_SIZE(hpux1100_idle_loop), 1100, 0);
+            } else if (insn == hpux64_idle_1111[0].insn) {
+                gen_hpux_idle(ctx, env, hpux64_idle_1111,
+                              ARRAY_SIZE(hpux64_idle_1111), 64, 0);
+            } else if (insn == hpux64_idle_1123[0].insn) {
+                gen_hpux_idle(ctx, env, hpux64_idle_1123,
+                              ARRAY_SIZE(hpux64_idle_1123), 64, 0);
+            } else if (insn == hpux64_idle_1131[0].insn) {
+                gen_hpux_idle(ctx, env, hpux64_idle_1131,
+                              ARRAY_SIZE(hpux64_idle_1131), 64, 0);
+            }
+        }
+        if (ctx->hpux_x11_pace && ctx->base.num_insns == 1) {
+            if (insn == hpux_x11_calibrate[0].insn) {
+                /* the servers of 10.20 and of 9.05 with PHSS_8883 start alike */
+                if (!gen_hpux_x11_pace(ctx, env, hpux_x11_calibrate,
+                                       ARRAY_SIZE(hpux_x11_calibrate))) {
+                    gen_hpux_x11_pace(ctx, env, hpux9_x11_calibrate_dld,
+                                      ARRAY_SIZE(hpux9_x11_calibrate_dld));
+                }
+            } else if (insn == hpux9_x11_calibrate[0].insn) {
+                gen_hpux_x11_pace(ctx, env, hpux9_x11_calibrate,
+                                  ARRAY_SIZE(hpux9_x11_calibrate));
+            } else if (insn == hpux11_x11_calibrate[0].insn) {
+                gen_hpux_x11_pace(ctx, env, hpux11_x11_calibrate,
+                                  ARRAY_SIZE(hpux11_x11_calibrate));
+            } else if (insn == hpux11_x11_calibrate_1999[0].insn) {
+                gen_hpux_x11_pace(ctx, env, hpux11_x11_calibrate_1999,
+                                  ARRAY_SIZE(hpux11_x11_calibrate_1999));
+            }
+        }
+#endif
+
         /*
          * Set up the IA queue for the next insn.
          * This will be overwritten by a branch.
@@ -4908,6 +5713,11 @@ static void hppa_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
             }
             ret = ctx->base.is_jmp;
             assert(ctx->null_lab == NULL);
+#ifndef CONFIG_USER_ONLY
+            if (ctx->hpux_idle && ret == DISAS_NEXT) {
+                gen_hpux_bell(ctx, env, insn);
+            }
+#endif
         }
 
         if (ret != DISAS_NORETURN) {

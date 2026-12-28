@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
 config DP8393X
     bool
 
@@ -16,6 +17,11 @@ config EEPRO100_PCI
     depends on PCI
     select NMC93XX_EEPROM
 
+config BCM5704_PCI
+    bool
+    default y if PCI_DEVICES
+    depends on PCI
+
 config PCNET_PCI
     bool
     default y if PCI_DEVICES
@@ -24,6 +30,21 @@ config PCNET_PCI
 
 config PCNET_COMMON
     bool
+    select NMC93XX_EEPROM
+
+config TC90X
+    bool
+    default y if PCI_DEVICES
+    depends on PCI
+
+config MV643XX_ETH
+    bool
+
+config VIA_RHINE
+    bool
+    default y if PCI_DEVICES
+    depends on PCI
+    select NMC93XX_EEPROM
 
 config TULIP
     bool
@@ -70,6 +91,15 @@ config LAN9118
     select LAN9118_PHY
     select PTIMER
 
+config NUBUS_AE6
+    bool
+    depends on NUBUS
+    select NE2000_COMMON
+
+config ATARI_ETHERNEC
+    bool
+    select NE2000_COMMON
+
 config NE2000_ISA
     bool
     default y
@@ -103,8 +133,16 @@ config LASI_82596
     bool
     select I82596_COMMON
 
+config SUNHME_CORE
+    bool
+
 config SUNHME
     bool
+    select SUNHME_CORE
+
+config SUNHME_SBUS
+    bool
+    select SUNHME_CORE
 
 config FTGMAC100
     bool
@@ -162,3 +200,14 @@ config CAN_FLEXCAN
     bool
     depends on IMX_CCM
     select CAN_BUS
+
+config WD8003
+    bool
+    default y
+    depends on ISA_BUS
+
+config I82586
+    bool
+
+config SEEQ8005
+    bool

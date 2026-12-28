@@ -55,6 +55,21 @@ static int query_error_class(const char *cmd)
         { "xen-event-list", ERROR_CLASS_GENERIC_ERROR },
         /* requires firmware with memory buffer logging support */
         { "query-firmware-log", ERROR_CLASS_GENERIC_ERROR },
+        /* need a display; the test runs with -machine none */
+        { "screenshot", ERROR_CLASS_GENERIC_ERROR },
+        { "mouse-move", ERROR_CLASS_GENERIC_ERROR },
+        { "mouse-click", ERROR_CLASS_GENERIC_ERROR },
+        { "pointer-locate", ERROR_CLASS_GENERIC_ERROR },
+        { "screen-text", ERROR_CLASS_GENERIC_ERROR },
+        { "frames", ERROR_CLASS_GENERIC_ERROR },
+        { "screen-layout", ERROR_CLASS_GENERIC_ERROR },
+        /* -machine none has no serial ports */
+        { "serial-read", ERROR_CLASS_GENERIC_ERROR },
+        /* need TCG and a CPU, and the test runs with -accel qtest */
+        { "debug-run", ERROR_CLASS_GENERIC_ERROR },
+        { "debug-step", ERROR_CLASS_GENERIC_ERROR },
+        { "debug-trace", ERROR_CLASS_GENERIC_ERROR },
+        { "debug-profile", ERROR_CLASS_GENERIC_ERROR },
         { NULL, -1 }
     };
     int i;
@@ -99,6 +114,7 @@ static bool query_is_ignored(const char *cmd)
     const char *ignored[] = {
         /* Not actually queries: */
         "add-fd",
+        "memory-search",          /* LEMU: needs @bytes, @text or @value */
         /* Success depends on target arch: */
         "query-cpu-definitions",  /* arm, i386, ppc, s390x */
         "query-gic-capabilities", /* arm */

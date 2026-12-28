@@ -4,6 +4,7 @@
 #include "qemu/aiocb.h"
 #include "qemu/aio.h"
 #include "hw/block/block.h"
+#include "block/cdrom-image.h"
 #include "hw/core/qdev.h"
 #include "scsi/utils.h"
 #include "qemu/notify.h"
@@ -50,6 +51,8 @@ struct SCSIRequest {
     bool              io_canceled;
     bool              retry;
     bool              dma_started;
+    /* Queued by an HBA, but waiting for its task-ordering scheduler. */
+    bool              hba_deferred;
     BlockAIOCB        *aiocb;
     QEMUSGList        *sg;
 
@@ -122,6 +125,29 @@ extern const VMStateDescription vmstate_scsi_device;
 /* cdrom.c */
 int cdrom_read_toc(int nb_sectors, uint8_t *buf, int msf, int start_track);
 int cdrom_read_toc_raw(int nb_sectors, uint8_t *buf, int msf, int session_num);
+/* Discs made of data tracks that start at @starts (the tracks property) */
+int cdrom_read_toc_starts(int nb_sectors, uint8_t *buf, int msf,
+                          int start_track, const uint32_t *starts,
+                          int ntracks);
+int cdrom_read_toc_raw_starts(int nb_sectors, uint8_t *buf, int msf,
+                              int session_num, const uint32_t *starts,
+                              int ntracks);
+bool cdrom_parse_tracks(const char *tracks, uint32_t **starts, int *ntracks,
+                        Error **errp);
+/* Discs with a real track list (block/cdrom-image.h) */
+int cdrom_read_toc_tracks(const BlockCdToc *toc, uint8_t *buf, int msf,
+                          int start_track);
+int cdrom_read_session_info(const BlockCdToc *toc, uint8_t *buf, int msf);
+/* Writes at most @size bytes; returns the bytes written */
+int cdrom_read_toc_raw_tracks(const BlockCdToc *toc, uint8_t *buf, int size);
+/* READ CD: @fields is byte 9 of the command, @sub its subchannel selection */
+bool cdrom_read_cd_type_matches(const BlockCdTrack *t, int expected);
+int cdrom_read_cd_sector_size(const BlockCdTrack *t, uint8_t fields,
+                              uint8_t sub);
+void cdrom_read_cd_format(uint8_t *out, const uint8_t *raw,
+                          const uint8_t *subchannel, const BlockCdToc *toc,
+                          const BlockCdTrack *t, int64_t lba, uint8_t fields,
+                          uint8_t sub);
 
 /* scsi-bus.c */
 struct SCSIReqOps {
@@ -219,6 +245,8 @@ SCSIRequest *scsi_req_alloc(const SCSIReqOps *reqops, SCSIDevice *d,
 SCSIRequest *scsi_req_new(SCSIDevice *d, uint32_t tag, uint32_t lun,
                           uint8_t *buf, size_t buf_len, void *hba_private);
 int32_t scsi_req_enqueue(SCSIRequest *req);
+void scsi_req_enqueue_deferred(SCSIRequest *req);
+void scsi_req_start_deferred(SCSIRequest *req);
 SCSIRequest *scsi_req_ref(SCSIRequest *req);
 void scsi_req_unref(SCSIRequest *req);
 void scsi_req_unref_detach_hba(SCSIRequest *req);
@@ -265,5 +293,11 @@ bool scsi_generic_pr_state_cleanup(SCSIDevice *s, Error **errp);
 #define SCSI_DISK_QUIRK_MODE_PAGE_TRUNCATED                3
 #define SCSI_DISK_QUIRK_MODE_PAGE_SET_BLOCK_SIZE           4
 #define SCSI_DISK_QUIRK_MODE_PAGE_NO_FLEXIBLE_DISK         5
+#define SCSI_DISK_QUIRK_MODE_SELECT_IGNORE                 6
+#define SCSI_DISK_QUIRK_MODE_PAGE_FORMAT_DEVICE            7
+#define SCSI_DISK_QUIRK_MODE_PAGE_RW_ERROR_VMS             8
+#define SCSI_DISK_QUIRK_MODE_SENSE_ROM_WP                  9
+#define SCSI_DISK_QUIRK_MODE_PAGE_VENDOR_SPECIFIC_EMPTY    10
+#define SCSI_DISK_QUIRK_SHORT_REPLIES                      11
 
 #endif

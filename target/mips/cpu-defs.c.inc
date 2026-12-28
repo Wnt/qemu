@@ -546,7 +546,67 @@ const mips_def_t mips_defs[] =
                       ASE_DSP | ASE_DSP_R2 | ASE_DSP_R3,
         .mmu_type = MMU_TYPE_R4000,
     },
+#if !defined(TARGET_MIPS64) && !defined(CONFIG_USER_ONLY)
+    {
+        /*
+         * MIPS R3000A with an R3010A FPU, as used by the original Jazz
+         * machines.  This uses the MIPS-I TLB: one EntryLo register, 64
+         * single 4 KiB pages and a shifted Index register.  KSEG0 starts
+         * uncached: the ARC firmware for these boards relies on that.
+         */
+        .name = "R3000A",
+        .CP0_PRid = 0x00000230,
+        .CP0_Config0 = (2 << CP0C0_Impl) | (1 << CP0C0_IC) | (1 << CP0C0_DC) |
+                       (2 << CP0C0_K0) | (MMU_TYPE_R3000 << CP0C0_MT),
+        .CP0_Config1 = (1 << CP0C1_FP) | (47 << CP0C1_MMU),
+        .CP0_LLAddr_rw_bitmask = 0xFFFFFFFF,
+        .CP0_LLAddr_shift = 4,
+        .SYNCI_Step = 16,
+        .CCRes = 2,
+        /* MIPS-I Status has the cache-isolate bit that MIPS32 dropped. */
+        .CP0_Status_rw_bitmask = 0x3678FFFF | (1 << 16),
+        .CP1_fcr0 = 0x00003300,
+        .CP1_fcr31 = 0,
+        .CP1_fcr31_rw_bitmask = 0x0183FFFF,
+        .SEGBITS = 32,
+        .PABITS = 32,
+        .insn_flags = CPU_MIPS32R1,
+        .mmu_type = MMU_TYPE_R3000,
+    },
+#endif
 #if defined(TARGET_MIPS64)
+    {
+        /*
+         * MIPS R2000A with an R2010A FPU, as in the MIPS RC2030/RS2030.
+         * MIPS I, R3000 TLB (64 entries), no Config registers: Config1
+         * is only used internally.
+         */
+        .name = "R2000",
+        .CP0_PRid = 0x00000210,
+        .CP0_Config1 = (1 << CP0C1_FP) | (63 << CP0C1_MMU),
+        .CP0_Status_rw_bitmask = 0xF07FFF3F,
+        .CP1_fcr0 = 0x00000310,
+        .CP1_fcr31 = 0,
+        .CP1_fcr31_rw_bitmask = 0x0083FFFF,
+        .SEGBITS = 32,
+        .PABITS = 32,
+        .insn_flags = CPU_MIPS1 | INSN_R3000,
+        .mmu_type = MMU_TYPE_R3000,
+    },
+    {
+        /* R3000A with an R3010A FPU */
+        .name = "R3000",
+        .CP0_PRid = 0x00000230,
+        .CP0_Config1 = (1 << CP0C1_FP) | (63 << CP0C1_MMU),
+        .CP0_Status_rw_bitmask = 0xF27FFF3F,
+        .CP1_fcr0 = 0x00000330,
+        .CP1_fcr31 = 0,
+        .CP1_fcr31_rw_bitmask = 0x0083FFFF,
+        .SEGBITS = 32,
+        .PABITS = 32,
+        .insn_flags = CPU_MIPS1 | INSN_R3000,
+        .mmu_type = MMU_TYPE_R3000,
+    },
     {
         .name = "R4000",
         .CP0_PRid = 0x00000400,
@@ -567,6 +627,117 @@ const mips_def_t mips_defs[] =
         .SEGBITS = 40,
         .PABITS = 36,
         .insn_flags = CPU_MIPS3,
+        .mmu_type = MMU_TYPE_R4000,
+    },
+    {
+        /* IDT RC4700: 16k/16k 2-way caches, 32-byte lines, no L2 control */
+        .name = "R4700",
+        .CP0_PRid = 0x00002110,
+        .CP0_Config0 = (2 << CP0C0_Impl) | (2 << CP0C0_IC) | (2 << CP0C0_DC) |
+                       (1 << CP0C0_IB) | (1 << CP0C0_DB) | (2 << CP0C0_K0),
+        .CP0_Config1 = (1 << CP0C1_FP) | (47 << CP0C1_MMU),
+        .CP0_LLAddr_rw_bitmask = 0xFFFFFFFF,
+        .CP0_LLAddr_shift = 4,
+        .SYNCI_Step = 32,
+        .CCRes = 2,
+        .CP0_Status_rw_bitmask = 0x3678FFFF,
+        .CP1_fcr0 = (0x21 << FCR0_PRID) | (0x10 << FCR0_REV),
+        .CP1_fcr31 = 0,
+        .CP1_fcr31_rw_bitmask = 0x0183FFFF,
+        .SEGBITS = 40,
+        .PABITS = 36,
+        .insn_flags = CPU_MIPS3,
+        .mmu_type = MMU_TYPE_R4000,
+    },
+    {
+        /*
+         * R4400MC CPU module: 16k/16k caches, 32-byte lines, secondary cache
+         * present (SC clear). SNI PROMs and HALs take that as an MP agent.
+         */
+        .name = "R4400",
+        .CP0_PRid = 0x00000440,
+        .CP0_Config0 = (1 << 22) | (2 << CP0C0_IC) | (2 << CP0C0_DC) |
+                       (1 << CP0C0_IB) | (1 << CP0C0_DB) | (2 << CP0C0_K0),
+        .CP0_Config1 = (1 << CP0C1_FP) | (47 << CP0C1_MMU),
+        .CP0_LLAddr_rw_bitmask = 0xFFFFFFFF,
+        .CP0_LLAddr_shift = 4,
+        .SYNCI_Step = 32,
+        .CCRes = 2,
+        .CP0_Status_rw_bitmask = 0x3678FFFF,
+        .CP1_fcr0 = (0x5 << FCR0_PRID) | (0x40 << FCR0_REV),
+        .CP1_fcr31 = 0,
+        .CP1_fcr31_rw_bitmask = 0x0183FFFF,
+        .SEGBITS = 40,
+        .PABITS = 36,
+        .insn_flags = CPU_MIPS3,
+        .mmu_type = MMU_TYPE_R4000,
+    },
+    {
+        /*
+         * R4400SC rev 5.0 of the SGI Indy: 1 MB secondary cache with 128-byte
+         * lines.
+         */
+        .name = "R4400SC",
+        .CP0_PRid = 0x00000450,
+        .CP0_Config0 = (3 << 22) | (2 << CP0C0_IC) | (2 << CP0C0_DC) |
+                       (1 << CP0C0_IB) | (1 << CP0C0_DB) | (2 << CP0C0_K0),
+        .CP0_Config1 = (1 << CP0C1_FP) | (47 << CP0C1_MMU),
+        .CP0_LLAddr_rw_bitmask = 0xFFFFFFFF,
+        .CP0_LLAddr_shift = 4,
+        .SYNCI_Step = 32,
+        .CCRes = 2,
+        .CP0_Status_rw_bitmask = 0x3678FFFF,
+        .CP1_fcr0 = (0x5 << FCR0_PRID) | (0x50 << FCR0_REV),
+        .CP1_fcr31 = 0,
+        .CP1_fcr31_rw_bitmask = 0x0183FFFF,
+        .SEGBITS = 40,
+        .PABITS = 36,
+        .insn_flags = CPU_MIPS3,
+        .mmu_type = MMU_TYPE_R4000,
+    },
+    {
+        /* IDT R4600: as R4700, different PRId */
+        .name = "R4600",
+        .CP0_PRid = 0x00002020,
+        .CP0_Config0 = (2 << CP0C0_Impl) | (2 << CP0C0_IC) | (2 << CP0C0_DC) |
+                       (1 << CP0C0_IB) | (1 << CP0C0_DB) | (2 << CP0C0_K0),
+        .CP0_Config1 = (1 << CP0C1_FP) | (47 << CP0C1_MMU),
+        .CP0_LLAddr_rw_bitmask = 0xFFFFFFFF,
+        .CP0_LLAddr_shift = 4,
+        .SYNCI_Step = 32,
+        .CCRes = 2,
+        .CP0_Status_rw_bitmask = 0x3678FFFF,
+        .CP1_fcr0 = (0x20 << FCR0_PRID) | (0x20 << FCR0_REV),
+        .CP1_fcr31 = 0,
+        .CP1_fcr31_rw_bitmask = 0x0183FFFF,
+        .SEGBITS = 40,
+        .PABITS = 36,
+        .insn_flags = CPU_MIPS3,
+        .mmu_type = MMU_TYPE_R4000,
+    },
+    {
+        /*
+         * R5000 rev 2.1: MIPS IV, 32 KB 2-way primary caches with 32-byte
+         * lines, no secondary cache. On rev 1.0, the first one of the SGI
+         * Indy, IRIX traps and emulates each cvt.s.l and cvt.d.l.
+         */
+        .name = "R5000",
+        .CP0_PRid = 0x00002321,
+        .CP0_Config0 = (2 << CP0C0_Impl) | (3 << CP0C0_IC) | (3 << CP0C0_DC) |
+                       (1 << CP0C0_IB) | (1 << CP0C0_DB) | (2 << CP0C0_K0),
+        .CP0_Config1 = (1 << CP0C1_FP) | (47 << CP0C1_MMU),
+        .CP0_LLAddr_rw_bitmask = 0xFFFFFFFF,
+        .CP0_LLAddr_shift = 4,
+        .SYNCI_Step = 32,
+        .CCRes = 2,
+        /* CU3 is XX here: it lets user programs run MIPS IV instructions */
+        .CP0_Status_rw_bitmask = 0xB678FFFF,
+        .CP1_fcr0 = (0x23 << FCR0_PRID) | (0x21 << FCR0_REV),
+        .CP1_fcr31 = 0,
+        .CP1_fcr31_rw_bitmask = 0xFF83FFFF,
+        .SEGBITS = 40,
+        .PABITS = 36,
+        .insn_flags = CPU_MIPS4,
         .mmu_type = MMU_TYPE_R4000,
     },
     {

@@ -12,9 +12,25 @@ config NCR710_SCSI
     default y if LASI
     select SCSI
 
+config MPT_FUSION
+    bool
+    depends on PCI
+    select SCSI
+
 config MPTSAS_SCSI_PCI
     bool
     default y if PCI_DEVICES
+    depends on PCI
+    select MPT_FUSION
+
+config MPTSPI_SCSI_PCI
+    bool
+    default y if PCI_DEVICES
+    depends on PCI
+    select MPT_FUSION
+
+config ISP12160
+    bool
     depends on PCI
     select SCSI
 
@@ -29,6 +45,16 @@ config VMW_PVSCSI_SCSI_PCI
     default y if PCI_DEVICES
     depends on PCI
     select SCSI
+
+config AHA154X
+    bool
+    depends on ISA_BUS
+    select SCSI
+
+config SCSI_TAPE
+    bool
+    default y
+    depends on SCSI
 
 config ESP
     bool
@@ -69,3 +95,7 @@ config VHOST_USER_SCSI
     default y if VIRTIO_PCI
     select VHOST_SCSI_COMMON
     depends on VIRTIO && VHOST_USER && LINUX
+
+config WD33C93
+    bool
+    select SCSI

@@ -1,9 +1,17 @@
+/*
+ * QEMU ESCC (Z8030/Z8530/Z85C30/SCC/ESCC) serial port emulation
+ *
+ * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
+ */
+
 #ifndef HW_ESCC_H
 #define HW_ESCC_H
 
 #include "chardev/char-fe.h"
 #include "chardev/char-serial.h"
 #include "hw/core/sysbus.h"
+#include "qemu/bitmap.h"
+#include "qemu/timer.h"
 #include "ui/input.h"
 #include "qom/object.h"
 
@@ -29,6 +37,7 @@ typedef struct {
 } ESCCSERIOQueue;
 
 #define ESCC_SERIAL_REGS 16
+#define ESCC_SUNKBD_KEYS 0x300
 typedef struct ESCCChannelState {
     qemu_irq irq;
     uint32_t rxint, txint, rxint_under_svc, txint_under_svc;
@@ -37,8 +46,12 @@ typedef struct ESCCChannelState {
     uint8_t wregs[ESCC_SERIAL_REGS], rregs[ESCC_SERIAL_REGS];
     ESCCSERIOQueue queue;
     CharFrontend chr;
-    int e0_mode, led_mode, caps_lock_mode, num_lock_mode;
+    int e0_mode, led_mode;
+    /* host keys that are down, by Linux key code, and how many per Sun key */
+    DECLARE_BITMAP(sunkbd_down, ESCC_SUNKBD_KEYS);
+    uint8_t sunkbd_count[128];
     int disabled;
+    bool vector_readback;   /* WR2 shared, read back as on a real SCC */
     int clock;
     uint32_t vmstate_dummy;
     ESCCChnID chn; /* this channel, A (base+4) or B (base+0) */
@@ -49,6 +62,17 @@ typedef struct ESCCChannelState {
     int sunmouse_dx;
     int sunmouse_dy;
     int sunmouse_buttons;
+    /* a break on the line, and the latched external/status interrupt */
+    bool brk;
+    bool brk_wait;
+    bool ext_ip;
+    QEMUTimer *brk_timer;
+    QEMUTimer *kbd_timer;
+    uint64_t kbd_reply_delay_ns; /* 0: answer at once */
+    uint8_t kbd_resp[4];
+    int kbd_resp_len;
+    /* the Tx buffer empties when it fires (tx-pace-ns) */
+    QEMUTimer *tx_timer;
 } ESCCChannelState;
 
 struct ESCCState {
@@ -57,9 +81,12 @@ struct ESCCState {
     struct ESCCChannelState chn[2];
     uint32_t it_shift;
     bool bit_swap;
+    bool vector_readback;
     MemoryRegion mmio;
     uint32_t disabled;
     uint32_t frequency;
+    bool txint_follows_ie;      /* clearing WR1 Tx IE drops a pending one */
+    uint64_t tx_pace_ns;        /* serial Tx buffer busy this long, 0: never */
 };
 
 #endif

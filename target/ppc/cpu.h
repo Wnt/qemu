@@ -2,6 +2,7 @@
  *  PowerPC emulation cpu definitions for qemu.
  *
  *  Copyright (c) 2003-2007 Jocelyn Mayer
+ *  Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -107,7 +108,9 @@ enum {
     POWERPC_EXCP_VPU      = 73, /* Vector unavailable exception              */
     /* 40x specific exceptions                                               */
     POWERPC_EXCP_PIT      = 74, /* Programmable interval timer interrupt     */
-    /* Vectors 75-76 are 601 specific exceptions                             */
+    /* 601 specific exceptions                                               */
+    POWERPC_EXCP_IO       = 75, /* IO error exception                        */
+    POWERPC_EXCP_RUNM     = 76, /* Run mode exception                        */
     /* 602 specific exceptions                                               */
     POWERPC_EXCP_EMUL      = 77, /* Emulation trap exception                 */
     /* 602/603 specific exceptions                                           */
@@ -846,6 +849,8 @@ enum {
     POWERPC_FLAG_BHRB      = 0x01000000,
     /* Use PPE42-specific behavior                                           */
     POWERPC_FLAG_PPE42     = 0x02000000,
+    /* PowerPC 601: RTC, POWER bridge, 601 BATs, HID0 LE, direct-store I/O   */
+    POWERPC_FLAG_601       = 0x04000000,
 };
 
 /*
@@ -863,6 +868,7 @@ enum {
     HFLAGS_DR = 4,   /* MSR_DR */
     HFLAGS_HR = 5,   /* computed from SPR_LPCR[HR] */
     HFLAGS_SPE = 6,  /* from MSR_SPE if cpu has SPE; avoid overlap w/ MSR_VR */
+    HFLAGS_DATA_BE = 7, /* data path is big-endian despite MSR_LE */
     HFLAGS_TM = 8,   /* computed from MSR_TM */
     HFLAGS_BE = 9,   /* MSR_BE -- from elsewhere on embedded ppc */
     HFLAGS_SE = 10,  /* MSR_SE -- from elsewhere on embedded ppc */
@@ -926,6 +932,7 @@ enum {
                       (1 << FPSCR_VXSOFT) | (1 << FPSCR_VXSQRT) | \
                       (1 << FPSCR_VXCVI))
 
+FIELD(FPSCR, FR, FPSCR_FR, 1)
 FIELD(FPSCR, FI, FPSCR_FI, 1)
 
 #define FP_DRN2         (1ull << FPSCR_DRN2)
@@ -1365,9 +1372,14 @@ struct CPUArchState {
     float_status vec_status;
     float_status fp_status; /* Floating point execution context */
     target_ulong fpscr;     /* Floating point status and control register */
+    /* an enabled invalid operation or zero divide keeps the target FPR */
+    bool fp_keep_target;
 
     /* Internal devices resources */
     ppc_tb_t *tb_env;      /* Time base and decrementer */
+    /* 601 boards: dcbi or dcbf (flush) on the cache block at this address */
+    void (*dcache_discard)(void *opaque, hwaddr addr, bool flush);
+    void *dcache_discard_opaque;
     ppc_dcr_t *dcr_env;    /* Device control registers */
 
     int dcache_line_size;
@@ -1419,6 +1431,18 @@ struct CPUArchState {
      * special way (such as routing some resume causes to 0x100, i.e. sreset).
      */
     bool resume_as_sreset;
+    bool le_latch_present;
+    bool platform_le;
+    bool platform_le_fetch;
+    bool platform_le_governs_fetch;
+    int fetch_shadow;
+    bool fetch_shadow_le;
+    /* Halt in the idle loop of the OS, see the gen_*_idle() functions */
+    bool os_idle;
+    int64_t os_idle_since;  /* when the idle loop was entered */
+    int64_t os_idle_last;   /* when the idle loop last asked to halt */
+    /* A "b ." gives the host thread to the other CPUs, see trans_B() */
+    bool idle_yield;
 
     /*
      * On powernv, quiesced means the CPU has been stopped using PC direct
@@ -1528,6 +1552,8 @@ struct ArchCPU {
     uint32_t compat_pvr;
     PPCVirtualHypervisor *vhyp;
     PPCVirtualHypervisorClass *vhyp_class;
+    /* Under vhyp, real mode wraps at 1TiB like a PowerVM VRMA segment */
+    bool vhyp_vrma_wrap;
     void *machine_data;
     int32_t node_id; /* NUMA node this CPU belongs to */
     PPCHash64Options *hash64_opts;
@@ -1673,11 +1699,31 @@ void ppc_store_dawr1(CPUPPCState *env, target_ulong value);
 void ppc_store_dawrx1(CPUPPCState *env, uint32_t value);
 #endif /* !defined(CONFIG_USER_ONLY) */
 void ppc_store_msr(CPUPPCState *env, target_ulong value);
+void ppc_set_platform_le(CPUPPCState *env, bool le);
+#define PPC_FETCH_SHADOW 6
+/*
+ * The 601's instruction queue holds eight instructions, one 32-byte cache
+ * sector, and fills from the cache in a single cycle. Going big-endian to
+ * little-endian, the queued instructions still run big-endian and OS/2 pads
+ * exactly that distance before code in the new order.
+ *
+ * Going little-endian to big-endian, the 601 keeps fetching in the old order
+ * until the stream is refetched by a branch, sc, rfi or isync. Firmware runs
+ * a little-endian-encoded rfi in that window to make the switch, so bound it
+ * generously and let insn_refetches() end it at that rfi.
+ */
+#define PPC_FETCH_SHADOW_601 8
+#define PPC_FETCH_SHADOW_601_LEAVE 32
+void ppc_fetch_order_switched(CPUPPCState *env, bool old_le);
 
 /* Time-base and decrementer management */
 uint64_t cpu_ppc_load_tbl(CPUPPCState *env);
 uint32_t cpu_ppc_load_tbu(CPUPPCState *env);
 void cpu_ppc_store_tbu(CPUPPCState *env, uint32_t value);
+uint32_t cpu_ppc601_load_rtcu(CPUPPCState *env);
+uint32_t cpu_ppc601_load_rtcl(CPUPPCState *env);
+void cpu_ppc601_store_rtcu(CPUPPCState *env, uint32_t value);
+void cpu_ppc601_store_rtcl(CPUPPCState *env, uint32_t value);
 void cpu_ppc_store_tbl(CPUPPCState *env, uint32_t value);
 uint64_t cpu_ppc_load_atbl(CPUPPCState *env);
 uint32_t cpu_ppc_load_atbu(CPUPPCState *env);
@@ -1793,15 +1839,26 @@ void ppc_compat_add_property(Object *obj, const char *name,
 #define xer_cmp ((env->xer >> XER_CMP) & 0xFF)
 #define xer_bc  ((env->xer >> XER_BC)  & 0x7F)
 
+/*
+ * PowerPC 601 direct-store (T=1) accesses land at this physical offset plus
+ * the effective address; the board decodes them using the live segment
+ * register.
+ */
+#define PPC601_DIRECT_STORE_BASE 0x100000000ULL
+
 /* SPR definitions */
 #define SPR_MQ                (0x000)
 #define SPR_XER               (0x001)
+#define SPR_601_VRTCU         (0x004)
+#define SPR_601_VRTCL         (0x005)
 #define SPR_LR                (0x008)
 #define SPR_CTR               (0x009)
 #define SPR_UAMR              (0x00D)
 #define SPR_DSCR              (0x011)
 #define SPR_DSISR             (0x012)
 #define SPR_DAR               (0x013)
+#define SPR_601_RTCU          (0x014)
+#define SPR_601_RTCL          (0x015)
 #define SPR_DECR              (0x016)
 #define SPR_SDR1              (0x019)
 #define SPR_SRR0              (0x01A)
@@ -2308,6 +2365,7 @@ void ppc_compat_add_property(Object *obj, const char *name,
 #define SPR_40x_DBSR          (0x3F0)
 #define SPR_HID1              (0x3F1)
 #define SPR_IABR              (0x3F2)
+#define SPR_601_HID2          (0x3F2)
 #define SPR_40x_DBCR0         (0x3F2)
 #define SPR_Exxx_L1CSR0       (0x3F2)
 #define SPR_ICTRL             (0x3F3)
@@ -2321,6 +2379,7 @@ void ppc_compat_add_property(Object *obj, const char *name,
 #define SPR_MMUCSR0           (0x3F4)
 #define SPR_970_HID4          (0x3F4)
 #define SPR_DABR              (0x3F5)
+#define SPR_601_HID5          (0x3F5)
 #define DABR_MASK (~(target_ulong)0x7)
 #define SPR_Exxx_BUCSR        (0x3F5)
 #define SPR_40x_IAC2          (0x3F5)
@@ -2355,6 +2414,7 @@ void ppc_compat_add_property(Object *obj, const char *name,
 #define SPR_RCPU_FPECR        (0x3FE)
 #define SPR_403_PBL2          (0x3FE)
 #define SPR_PIR               (0x3FF)
+#define SPR_601_HID15         (0x3FF)
 #define SPR_403_PBU2          (0x3FF)
 #define SPR_604_HID15         (0x3FF)
 #define SPR_E500_SVR          (0x3FF)
@@ -2398,6 +2458,9 @@ void ppc_compat_add_property(Object *obj, const char *name,
 #define E500_L2CSR0_L2LFC   (1 << 10)   /* L2 cache lock flash clear */
 
 /* HID0 bits */
+/* Bit 28 in IBM numbering: LE mode (LM) on the 601, and the latch-driven
+ * endian munge on the 6xx. */
+#define HID0_6XX_LE_MUNGE   (1 << 3)
 #define HID0_DEEPNAP        (1 << 24)           /* pre-2.06 */
 #define HID0_DOZE           (1 << 23)           /* pre-2.06 */
 #define HID0_NAP            (1 << 22)           /* pre-2.06 */
@@ -2422,6 +2485,8 @@ enum {
 #define PPC_RES     PPC_INSNS_BASE
     /*   spr/msr access instructions                                         */
 #define PPC_MISC    PPC_INSNS_BASE
+    /*   Power-to-PowerPC bridge (601)                                       */
+    PPC_POWER_BR       = 0x0000000000000010ULL,
     /* 64 bits PowerPC instruction set                                       */
     PPC_64B            = 0x0000000000000020ULL,
     /*   New 64 bits extensions (PowerPC 2.0x)                               */
@@ -2530,7 +2595,7 @@ enum {
     /* popcntw and popcntd instructions                                      */
     PPC_POPCNTWD       = 0x8000000000000000ULL,
 
-#define PPC_TCG_INSNS  (PPC_INSNS_BASE | PPC_64B \
+#define PPC_TCG_INSNS  (PPC_INSNS_BASE | PPC_POWER_BR | PPC_64B \
                         | PPC_64BX | PPC_64H | PPC_WAIT | PPC_MFTB \
                         | PPC_ISEL | PPC_POPCNTB \
                         | PPC_STRING | PPC_FLOAT | PPC_FLOAT_EXT \
@@ -3063,6 +3128,11 @@ static inline bool ppc_interrupts_little_endian(const PowerPCCPU *cpu, bool hv)
             ile = !!(env->spr[SPR_HID0] & HID0_HILE);
         }
 
+    } else if (env->flags & POWERPC_FLAG_601) {
+        /* The 601 has no MSR[ILE]: it is little-endian iff HID0[LM] is set */
+        ile = !!(env->spr[SPR_HID0] & HID0_6XX_LE_MUNGE);
+    } else if (env->platform_le) {
+        ile = true;
     } else if (pcc->lpcr_mask & LPCR_ILE) {
         ile = !!(env->spr[SPR_LPCR] & LPCR_ILE);
     } else {

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
 # See docs/devel/tracing.rst for syntax documentation.
 
 # jazz_led.c
@@ -148,6 +149,26 @@ sii9022_switch_mode(const char *mode) "mode: %s"
 ati_mm_read(unsigned int size, uint64_t addr, const char *name, uint64_t val) "%u 0x%"PRIx64 " %s -> 0x%"PRIx64
 ati_mm_write(unsigned int size, uint64_t addr, const char *name, uint64_t val) "%u 0x%"PRIx64 " %s <- 0x%"PRIx64
 
+# ati_3d.c
+ati_cp_packet3_unknown(unsigned int opcode, unsigned int count, uint32_t word0, uint32_t word1, uint32_t word2, uint32_t word3) "opcode=0x%x count=%u first=0x%08"PRIx32",0x%08"PRIx32",0x%08"PRIx32",0x%08"PRIx32
+
+# radeon.c, radeon_2d.c, radeon_3d.c, radeon_cp.c
+radeon_mm_read(unsigned int size, uint64_t addr, const char *name, uint64_t val) "%u 0x%"PRIx64 " %s -> 0x%"PRIx64
+radeon_mm_write(unsigned int size, uint64_t addr, const char *name, uint64_t val) "%u 0x%"PRIx64 " %s <- 0x%"PRIx64
+radeon_nonsurf_swap(int from, int to, bool vis, uint32_t lo, uint32_t hi, bool pin, bool be) "swap %d -> %d visible %d 0x%x-0x%x pinned %d display big endian %d"
+radeon_2d_blt(uint32_t rop, int bpp, uint32_t offset, int x, int y, int w, int h, int cw, int ch) "rop 0x%02x bpp %d dst 0x%x (%d,%d) %dx%d clip %dx%d"
+radeon_2d_blt_src(int source, int datatype, uint32_t offset, int x, int y, int pitch, int src_swap, int dst_swap) "source %d datatype %d src 0x%x (%d,%d) pitch %d swap src %d dst %d"
+radeon_2d_host_blt(int rop, int source, int datatype, uint32_t offset, int x, int y, int w, int h, uint32_t fg, uint32_t bg) "rop 0x%02x source %d datatype %d dst 0x%x (%d,%d) %dx%d fg 0x%08x bg 0x%08x"
+radeon_reg_store(uint32_t addr, uint32_t val) "0x%04x <- 0x%08x"
+radeon_3d_draw(int prim, int count, uint32_t fmt, bool tex) "prim %d vertices %d format 0x%x texture %d"
+radeon_3d_texture(int unit, uint32_t offset, uint32_t fmt, uint32_t filter, int xm) "unit %d offset 0x%08x format 0x%08x filter 0x%08x swap %d"
+radeon_3d_tcl_vertex(int ir, int ig, int ib, int x, int y, int z, int w, int r, int g, int b) "colour in (%d,%d,%d)/1000 clip (%d,%d,%d,%d)/1000 rgb %d %d %d"
+radeon_3d_vbuf(uint32_t vf, uint32_t fmt0, int naos, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) "vf 0x%08x format 0x%x arrays %d size/stride 0x%x 0x%x 0x%x 0x%x"
+radeon_3d_vertex(int x, int y, uint32_t fmt, uint32_t vf, int r, int g, int b, int a) "(%d,%d) format 0x%x vf 0x%x rgba %d %d %d %d"
+radeon_cp_ring(uint32_t rptr, uint32_t wptr) "rptr %u wptr %u"
+radeon_cp_ib(uint32_t base, uint32_t size) "base 0x%08x size %u"
+radeon_cp_packet3(uint32_t op, uint32_t count) "op 0x%02x count %u"
+
 # artist.c
 artist_reg_read(unsigned int size, uint64_t addr, const char *name, uint64_t val) "%u 0x%"PRIx64 "%s -> 0x%08"PRIx64
 artist_reg_write(unsigned int size, uint64_t addr, const char *name, uint64_t val) "%u 0x%"PRIx64 "%s <- 0x%08"PRIx64
@@ -227,3 +248,90 @@ apple_gfx_iosfc_unmap_memory(void *a, void *b, void *c, void *d, void *e, void *
 apple_gfx_iosfc_unmap_memory_region(void* mem, void *region) "unmapping @ %p from memory region %p"
 apple_gfx_iosfc_raise_irq(uint32_t vector) "vector=0x%x"
 
+
+# ibm8514.c
+ibm8514_command(unsigned cmd, unsigned x, unsigned y, unsigned dx, unsigned dy, unsigned major, unsigned minor) "cmd=0x%04x xy=%u,%u dest=%u,%u count=%u,%u"
+ibm8514_mode(int w, int h) "%dx%d"
+ibm8514_read(unsigned port, uint64_t value, unsigned size) "port=0x%04x value=0x%" PRIx64 " size=%u"
+ibm8514_write(unsigned port, uint64_t value, unsigned size) "port=0x%04x value=0x%" PRIx64 " size=%u"
+
+# s3_928.c
+s3_928_cr(unsigned index, unsigned value, bool write) "index=0x%02x value=0x%02x write=%d"
+s3_928_io(unsigned port, uint64_t value, unsigned size, bool write) "port=0x%04x value=0x%" PRIx64 " size=%u write=%d"
+s3_928_command(unsigned cmd, unsigned x, unsigned y, unsigned width, unsigned height) "cmd=0x%04x xy=%u,%u size=%u,%u"
+s3_928_state(unsigned cmd, unsigned sx, unsigned sy, unsigned dx, unsigned dy, unsigned width, unsigned height, unsigned pixel, unsigned mixes, unsigned format_mask) "cmd=0x%04x src=%u,%u dst=%u,%u size=%u,%u pix=0x%03x mixes=0x%08x format_mask=0x%08x"
+s3_928_dac(unsigned index, unsigned value) "index=%u value=0x%02x"
+s3_928_vga_io(unsigned port, unsigned value) "port=0x%04x value=0x%02x"
+s3_928_memory(unsigned addr, unsigned value, bool write) "addr=0x%06x value=0x%02x write=%d"
+# s3_trio.c
+s3_vga_read(uint32_t port, uint8_t idx, uint32_t val) "port 0x%x idx 0x%02x val 0x%x"
+s3_vga_write(uint32_t port, uint8_t idx, uint32_t val) "port 0x%x idx 0x%02x val 0x%x"
+s3_ge_read(uint32_t reg, uint32_t val, unsigned size) "reg 0x%x val 0x%x size %u"
+s3_ge_write(uint32_t reg, uint32_t val, unsigned size) "reg 0x%x val 0x%x size %u"
+s3_cmd(uint16_t cmd, int x, int y, int dx, int dy, int w, int h, unsigned bpp, unsigned pitch) "cmd 0x%04x src %d,%d dst %d,%d size %dx%d bpp %u pitch %u"
+
+# p9100.c
+p9100_reg_read(unsigned reg, uint64_t val, unsigned size) "reg:0x%03x val:0x%08"PRIx64" size:%u"
+p9100_reg_write(unsigned reg, uint64_t val, unsigned size) "reg:0x%03x val:0x%08"PRIx64" size:%u"
+p9100_dac_read(unsigned rs, uint8_t val) "rs:%u val:0x%02x"
+p9100_dac_write(unsigned rs, uint8_t val) "rs:%u val:0x%02x"
+p9100_mode(uint32_t width, uint32_t height, uint32_t depth, uint32_t pitch) "%ux%u-%u pitch:%u"
+p9100_quad(int x0, int y0, int x1, int y1, int x2, int y2, int x3, int y3, unsigned op) "(%d,%d) (%d,%d) (%d,%d) (%d,%d) rop:0x%02x"
+p9100_blit(int sx, int sy, int dx, int dy, int w, int h, unsigned op) "src:(%d,%d) dst:(%d,%d) %dx%d rop:0x%02x"
+
+# s3_vga.c
+s3_vga_cmd(uint16_t cmd) "execute command %04x"
+s3_vga_cmd_line_bresenham(uint16_t cur_x, uint16_t cur_y, int inc_x, int inc_y, uint16_t dmajor, char major_axis) "cur_x=%u cur_y=%u inc_x=%d inc_y=%d dmajor=%u major_axis=%c"
+s3_vga_cmd_line_vector(uint16_t cur_x, uint16_t cur_y, uint8_t line_type, uint16_t length) "cur_x=%u cur_y=%u line_type=%u length=%u"
+s3_vga_cmd_rect(uint16_t cur_x, uint16_t cur_y, int inc_x, int inc_y, uint16_t width, uint16_t height) "cur_x=%u cur_y=%u inc_x=%d inc_y=%d width=%u height=%u"
+s3_vga_cmd_bitblt(uint16_t x1, uint16_t y1, uint16_t x2, uint16_t y2, uint16_t width, uint16_t height) "from=(%u,%u) to=(%u,%u) width=%u height=%u"
+s3_vga_enable_readb(uint32_t addr, uint32_t val) "read addr=%04x: 0x%02x"
+s3_vga_enable_writeb(uint32_t addr, uint32_t val) "write addr=%04x: 0x%02x"
+s3_vga_dac_readb(uint32_t addr, uint32_t val) "read addr=%04x: 0x%02x"
+s3_vga_dac_writeb(uint32_t addr, uint32_t val) "write addr=%04x: 0x%02x"
+s3_vga_io_readb(uint32_t addr, uint32_t val) "read addr=%04x: 0x%02x"
+s3_vga_io_readw(uint32_t addr, uint32_t val) "read addr=%04x: 0x%04x"
+s3_vga_io_writeb(uint32_t addr, uint32_t val) "write addr=%04x: 0x%02x"
+s3_vga_io_writew(uint32_t addr, uint32_t val) "write addr=%04x: 0x%04x"
+s3_vga_io_writel(uint32_t addr, uint32_t val) "write addr=%04x: 0x%08x"
+
+# acorn_vidc.c
+acorn_vidc_timing(unsigned reg, unsigned val14, uint32_t raw) "reg 0x%02x = 0x%x (raw 0x%06x)"
+
+# acorn_vidc20.c
+acorn_vidc20_sound(uint32_t val) "sound register write 0x%08x"
+
+# nubus-lemufb.c
+nubus_lemufb_call(int op, int code, uint32_t pb, uint32_t trap, int result) "op %d csCode %d pb 0x%08x ioTrap 0x%04x result %d"
+nubus_lemufb_ui_info(uint32_t w, uint32_t h, uint32_t sw, uint32_t sh) "window %ux%u: screen %ux%u"
+nubus_lemufb_resize(int id, int w, int h, int depth) "offer mode %d %dx%d depth %d"
+nubus_lemufb_inplace(int id, int w, int h, int depth) "mode %d takes %dx%d in place, depth %d"
+
+# cg14.c
+cg14_reg_read(uint64_t addr, unsigned size, uint64_t val) "read 0x%04"PRIx64" size %u = 0x%"PRIx64
+cg14_reg_write(uint64_t addr, unsigned size, uint64_t val) "write 0x%04"PRIx64" size %u = 0x%"PRIx64
+
+# sun-sx.c
+sun_sx_read(uint64_t addr, unsigned size, uint32_t val) "read 0x%04"PRIx64" size %u = 0x%08x"
+sun_sx_write(uint64_t addr, unsigned size, uint64_t val) "write 0x%04"PRIx64" size %u = 0x%"PRIx64
+sun_sx_mem(uint64_t addr, uint32_t insn, unsigned count) "memory insn at 0x%"PRIx64" 0x%08x count %u"
+sun_sx_alu(uint32_t insn) "alu insn 0x%08x"
+
+# cg6.c
+sun_cg6_rect(int x0, int y0, int x1, int y1, uint32_t rop, uint32_t fg, uint32_t mode, uint32_t offs, uint32_t cmin, uint32_t cmax) "rect %d,%d - %d,%d rop 0x%08x fg 0x%x mode 0x%08x offs 0x%08x cmin 0x%08x cmax 0x%08x"
+sun_cg6_blit(int sx, int sy, int dx, int dy, int w, int h, uint32_t rop) "blit %d,%d -> %d,%d size %dx%d rop 0x%08x"
+sun_cg6_font(int x, int y, int n, uint32_t bits, uint32_t rop, uint32_t fg, uint32_t bg, uint32_t offs, uint32_t cmin, uint32_t cmax) "font row at %d,%d, %d pixels 0x%08x rop 0x%08x fg 0x%x bg 0x%x offs 0x%08x cmin 0x%08x cmax 0x%08x"
+sun_cg6_poly(uint32_t addr, uint32_t val, int offx, int offy) "poly write 0x%03x = 0x%08x off %d,%d"
+sun_cg6_fbc_write(uint32_t addr, uint32_t val) "fbc write 0x%03x = 0x%08x"
+sun_cg6_fbc_read(uint32_t addr) "fbc read 0x%03x"
+sun_cg6_reg(const char *bank, int write, uint32_t addr, uint32_t val, unsigned size) "%s write=%d 0x%04x = 0x%08x size %u"
+
+# sgi_newport.c
+sgi_newport_read(uint32_t offset, unsigned size, uint64_t val) "read 0x%04x size %u = 0x%"PRIx64
+sgi_newport_write(uint32_t offset, unsigned size, uint64_t val) "write 0x%04x size %u = 0x%"PRIx64
+sgi_newport_go(uint32_t reg, uint32_t dm0, uint32_t dm1, int x0, int y0, int x1, int y1) "go 0x%04x: drawmode0 0x%08x drawmode1 0x%08x from %d,%d to %d,%d"
+sgi_newport_dcb_read(uint32_t mode, uint32_t val) "mode 0x%08x = 0x%08x"
+sgi_newport_dcb_write(uint32_t mode, uint32_t val) "mode 0x%08x = 0x%08x"
+sgi_newport_rate(uint32_t h_total, uint32_t v_total, uint32_t fields, uint64_t clock, int64_t period) "%ux%u, %u fields, pixel clock %"PRIu64" Hz: retrace every %"PRId64" ns"
+sgi_newport_size(int width, int height, int adjust) "%dx%d, cursor adjustment %d"
+sgi_newport_not_rgb24(int x, int y, uint32_t mode) "pixel %d,%d has mode 0x%06x"

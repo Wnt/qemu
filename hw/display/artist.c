@@ -18,6 +18,7 @@
 #include "hw/core/loader.h"
 #include "hw/core/qdev.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/pci/pci_device.h"
 #include "migration/vmstate.h"
 #include "ui/console.h"
 #include "trace.h"
@@ -48,6 +49,10 @@ struct ARTISTState {
     AddressSpace as;
 
     struct vram_buffer vram_buffer[16];
+    uint16_t unimp_logged;      /* buffers without a model that were logged */
+    uint8_t *wid;               /* window id of each pixel, see artist_fill_wid() */
+    uint32_t wid_size;
+    bool wid_used;              /* some pixel had a window id other than 0 */
 
     bool disable;
     uint16_t width;
@@ -235,6 +240,21 @@ static void artist_invalidate_lines(struct vram_buffer *buf,
     if (start + size <= buf->size) {
         memory_region_set_dirty(&buf->mr, start, size);
     }
+}
+
+/*
+ * Mark @len bytes of @buf at @offset dirty. The guest can pick any of the 16
+ * buffers with the bitmap access registers, and this model creates only a few
+ * of them: for another one buf->size is 0 and its MemoryRegion was never
+ * initialised, so there is nothing to mark.
+ */
+static void artist_set_dirty(struct vram_buffer *buf, unsigned int offset,
+                             unsigned int len)
+{
+    if (offset >= buf->size) {
+        return;
+    }
+    memory_region_set_dirty(&buf->mr, offset, MIN(len, buf->size - offset));
 }
 
 static int vram_write_bufidx(ARTISTState *s)
@@ -447,6 +467,44 @@ static void block_move(ARTISTState *s,
     artist_invalidate_lines(buf, dest_y, height);
 }
 
+/*
+ * The X server of HP-UX 9 gives a window that does not use the default
+ * visual (an 8 bit TrueColor window, for example) its own colour map: it
+ * loads a second bank of 256 entries into the colour map memory (at 0x800;
+ * the default bank is at 0x400) and tags the pixels of the window with a
+ * window id, with a fill of the control plane with bit 24 set. When the
+ * window goes away, or another window covers it, a fill of the control plane
+ * without that bit changes the pixels back. The display looks up a pixel
+ * with a window id in the second bank. Nothing else of the control plane
+ * is emulated.
+ */
+static void artist_fill_wid(ARTISTState *s,
+                            unsigned int startx, unsigned int starty,
+                            unsigned int width, unsigned int height)
+{
+    uint8_t val = 0;
+    unsigned int x, y;
+
+    if (!s->wid) {
+        return;
+    }
+    if (s->control_plane & 0x01000000) {
+        val = artist_get_color(s) & s->plane_mask & 0xff;
+    }
+    for (y = starty; y < starty + height && y < s->height; y++) {
+        for (x = startx; x < startx + width && x < s->width; x++) {
+            s->wid[y * s->width + x] = val;
+        }
+    }
+    if (val) {
+        s->wid_used = true;
+    }
+    if (s->wid_used) {
+        artist_invalidate_lines(&s->vram_buffer[ARTIST_BUFFER_AP], starty,
+                                height);
+    }
+}
+
 static void fill_window(ARTISTState *s,
                         unsigned int startx, unsigned int starty,
                         unsigned int width,  unsigned int height)
@@ -460,9 +518,8 @@ static void fill_window(ARTISTState *s,
                              s->image_bitmap_op, s->control_plane);
 
     if (s->control_plane != 0) {
-        /* We don't support CONTROL_PLANE accesses */
-        qemu_log_mask(LOG_UNIMP, "%s: CONTROL_PLANE: %08x\n", __func__,
-                      s->control_plane);
+        /* Only the window id of the pixels is emulated */
+        artist_fill_wid(s, startx, starty, width, height);
         return;
     }
 
@@ -767,13 +824,14 @@ static void artist_vram_write4(ARTISTState *s, struct vram_buffer *buf,
     int mask = s->vram_bitmask >> 28;
 
     for (i = 0; i < 4; i++) {
+        /* A masked pixel still uses up its data byte and its mask bit. */
         if (!(s->image_bitmap_op & 0x20000000) || (mask & 8)) {
             artist_rop8(s, buf, offset + i, data >> 24);
-            data <<= 8;
-            mask <<= 1;
         }
+        data <<= 8;
+        mask <<= 1;
     }
-    memory_region_set_dirty(&buf->mr, offset, 3);
+    artist_set_dirty(buf, offset, 4);
 }
 
 static void artist_vram_write32(ARTISTState *s, struct vram_buffer *buf,
@@ -796,7 +854,7 @@ static void artist_vram_write32(ARTISTState *s, struct vram_buffer *buf,
             }
         }
     }
-    memory_region_set_dirty(&buf->mr, offset, pix_count);
+    artist_set_dirty(buf, offset, pix_count);
 }
 
 static int get_vram_offset(ARTISTState *s, struct vram_buffer *buf,
@@ -814,6 +872,14 @@ static int vram_bit_write(ARTISTState *s, uint32_t pos, int posy,
                           uint32_t data, int size)
 {
     struct vram_buffer *buf = vram_write_buffer(s);
+
+    if (!buf->size && !(s->unimp_logged & (1 << vram_write_bufidx(s)))) {
+        /* HP PEX Drive writes to such a buffer, millions of times: say it once */
+        s->unimp_logged |= 1 << vram_write_bufidx(s);
+        qemu_log_mask(LOG_UNIMP, "%s: write to buffer %d that this model "
+                      "does not have, dst bm access %08x\n", __func__,
+                      vram_write_bufidx(s), s->dst_bm_access);
+    }
 
     switch (s->dst_bm_access >> 16) {
     case 0x3ba0:
@@ -833,16 +899,21 @@ static int vram_bit_write(ARTISTState *s, uint32_t pos, int posy,
         pos += 16;
         break;
 
+    /*
+     * One bit per pixel: a write sets size * 8 pixels, so a write with X
+     * increment moves on by that many pixels (4 address bytes each).  The
+     * X server of HP-UX 9 draws bitmaps wider than 32 pixels this way.
+     */
     case 0x2ea0:
         artist_vram_write32(s, buf, get_vram_offset(s, buf, pos >> 2, posy),
                             size, data, s->fg_color, s->bg_color);
-        pos += 4;
+        pos += size * 8 * 4;
         break;
 
     case 0x28a0:
         artist_vram_write32(s, buf, get_vram_offset(s, buf, pos >> 2, posy),
                             size, data, 1, 0);
-        pos += 4;
+        pos += size * 8 * 4;
         break;
 
     default:
@@ -1184,10 +1255,13 @@ static uint64_t artist_reg_read(void *opaque, hwaddr addr, unsigned size)
     case FIFO1:
     case FIFO2:
         /*
-         * FIFO ready flag. we're not emulating the FIFOs
-         * so we're always ready
+         * Free FIFO slots. We're not emulating the FIFOs, so we're always
+         * ready. Drivers poll until at least as many slots are free as they
+         * are about to write: 16 was too few for the HP-UX 9.07 X server
+         * (HP OpenView NNM's map waits for 20), so it spun forever. Keep the
+         * 0x10 bit set.
          */
-        val = 0x10;
+        val = 0x7f;
         break;
 
     case HORIZ_BACKPORCH:
@@ -1273,7 +1347,7 @@ static void artist_draw_cursor(ARTISTState *s)
             if (cursor_pos_y + cy < 0 ||
                 cursor_pos_x + cx < 0 ||
                 cursor_pos_y + cy > buf->height - 1 ||
-                cursor_pos_x + cx > buf->width) {
+                cursor_pos_x + cx > buf->width - 1) {
                 continue;
             }
 
@@ -1312,6 +1386,16 @@ static void artist_draw_line(void *opaque, uint8_t *d, const uint8_t *src,
 
     cmap = (uint32_t *)(s->vram_buffer[ARTIST_BUFFER_CMAP].data + 0x400);
 
+    if (s->wid_used) {
+        const struct vram_buffer *ap = &s->vram_buffer[ARTIST_BUFFER_AP];
+        const uint8_t *wid = s->wid + (src - ap->data);
+
+        for (x = 0; x < s->width; x++) {
+            *data++ = cmap[(wid[x] ? 256 : 0) + src[x]];
+        }
+        return;
+    }
+
     for (x = 0; x < s->width; x++) {
         *data++ = cmap[*src++];
     }
@@ -1344,9 +1428,34 @@ static void artist_invalidate(void *opaque)
     memory_region_set_dirty(&buf->mr, 0, buf->size);
 }
 
+/* Where artist_draw_cursor() puts the cursor image */
+static bool artist_cursor_state(void *opaque, QemuCursorState *cs)
+{
+    ARTISTState *s = opaque;
+    const struct vram_buffer *plane[2] = {
+        &s->vram_buffer[ARTIST_BUFFER_CURSOR1],
+        &s->vram_buffer[ARTIST_BUFFER_CURSOR2],
+    };
+    int i, cy;
+
+    cs->visible = cursor_visible(s);
+    artist_get_cursor_pos(s, &cs->x, &cs->y);
+    cs->w = s->cursor_width;
+    cs->h = s->cursor_height;
+    for (i = 0; i < 2; i++) {
+        for (cy = 0; cy < s->cursor_height; cy++) {
+            cs->shape = qemu_cursor_shape(cs->shape,
+                                          plane[i]->data + cy * plane[i]->width,
+                                          s->cursor_width);
+        }
+    }
+    return true;
+}
+
 static const GraphicHwOps artist_ops = {
     .invalidate  = artist_invalidate,
     .gfx_update = artist_update_display,
+    .cursor_state = artist_cursor_state,
 };
 
 static void artist_initfn(Object *obj)
@@ -1412,6 +1521,8 @@ static void artist_realizefn(DeviceState *dev, Error **errp)
     buf = &s->vram_buffer[ARTIST_BUFFER_AP];
     framebuffer_update_memory_section(&s->fbsection, &buf->mr, 0,
                                       buf->width, buf->height);
+    s->wid_size = buf->size;
+    s->wid = g_malloc0(s->wid_size);
     /*
      * Artist cursor max size
      */
@@ -1439,6 +1550,32 @@ static int vmstate_artist_post_load(void *opaque, int version_id)
     artist_invalidate(opaque);
     return 0;
 }
+
+static bool artist_wid_needed(void *opaque)
+{
+    return ARTIST(opaque)->wid_used;
+}
+
+static int artist_wid_post_load(void *opaque, int version_id)
+{
+    ARTISTState *s = ARTIST(opaque);
+
+    s->wid_used = true;
+    artist_invalidate(s);
+    return 0;
+}
+
+static const VMStateDescription vmstate_artist_wid = {
+    .name = "artist/wid",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = artist_wid_needed,
+    .post_load = artist_wid_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_VBUFFER_UINT32(wid, ARTISTState, 1, NULL, wid_size),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static const VMStateDescription vmstate_artist = {
     .name = "artist",
@@ -1482,6 +1619,10 @@ static const VMStateDescription vmstate_artist = {
         VMSTATE_UINT32(font_write_pos_y, ARTISTState),
         VMSTATE_BOOL(disable, ARTISTState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_artist_wid,
+        NULL
     }
 };
 
@@ -1514,9 +1655,122 @@ static const TypeInfo artist_info = {
     .class_init    = artist_class_init,
 };
 
+/*
+ * HP VISUALIZE-EG PCI card (A4977A): the Artist chip on a PCI card.
+ * BAR 0 (32 MB) holds the registers at offset 0 and the frame buffer at
+ * 16 MB, the same layout as the Artist at 0xf8000000 on LASI machines.
+ * The expansion ROM holds the STI ROM (PA-RISC code). Its region list
+ * gives offsets in BAR 0: region 0 (the ROM) at 0, the frame buffer at
+ * 16 MB and the registers at 1 MB. So the ROM also shows at the start of
+ * BAR 0, where the Artist has no registers. HP-UX reads it there.
+ */
+#define TYPE_ARTIST_PCI "artist-pci"
+OBJECT_DECLARE_TYPE(ARTISTPCIState, ARTISTPCIClass, ARTIST_PCI)
+
+#define PCI_DEVICE_ID_HP_VISUALIZE_EG 0x1005
+
+struct ARTISTPCIState {
+    PCIDevice parent_obj;
+
+    ARTISTState artist;
+    MemoryRegion bar;
+    MemoryRegion rom_in_bar;
+};
+
+struct ARTISTPCIClass {
+    PCIDeviceClass parent_class;
+
+    DeviceRealize parent_realize;
+};
+
+static void artist_pci_realize(PCIDevice *pdev, Error **errp)
+{
+    ARTISTPCIState *s = ARTIST_PCI(pdev);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(&s->artist);
+
+    if (!sysbus_realize(sbd, errp)) {
+        return;
+    }
+
+    memory_region_init(&s->bar, OBJECT(s), "artist-pci.bar", 32 * MiB);
+    memory_region_add_subregion(&s->bar, 0, sysbus_mmio_get_region(sbd, 0));
+    memory_region_add_subregion(&s->bar, 16 * MiB,
+                                sysbus_mmio_get_region(sbd, 1));
+    pci_register_bar(pdev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->bar);
+}
+
+/* The PCI core loads the ROM after artist_pci_realize: map it here. */
+static void artist_pci_qdev_realize(DeviceState *dev, Error **errp)
+{
+    ARTISTPCIClass *apc = ARTIST_PCI_GET_CLASS(dev);
+    ARTISTPCIState *s = ARTIST_PCI(dev);
+    PCIDevice *pdev = PCI_DEVICE(dev);
+    ERRP_GUARD();
+
+    apc->parent_realize(dev, errp);
+    if (*errp || !pdev->has_rom) {
+        return;
+    }
+    memory_region_init_alias(&s->rom_in_bar, OBJECT(s), "artist-pci.rom",
+                             &pdev->rom, 0, MIN(pdev->romsize, 1 * MiB));
+    memory_region_add_subregion_overlap(&s->bar, 0, &s->rom_in_bar, 1);
+}
+
+static const VMStateDescription vmstate_artist_pci = {
+    .name = "artist-pci",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_PCI_DEVICE(parent_obj, ARTISTPCIState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void artist_pci_init(Object *obj)
+{
+    ARTISTPCIState *s = ARTIST_PCI(obj);
+
+    object_initialize_child(obj, "artist", &s->artist, TYPE_ARTIST);
+    object_property_add_alias(obj, "width", OBJECT(&s->artist), "width");
+    object_property_add_alias(obj, "height", OBJECT(&s->artist), "height");
+}
+
+static void artist_pci_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+    ARTISTPCIClass *apc = ARTIST_PCI_CLASS(klass);
+
+    device_class_set_parent_realize(dc, artist_pci_qdev_realize,
+                                    &apc->parent_realize);
+    k->realize = artist_pci_realize;
+    k->vendor_id = PCI_VENDOR_ID_HP;
+    k->device_id = PCI_DEVICE_ID_HP_VISUALIZE_EG;
+    k->revision = 3;
+    k->class_id = PCI_CLASS_DISPLAY_OTHER;
+    k->romfile = "hppa-sti-artist.rom";
+    dc->desc = "HP VISUALIZE-EG PCI graphics (A4977A)";
+    dc->vmsd = &vmstate_artist_pci;
+    set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
+}
+
+static const TypeInfo artist_pci_info = {
+    .name          = TYPE_ARTIST_PCI,
+    .parent        = TYPE_PCI_DEVICE,
+    .instance_size = sizeof(ARTISTPCIState),
+    .instance_init = artist_pci_init,
+    .class_size    = sizeof(ARTISTPCIClass),
+    .class_init    = artist_pci_class_init,
+    .interfaces = (const InterfaceInfo[]) {
+        { INTERFACE_CONVENTIONAL_PCI_DEVICE },
+        { },
+    },
+};
+
 static void artist_register_types(void)
 {
     type_register_static(&artist_info);
+    type_register_static(&artist_pci_info);
 }
 
 type_init(artist_register_types)

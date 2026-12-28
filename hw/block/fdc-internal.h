@@ -93,9 +93,28 @@ struct FDCtrl {
     qemu_irq irq;
     /* Controller state */
     QEMUTimer *result_timer;
+    /*
+     * delays the interrupt of SEEK and RECALIBRATE (seek_latency_us), and
+     * of the end of a DMA data transfer (dma_latency_us); 0 raises it at once
+     */
+    QEMUTimer *seek_timer;
+    uint32_t seek_latency_us;
+    uint32_t dma_latency_us;
     int dma_chann;
     uint8_t phase;
     IsaDma *dma;
+    bool strict_pio;
+    /*
+     * The PC and XT floppy adapters have no data rate register: their
+     * NEC 765 always runs at 250 kbit/s. Software for them never sets
+     * the rate, so this turns the media rate check off.
+     */
+    bool fixed_rate;
+    bool specify_nd;
+    /* a new command drops an interrupt that was never sensed */
+    bool cmd_drops_irq;
+    /* RECALIBRATE with no drive ends with an equipment check */
+    bool recal_eqpmt_check;
     /* Controller's identification */
     uint8_t version;
     /* HW */

@@ -2,6 +2,7 @@
  * QEMU Motorola 68k CPU
  *
  * Copyright (c) 2012 SUSE LINUX Products GmbH
+ * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  *
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -19,6 +20,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/core/qdev-properties.h"
 #include "accel/tcg/cpu-ops.h"
 #include "fpu/softfloat.h"
 #include "qapi/error.h"
@@ -70,6 +72,7 @@ static void m68k_restore_state_to_opc(CPUState *cs,
     int cc_op = data[1];
 
     cpu->env.pc = data[0];
+    cpu->env.insn_ir = data[2];
     if (cc_op != CC_OP_DYNAMIC) {
         cpu->env.cc_op = cc_op;
     }
@@ -78,7 +81,16 @@ static void m68k_restore_state_to_opc(CPUState *cs,
 #ifndef CONFIG_USER_ONLY
 static bool m68k_cpu_has_work(CPUState *cs)
 {
-    return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD);
+    CPUM68KState *env = cpu_env(cs);
+
+    /* after a double fault, only a reset starts the CPU again */
+    if (env->g0.halted) {
+        return false;
+    }
+    /* STOP goes on waiting while an interrupt is masked */
+    return cpu_test_interrupt(cs, CPU_INTERRUPT_HARD) &&
+           (env->pending_level == 7 ||
+            env->pending_level > (env->sr & SR_I) >> SR_I_SHIFT);
 }
 #endif /* !CONFIG_USER_ONLY */
 
@@ -187,7 +199,37 @@ static void m68k_cpu_disas_set_info(const CPUState *cs, disassemble_info *info)
 
     info->print_insn = print_insn_m68k;
     info->endian = BFD_ENDIAN_BIG;
-    info->mach = 0;
+
+    /*
+     * Decode only the opcodes of this CPU's family. With all of them,
+     * a 680x0's A-line traps (0xAxxx, Mac OS calls) show as ColdFire
+     * MAC instructions.
+     */
+    if (m68k_feature(env, M68K_FEATURE_M68K)) {
+        if (m68k_feature(env, M68K_FEATURE_M68060)) {
+            info->mach = bfd_mach_m68060;
+        } else if (m68k_feature(env, M68K_FEATURE_M68040)) {
+            info->mach = bfd_mach_m68040;
+        } else if (m68k_feature(env, M68K_FEATURE_M68030)) {
+            info->mach = bfd_mach_m68030;
+        } else if (m68k_feature(env, M68K_FEATURE_M68020)) {
+            info->mach = bfd_mach_m68020;
+        } else if (m68k_feature(env, M68K_FEATURE_M68010)) {
+            info->mach = bfd_mach_m68010;
+        } else {
+            info->mach = bfd_mach_m68000;
+        }
+    } else if (m68k_feature(env, M68K_FEATURE_CF_EMAC_B)) {
+        info->mach = 0;                 /* "any": every opcode */
+    } else if (m68k_feature(env, M68K_FEATURE_CF_FPU)) {
+        info->mach = bfd_mach_mcfv4e;
+    } else if (m68k_feature(env, M68K_FEATURE_CF_EMAC)) {
+        info->mach = bfd_mach_mcf528x;
+    } else if (m68k_feature(env, M68K_FEATURE_CF_MAC)) {
+        info->mach = bfd_mach_mcf5307;
+    } else {
+        info->mach = bfd_mach_mcf5200;
+    }
 
     /* m68k support in capstone prior to v6 is unusably bad */
     if (CS_API_MAJOR < 6) {
@@ -264,6 +306,15 @@ static ObjectClass *m68k_cpu_class_by_name(const char *cpu_model)
     return oc;
 }
 
+static void m68k_cpu_instance_init(Object *obj)
+{
+#ifndef CONFIG_USER_ONLY
+    M68kCPU *cpu = M68K_CPU(obj);
+
+    qdev_init_gpio_out_named(DEVICE(obj), &cpu->reset_out, "reset-out", 1);
+#endif
+}
+
 static void m5206_cpu_initfn(Object *obj)
 {
     CPUM68KState *env = cpu_env(CPU(obj));
@@ -328,6 +379,8 @@ static void m68020_cpu_initfn(Object *obj)
     m68k_set_feature(env, M68K_FEATURE_UNALIGNED_DATA);
     m68k_set_feature(env, M68K_FEATURE_TRAPCC);
     m68k_set_feature(env, M68K_FEATURE_LINKL);
+    /* with a 68881 or 68882 */
+    m68k_set_feature(env, M68K_FEATURE_FPU_PACKED);
 }
 
 /*
@@ -371,6 +424,8 @@ static void m68040_cpu_initfn(Object *obj)
     m68030_cpu_initfn(obj);
     m68k_unset_feature(env, M68K_FEATURE_M68030);
     m68k_set_feature(env, M68K_FEATURE_M68040);
+    /* packed decimal traps to the FPSP, unless packed-decimal=on */
+    m68k_unset_feature(env, M68K_FEATURE_FPU_PACKED);
 }
 
 /*
@@ -450,6 +505,12 @@ static void m68k_cpu_realizefn(DeviceState *dev, Error **errp)
     M68kCPUClass *mcc = M68K_CPU_GET_CLASS(dev);
     Error *local_err = NULL;
 
+    if (cpu->packed_decimal == ON_OFF_AUTO_ON) {
+        m68k_set_feature(&cpu->env, M68K_FEATURE_FPU_PACKED);
+    } else if (cpu->packed_decimal == ON_OFF_AUTO_OFF) {
+        m68k_unset_feature(&cpu->env, M68K_FEATURE_FPU_PACKED);
+    }
+
     register_m68k_insns(&cpu->env);
 
     cpu_common_realize(cs, &local_err);
@@ -459,6 +520,15 @@ static void m68k_cpu_realizefn(DeviceState *dev, Error **errp)
     }
 
     m68k_cpu_init_gdb(cpu);
+
+#ifndef CONFIG_USER_ONLY
+    if (m68k_feature(&cpu->env, M68K_FEATURE_M68030)) {
+        /* address space 1: the page of a cleared-DF cycle, see mmu030.c */
+        m68k_mmu030_df_init(cpu);
+        cpu_address_space_init(cs, 0, "cpu-memory", cs->memory);
+        cpu_address_space_init(cs, 1, "cpu-df", cpu->df_mr);
+    }
+#endif
 
     cpu_reset(cs);
     qemu_init_vcpu(cs);
@@ -568,6 +638,41 @@ const VMStateDescription vmmstate_fpu = {
     }
 };
 
+/*
+ * The 68000's group 0 state: the frame being built, a halt after a double
+ * fault, a level 7 edge not taken yet, and the opcode and last jump that
+ * fault frames use. Only sent for the CPUs with group 0 frames, so the
+ * other m68k machines' streams stay as they were.
+ */
+static bool m68000_g0_needed(void *opaque)
+{
+    M68kCPU *s = opaque;
+
+    return m68k_group0_frames(&s->env);
+}
+
+static const VMStateDescription vmstate_m68000_g0 = {
+    .name = "cpu/68000_g0",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = m68000_g0_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16(env.g0.ssw, M68kCPU),
+        VMSTATE_UINT32(env.g0.addr, M68kCPU),
+        VMSTATE_UINT16(env.g0.ir, M68kCPU),
+        VMSTATE_UINT32(env.g0.pc, M68kCPU),
+        VMSTATE_BOOL(env.g0.busy, M68kCPU),
+        VMSTATE_BOOL(env.g0.halted, M68kCPU),
+        VMSTATE_BOOL(env.nmi_pending, M68kCPU),
+        VMSTATE_UINT16(env.insn_ir, M68kCPU),
+        VMSTATE_UINT32(env.jump_pc, M68kCPU),
+        VMSTATE_UINT32(env.jump_ir, M68kCPU),
+        VMSTATE_UINT32(env.jump_target, M68kCPU),
+        VMSTATE_UINT32(env.jump_push, M68kCPU),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static bool cf_spregs_needed(void *opaque)
 {
     M68kCPU *s = opaque;
@@ -611,6 +716,28 @@ const VMStateDescription vmstate_68040_mmu = {
         VMSTATE_BOOL(env.mmu.fault, M68kCPU),
         VMSTATE_UINT32_ARRAY(env.mmu.ttr, M68kCPU, 4),
         VMSTATE_UINT32(env.mmu.mmusr, M68kCPU),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool cpu_68030_mmu_needed(void *opaque)
+{
+    M68kCPU *s = opaque;
+
+    return m68k_feature(&s->env, M68K_FEATURE_M68030);
+}
+
+static const VMStateDescription vmstate_68030_mmu = {
+    .name = "cpu/68030_mmu",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cpu_68030_mmu_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(env.mmu030.tc, M68kCPU),
+        VMSTATE_UINT64(env.mmu030.crp, M68kCPU),
+        VMSTATE_UINT64(env.mmu030.srp, M68kCPU),
+        VMSTATE_UINT32_ARRAY(env.mmu030.tt, M68kCPU, 2),
+        VMSTATE_UINT16(env.mmu030.mmusr, M68kCPU),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -661,7 +788,9 @@ static const VMStateDescription vmstate_m68k_cpu = {
         &vmmstate_fpu,
         &vmstate_cf_spregs,
         &vmstate_68040_mmu,
+        &vmstate_68030_mmu,
         &vmstate_68040_spregs,
+        &vmstate_m68000_g0,
         NULL
     },
 };
@@ -686,7 +815,14 @@ static const MonitorDef m68k_monitor_defs[] = {
 
 #include "hw/core/sysemu-cpu-ops.h"
 
+static int m68k_asidx_from_attrs(CPUState *cs, MemTxAttrs attrs)
+{
+    /* only the 68030's cleared-DF page has the attribute */
+    return attrs.secure;
+}
+
 static const struct SysemuCPUOps m68k_sysemu_ops = {
+    .asidx_from_attrs = m68k_asidx_from_attrs,
     .has_work = m68k_cpu_has_work,
     .translate_for_debug = m68k_cpu_translate_for_debug,
 #ifdef CONFIG_HMP
@@ -713,7 +849,18 @@ static const TCGCPUOps m68k_tcg_ops = {
     .cpu_exec_reset = cpu_reset,
     .do_interrupt = m68k_cpu_do_interrupt,
     .do_transaction_failed = m68k_cpu_transaction_failed,
+    .do_unaligned_access = m68k_cpu_do_unaligned_access,
 #endif /* !CONFIG_USER_ONLY */
+};
+
+static const Property m68k_cpu_properties[] = {
+    /*
+     * on: FMOVE.P and F<op>.P are done by QEMU, as by a 68881 or 68882;
+     * off: they trap as an unimplemented data type, for the guest's FPSP,
+     * as on a 68040 or 68060; auto: as the CPU model does
+     */
+    DEFINE_PROP_ON_OFF_AUTO("packed-decimal", M68kCPU, packed_decimal,
+                            ON_OFF_AUTO_AUTO),
 };
 
 static void m68k_cpu_class_init(ObjectClass *c, const void *data)
@@ -725,6 +872,8 @@ static void m68k_cpu_class_init(ObjectClass *c, const void *data)
 
     device_class_set_parent_realize(dc, m68k_cpu_realizefn,
                                     &mcc->parent_realize);
+    device_class_set_props(dc, m68k_cpu_properties);
+    cc->max_as = 1;     /* 1: the 68030's page of a cleared-DF cycle */
     resettable_class_set_parent_phases(rc, NULL, m68k_cpu_reset_hold, NULL,
                                        &mcc->parent_phases);
 
@@ -778,6 +927,7 @@ static const TypeInfo m68k_cpus_type_infos[] = {
     { /* base class should be registered first */
         .name = TYPE_M68K_CPU,
         .parent = TYPE_CPU,
+        .instance_init = m68k_cpu_instance_init,
         .instance_size = sizeof(M68kCPU),
         .instance_align = __alignof(M68kCPU),
         .abstract = true,

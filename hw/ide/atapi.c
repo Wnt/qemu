@@ -3,6 +3,7 @@
  *
  * Copyright (c) 2003 Fabrice Bellard
  * Copyright (c) 2006 Openedhand Ltd.
+ * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -25,6 +26,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/cutils.h"
+#include "qemu/timer.h"
 #include "hw/scsi/scsi.h"
 #include "system/block-backend.h"
 #include "scsi/constants.h"
@@ -33,6 +35,9 @@
 
 #define ATAPI_SECTOR_BITS (2 + BDRV_SECTOR_BITS)
 #define ATAPI_SECTOR_SIZE (1 << ATAPI_SECTOR_BITS)
+
+/* Modeled processing delay, not an ATA/ATAPI timing requirement. */
+#define ATAPI_DMA_COMPLETE_DELAY_NS (NANOSECONDS_PER_SECOND / 1000)
 
 static void ide_atapi_cmd_read_dma_cb(void *opaque, int ret);
 
@@ -71,7 +76,7 @@ static inline int media_is_cd(IDEState *s)
     return (media_present(s) && s->nb_sectors <= CD_MAX_SECTORS);
 }
 
-static void cd_data_to_raw(uint8_t *buf, int64_t lba)
+void cd_data_to_raw(uint8_t *buf, int64_t lba)
 {
     /* sync bytes */
     buf[0] = 0x00;
@@ -86,6 +91,66 @@ static void cd_data_to_raw(uint8_t *buf, int64_t lba)
     buf += 2048;
     /* XXX: ECC not computed */
     memset(buf, 0, 288);
+}
+
+/*
+ * CD images with tracks: refresh s->cd_toc from the image. False (and no
+ * track list) when the image has none, like a plain ISO image.
+ */
+static bool cd_image_toc(IDEState *s)
+{
+    if (!s->cd_toc) {
+        s->cd_toc = g_new0(BlockCdToc, 1);
+    }
+    if (blk_get_cd_toc(s->blk, s->cd_toc) < 0 || s->cd_toc->n_tracks == 0) {
+        g_free(s->cd_toc);
+        s->cd_toc = NULL;
+        return false;
+    }
+    return true;
+}
+
+static const BlockCdTrack *cd_image_track(IDEState *s, int64_t lba)
+{
+    const BlockCdTrack *t = block_cd_toc_find(s->cd_toc, lba);
+
+    /* a sector in a gap takes the format of the next track */
+    for (int i = 0; !t && i < s->cd_toc->n_tracks; i++) {
+        if (s->cd_toc->tracks[i].start > lba) {
+            t = &s->cd_toc->tracks[i];
+        }
+    }
+    return t ? t : &s->cd_toc->tracks[s->cd_toc->n_tracks - 1];
+}
+
+/* Make room for @nsec raw sectors (and their subchannel) */
+static void cd_raw_reserve(IDEState *s, int nsec)
+{
+    if (nsec > s->cd_raw_buf_sectors) {
+        g_free(s->cd_raw_buf);
+        g_free(s->cd_raw_sub_buf);
+        s->cd_raw_buf = g_malloc(nsec * BLOCK_CD_RAW_SECTOR);
+        s->cd_raw_sub_buf = g_malloc0(nsec * BLOCK_CD_SUBCHANNEL);
+        s->cd_raw_buf_sectors = nsec;
+    }
+}
+
+/* The READ CD sectors from the raw ones read, into @out */
+static void cd_raw_format(IDEState *s, uint8_t *out, int nsec, int ret)
+{
+    bool have_sub = s->cd_raw_sub && ret != BLOCK_CD_NO_SUBCHANNEL;
+
+    for (int i = 0; i < nsec; i++) {
+        int64_t lba = s->lba + i;
+
+        cdrom_read_cd_format(out + i * s->cd_sector_size,
+                             s->cd_raw_buf + i * BLOCK_CD_RAW_SECTOR,
+                             have_sub ? s->cd_raw_sub_buf +
+                                        i * BLOCK_CD_SUBCHANNEL : NULL,
+                             s->cd_toc, cd_image_track(s, lba), lba,
+                             s->cd_raw_fields, s->cd_raw_sub);
+    }
+    s->cd_last_lba = s->lba + nsec - 1;
 }
 
 static void cd_read_sector_cb(void *opaque, int ret)
@@ -107,7 +172,9 @@ static void cd_read_sector_cb(void *opaque, int ret)
 
     block_acct_done(blk_get_stats(s->blk), &s->acct);
 
-    if (s->cd_sector_size == 2352) {
+    if (s->cd_raw) {
+        cd_raw_format(s, s->io_buffer, nsec, ret);
+    } else if (s->cd_sector_size == 2352) {
         /* unpack back-to-front so a sector never clobbers an unmoved one */
         for (i = nsec - 1; i >= 0; i--) {
             memmove(s->io_buffer + i * 2352 + 16, s->io_buffer + i * 2048,
@@ -146,13 +213,24 @@ static int cd_read_sector(IDEState *s)
     int skip = s->io_buffer_index;
     int nsec = DIV_ROUND_UP(skip + et, s->cd_sector_size);
 
-    if (s->cd_sector_size != 2048 && s->cd_sector_size != 2352) {
+    if (!s->cd_raw && s->cd_sector_size != 2048 && s->cd_sector_size != 2352) {
         block_acct_invalid(blk_get_stats(s->blk), BLOCK_ACCT_READ);
         return -EINVAL;
     }
 
     /* a burst is bounded by the byte count limit, so it fits io_buffer */
     assert(nsec * s->cd_sector_size <= s->io_buffer_total_len);
+
+    if (s->cd_raw) {
+        cd_raw_reserve(s, nsec);
+        block_acct_start(blk_get_stats(s->blk), &s->acct,
+                         nsec * BLOCK_CD_RAW_SECTOR, BLOCK_ACCT_READ);
+        ide_buffered_read_cd_raw(s, s->lba, nsec, s->cd_raw_buf,
+                                 s->cd_raw_sub ? s->cd_raw_sub_buf : NULL,
+                                 cd_read_sector_cb, s);
+        s->status |= BUSY_STAT;
+        return 0;
+    }
 
     /*
      * Read the payload packed at the front of io_buffer; the 2352 raw case is
@@ -172,13 +250,39 @@ static int cd_read_sector(IDEState *s)
     return 0;
 }
 
+void ide_atapi_cmd_complete_timer(void *opaque)
+{
+    IDEState *s = opaque;
+
+    s->status &= ~BUSY_STAT;
+    ide_transfer_stop(s);
+    ide_bus_set_irq(s->bus);
+}
+
+static void ide_atapi_cmd_complete(IDEState *s)
+{
+    if (s->atapi_dma && s->bus->strict_ata) {
+        /*
+         * Expose the BSY phase of PACKET DMA (ATA/ATAPI-6, 9.8, DPD2).
+         * Complete errors and non-data commands even if the host never
+         * starts bus-master DMA.
+         */
+        s->status |= BUSY_STAT;
+        timer_mod(s->atapi_complete_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  ATAPI_DMA_COMPLETE_DELAY_NS);
+    } else {
+        ide_transfer_stop(s);
+        ide_bus_set_irq(s->bus);
+    }
+}
+
 void ide_atapi_cmd_ok(IDEState *s)
 {
     s->error = 0;
     s->status = READY_STAT | SEEK_STAT;
     s->nsector = (s->nsector & ~7) | ATAPI_INT_REASON_IO | ATAPI_INT_REASON_CD;
-    ide_transfer_stop(s);
-    ide_bus_set_irq(s->bus);
+    ide_atapi_cmd_complete(s);
 }
 
 void ide_atapi_cmd_error(IDEState *s, int sense_key, int asc)
@@ -189,8 +293,8 @@ void ide_atapi_cmd_error(IDEState *s, int sense_key, int asc)
     s->nsector = (s->nsector & ~7) | ATAPI_INT_REASON_IO | ATAPI_INT_REASON_CD;
     s->sense_key = sense_key;
     s->asc = asc;
-    ide_transfer_stop(s);
-    ide_bus_set_irq(s->bus);
+    s->ua_reported = sense_key == UNIT_ATTENTION;
+    ide_atapi_cmd_complete(s);
 }
 
 void ide_atapi_io_error(IDEState *s, int ret)
@@ -326,10 +430,15 @@ static void ide_atapi_cmd_read_pio(IDEState *s, uint32_t lba,
 static void ide_atapi_cmd_check_status(IDEState *s)
 {
     trace_ide_atapi_cmd_check_status(s);
+    s->ua_reported = true;
     s->error = MC_ERR | (UNIT_ATTENTION << 4);
     s->status = ERR_STAT;
     s->nsector = 0;
-    ide_bus_set_irq(s->bus);
+    if (s->bus->strict_ata) {
+        ide_atapi_cmd_complete(s);
+    } else {
+        ide_bus_set_irq(s->bus);
+    }
 }
 /* ATAPI DMA support */
 
@@ -357,7 +466,10 @@ static void ide_atapi_cmd_read_dma_cb(void *opaque, int ret)
          * the reply data.
          */
         if (s->lba != -1) {
-            if (s->cd_sector_size == 2352) {
+            if (s->cd_raw) {
+                n = 1;
+                cd_raw_format(s, s->io_buffer, 1, ret);
+            } else if (s->cd_sector_size == 2352) {
                 n = 1;
                 cd_data_to_raw(s->io_buffer, s->lba);
             } else {
@@ -378,7 +490,16 @@ static void ide_atapi_cmd_read_dma_cb(void *opaque, int ret)
     }
 
     s->io_buffer_index = 0;
-    if (s->cd_sector_size == 2352) {
+    if (s->cd_raw) {
+        /* one sector at a time, formatted when it has been read */
+        s->io_buffer_size = s->cd_sector_size;
+        cd_raw_reserve(s, 1);
+        s->bus->dma->aiocb =
+            ide_buffered_read_cd_raw(s, s->lba, 1, s->cd_raw_buf,
+                                     s->cd_raw_sub ? s->cd_raw_sub_buf : NULL,
+                                     ide_atapi_cmd_read_dma_cb, s);
+        return;
+    } else if (s->cd_sector_size == 2352) {
         n = 1;
         s->io_buffer_size = s->cd_sector_size;
         data_offset = 16;
@@ -801,10 +922,13 @@ static void cmd_get_configuration(IDEState *s, uint8_t *buf)
 {
     uint32_t len;
     uint8_t index = 0;
+    uint8_t request_type = buf[1] & 3;
+    uint16_t starting_feature = lduw_be_p(buf + 2);
     int max_len;
 
-    /* only feature 0 is supported */
-    if (buf[2] != 0 || buf[3] != 0) {
+    /* Without strict-ata, only feature 0 is supported. */
+    if (s->bus->strict_ata ? request_type == 3 :
+                             starting_feature != 0) {
         ide_atapi_cmd_error(s, ILLEGAL_REQUEST,
                             ASC_INV_FIELD_IN_CMD_PACKET);
         return;
@@ -825,7 +949,12 @@ static void cmd_get_configuration(IDEState *s, uint8_t *buf)
         max_len = BDRV_SECTOR_SIZE;
     }
 
-    memset(buf, 0, max_len);
+    if (s->bus->strict_ata) {
+        /* A query for an unsupported feature still returns the header. */
+        memset(buf, 0, 20);
+    } else {
+        memset(buf, 0, max_len);
+    }
     /*
      * the number of sectors from the media tells us which profile
      * to use as current.  0 means there is no media
@@ -836,10 +965,14 @@ static void cmd_get_configuration(IDEState *s, uint8_t *buf)
         stw_be_p(buf + 6, MMC_PROFILE_CD_ROM);
     }
 
-    buf[10] = 0x02 | 0x01; /* persistent and current */
-    len = 12; /* headers: 8 + 4 */
-    len += ide_atapi_set_profile(buf, &index, MMC_PROFILE_DVD_ROM);
-    len += ide_atapi_set_profile(buf, &index, MMC_PROFILE_CD_ROM);
+    len = 8;
+    if (starting_feature == 0) {
+        /* Feature 0 (Profile List) is persistent and always current. */
+        buf[10] = 0x02 | 0x01;
+        len += 4;
+        len += ide_atapi_set_profile(buf, &index, MMC_PROFILE_DVD_ROM);
+        len += ide_atapi_set_profile(buf, &index, MMC_PROFILE_CD_ROM);
+    }
     stl_be_p(buf, len - 4); /* data length */
 
     ide_atapi_cmd_reply(s, len, max_len);
@@ -931,6 +1064,44 @@ static void cmd_mode_sense(IDEState *s, uint8_t *buf)
             buf[29] = 0;
             ide_atapi_cmd_reply(s, 30, max_len);
             break;
+        case 0x3f:
+            if (!s->bus->atapi_sff8020) {
+                goto error_cmd;
+            }
+            /*
+             * All pages, in order, as an SFF-8020 drive gives them: error
+             * recovery, CD parameters, audio control and capabilities.
+             * Acorn's CDFSSoftATAPI asks for this and needs pages 01, 0D
+             * and 2A, and a length of 60 bytes.
+             */
+            memset(buf, 0, 60);
+            stw_be_p(&buf[0], 60 - 2);
+            buf[2] = 0x70;
+            buf[8] = MODE_PAGE_R_W_ERROR;
+            buf[9] = 6;
+            buf[11] = 0x05;                     /* read retry count */
+            buf[16] = 0x0d;                     /* CD parameters */
+            buf[17] = 6;
+            buf[19] = 0x00;                     /* inactivity timer */
+            buf[21] = 60;                       /* seconds per minute */
+            buf[23] = 75;                       /* frames per second */
+            buf[24] = MODE_PAGE_AUDIO_CTL;
+            buf[25] = 14;
+            buf[40] = MODE_PAGE_CAPABILITIES;
+            buf[41] = 18;
+            buf[42] = 0x3b;
+            buf[44] = 0x71;
+            buf[45] = 3 << 5;
+            buf[46] = (1 << 0) | (1 << 3) | (1 << 5);
+            if (s->tray_locked) {
+                buf[46] |= 1 << 1;
+            }
+            stw_be_p(&buf[48], 704);            /* 4x read speed */
+            buf[51] = 2;                        /* two volume levels */
+            stw_be_p(&buf[52], 512);            /* 512k buffer */
+            stw_be_p(&buf[54], 704);            /* 4x current speed */
+            ide_atapi_cmd_reply(s, 60, max_len);
+            break;
         default:
             goto error_cmd;
         }
@@ -991,6 +1162,63 @@ static void cmd_read(IDEState *s, uint8_t* buf)
     ide_atapi_cmd_read(s, lba, nb_sectors, 2048);
 }
 
+#define ASC_ILLEGAL_MODE_FOR_THIS_TRACK 0x64
+
+/* READ CD of a CD image with tracks: the fields asked for, from raw sectors */
+static void cmd_read_cd_image(IDEState *s, uint8_t *buf, unsigned int lba,
+                              unsigned int nb_sectors)
+{
+    const BlockCdTrack *first = cd_image_track(s, lba);
+    int expected = (buf[1] >> 2) & 7;
+    uint8_t fields = buf[9] & 0xfe;
+    uint8_t sub = buf[10] & 7;
+    int size;
+
+    size = cdrom_read_cd_sector_size(first, fields, sub);
+    if (size < 0) {
+        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
+        return;
+    }
+
+    /* every sector must be of the type asked for, and of the same size */
+    for (unsigned int i = 0; i < nb_sectors; i++) {
+        const BlockCdTrack *t = cd_image_track(s, lba + i);
+
+        if (!cdrom_read_cd_type_matches(t, expected) ||
+            cdrom_read_cd_sector_size(t, fields, sub) != size) {
+            ide_atapi_cmd_error(s, ILLEGAL_REQUEST,
+                                ASC_ILLEGAL_MODE_FOR_THIS_TRACK);
+            return;
+        }
+        /* the next sector after this track */
+        if (t->end > lba + i) {
+            i = MIN(nb_sectors - 1, t->end - lba);
+        }
+    }
+
+    if (size == 0) {
+        ide_atapi_cmd_ok(s);
+        return;
+    }
+
+    if (!validate_bcl(s)) {
+        return;
+    }
+
+    /* plain user data of data sectors needs no raw read */
+    if (fields == 0x10 && sub == 0 &&
+        (first->mode == BLOCK_CD_TRACK_MODE1 ||
+         first->mode == BLOCK_CD_TRACK_MODE2_FORM1)) {
+        ide_atapi_cmd_read(s, lba, nb_sectors, 2048);
+        return;
+    }
+
+    s->cd_raw = true;
+    s->cd_raw_fields = fields;
+    s->cd_raw_sub = sub;
+    ide_atapi_cmd_read(s, lba, nb_sectors, size);
+}
+
 static void cmd_read_cd(IDEState *s, uint8_t* buf)
 {
     unsigned int nb_sectors, lba, transfer_request;
@@ -1007,6 +1235,11 @@ static void cmd_read_cd(IDEState *s, uint8_t* buf)
     lba = ldl_be_p(buf + 2);
     if (lba >= total_sectors || nb_sectors > total_sectors - lba) {
         ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_LOGICAL_BLOCK_OOR);
+        return;
+    }
+
+    if (cd_image_toc(s)) {
+        cmd_read_cd_image(s, buf, lba, nb_sectors);
         return;
     }
 
@@ -1050,6 +1283,57 @@ static void cmd_seek(IDEState *s, uint8_t* buf)
     }
 
     ide_atapi_cmd_ok(s);
+}
+
+void ide_atapi_mode_select_end(IDEState *s)
+{
+    ide_atapi_cmd_ok(s);
+    ide_bus_set_irq(s->bus);
+}
+
+/*
+ * MODE SELECT (6) and (10): take the parameter list from the host and
+ * ignore it, as nothing the pages set changes how an image reads.
+ * Acorn's CDFSSoftATAPI sets the CD parameters page this way.
+ */
+static void cmd_mode_select(IDEState *s, uint8_t *buf)
+{
+    int len = buf[0] == 0x15 ? buf[4] : lduw_be_p(buf + 7);
+
+    if (len == 0) {
+        ide_atapi_cmd_ok(s);
+        return;
+    }
+    len = MIN(len, s->io_buffer_total_len);
+    s->nsector = s->nsector & ~7;       /* data from the host */
+    s->lcyl = len & 0xff;
+    s->hcyl = len >> 8;
+    ide_bus_set_irq(s->bus);
+    ide_transfer_start(s, s->io_buffer, len, ide_atapi_mode_select_end);
+}
+
+/*
+ * READ HEADER: the data mode of a sector and its address, as LBA or MSF.
+ * Every sector of an image is mode 1 data.
+ */
+static void cmd_read_header(IDEState *s, uint8_t *buf)
+{
+    unsigned int lba = ldl_be_p(buf + 2);
+    int max_len = lduw_be_p(buf + 7);
+    bool msf = buf[1] & 2;
+
+    if (lba >= s->nb_sectors >> 2) {
+        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_LOGICAL_BLOCK_OOR);
+        return;
+    }
+    memset(buf, 0, 8);
+    buf[0] = 1;
+    if (msf) {
+        lba_to_msf(buf + 5, lba);
+    } else {
+        stl_be_p(buf + 4, lba);
+    }
+    ide_atapi_cmd_reply(s, 8, max_len);
 }
 
 static void cmd_start_stop_unit(IDEState *s, uint8_t* buf)
@@ -1107,9 +1391,37 @@ static void cmd_read_toc_pma_atip(IDEState *s, uint8_t* buf)
     msf = (buf[1] >> 1) & 1;
     start_track = buf[6];
 
+    if (cd_image_toc(s)) {
+        switch (format) {
+        case 0:
+            len = cdrom_read_toc_tracks(s->cd_toc, buf, msf, start_track);
+            break;
+        case 1:
+            len = cdrom_read_session_info(s->cd_toc, buf, msf);
+            break;
+        case 2:
+            len = cdrom_read_toc_raw_tracks(s->cd_toc, buf,
+                                            s->io_buffer_total_len);
+            break;
+        default:
+            len = -1;
+            break;
+        }
+        if (len < 0) {
+            goto error_cmd;
+        }
+        ide_atapi_cmd_reply(s, len, max_len);
+        return;
+    }
+
     switch(format) {
     case 0:
-        len = cdrom_read_toc(total_sectors, buf, msf, start_track);
+        if (s->ntracks) {
+            len = cdrom_read_toc_starts(total_sectors, buf, msf, start_track,
+                                        s->track_starts, s->ntracks);
+        } else {
+            len = cdrom_read_toc(total_sectors, buf, msf, start_track);
+        }
         if (len < 0)
             goto error_cmd;
         ide_atapi_cmd_reply(s, len, max_len);
@@ -1123,7 +1435,13 @@ static void cmd_read_toc_pma_atip(IDEState *s, uint8_t* buf)
         ide_atapi_cmd_reply(s, 12, max_len);
         break;
     case 2:
-        len = cdrom_read_toc_raw(total_sectors, buf, msf, start_track);
+        if (s->ntracks) {
+            len = cdrom_read_toc_raw_starts(total_sectors, buf, msf,
+                                            start_track, s->track_starts,
+                                            s->ntracks);
+        } else {
+            len = cdrom_read_toc_raw(total_sectors, buf, msf, start_track);
+        }
         if (len < 0)
             goto error_cmd;
         ide_atapi_cmd_reply(s, len, max_len);
@@ -1133,6 +1451,62 @@ static void cmd_read_toc_pma_atip(IDEState *s, uint8_t* buf)
         ide_atapi_cmd_error(s, ILLEGAL_REQUEST,
                             ASC_INV_FIELD_IN_CMD_PACKET);
     }
+}
+
+/*
+ * READ SUB-CHANNEL of a CD image with tracks: the position of the last
+ * sector read. There is no audio playback, so audio status is "none".
+ */
+static void cmd_read_subchannel(IDEState *s, uint8_t *buf)
+{
+    int max_len = lduw_be_p(buf + 7);
+    bool msf = (buf[1] >> 1) & 1;
+    bool subq = buf[2] & 0x40;
+    int format = buf[3];
+    const BlockCdTrack *t;
+    int64_t lba;
+    int len = 4;
+
+    if (!cd_image_toc(s)) {
+        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_ILLEGAL_OPCODE);
+        return;
+    }
+
+    memset(buf, 0, 24);
+    buf[1] = 0x15; /* no audio status */
+
+    if (subq) {
+        switch (format) {
+        case 1: /* current position */
+            lba = s->cd_last_lba;
+            t = cd_image_track(s, lba);
+            buf[4] = 1;
+            buf[5] = 0x10 | (t->control & 0x0f);
+            buf[6] = t->number;
+            buf[7] = lba >= t->start ? 1 : 0;
+            if (msf) {
+                lba_to_msf(buf + 9, lba);
+                lba_to_msf(buf + 13, lba - t->start - 150);
+            } else {
+                stl_be_p(buf + 8, lba);
+                stl_be_p(buf + 12, lba - t->start);
+            }
+            len = 16;
+            break;
+        case 2: /* media catalogue number: none */
+        case 3: /* track ISRC: none */
+            buf[4] = format;
+            len = 24;
+            break;
+        default:
+            ide_atapi_cmd_error(s, ILLEGAL_REQUEST,
+                                ASC_INV_FIELD_IN_CMD_PACKET);
+            return;
+        }
+    }
+
+    stw_be_p(buf + 2, len - 4);
+    ide_atapi_cmd_reply(s, len, max_len);
 }
 
 static void cmd_read_cdvd_capacity(IDEState *s, uint8_t* buf)
@@ -1166,6 +1540,24 @@ static void cmd_read_disc_information(IDEState *s, uint8_t* buf)
     buf[6] = 1;   /* last track of last session */
     buf[7] = 0x20; /* unrestricted use */
     buf[8] = 0x00; /* CD-ROM or DVD-ROM */
+
+    if (cd_image_toc(s)) {
+        const BlockCdToc *toc = s->cd_toc;
+        const BlockCdTrack *last = &toc->tracks[toc->n_tracks - 1];
+        int first_last = last->number;
+
+        for (int i = 0; i < toc->n_tracks; i++) {
+            if (toc->tracks[i].session == toc->last_session) {
+                first_last = toc->tracks[i].number;
+                break;
+            }
+        }
+        buf[3] = toc->tracks[0].number;
+        buf[4] = toc->last_session - toc->first_session + 1;
+        buf[5] = first_last;
+        buf[6] = last->number;
+        buf[8] = toc->disc_type;
+    }
     /* 9-10-11: most significant byte corresponding bytes 4-5-6 */
     /* 12-23: not meaningful for CD-ROM or DVD-ROM */
     /* 24-31: disc bar code */
@@ -1263,6 +1655,11 @@ enum {
      * handler level instead.
      */
     CONDDATA = 0x08,
+    /*
+     * SFF8020 - Only on a bus with atapi-sff8020: commands that older
+     * drives answer and QEMU's drive otherwise refuses.
+     */
+    SFF8020 = 0x10,
 };
 
 static const struct AtapiCmd {
@@ -1272,15 +1669,19 @@ static const struct AtapiCmd {
     [ 0x00 ] = { cmd_test_unit_ready,               CHECK_READY | NONDATA },
     [ 0x03 ] = { cmd_request_sense,                 ALLOW_UA },
     [ 0x12 ] = { cmd_inquiry,                       ALLOW_UA },
+    [ 0x15 ] = { cmd_mode_select, /* (6) */         SFF8020 },
     [ 0x1b ] = { cmd_start_stop_unit,               NONDATA }, /* [1] */
     [ 0x1e ] = { cmd_prevent_allow_medium_removal,  NONDATA },
     [ 0x25 ] = { cmd_read_cdvd_capacity,            CHECK_READY },
     [ 0x28 ] = { cmd_read, /* (10) */               CHECK_READY },
     [ 0x2b ] = { cmd_seek,                          CHECK_READY | NONDATA },
+    [ 0x42 ] = { cmd_read_subchannel,               CHECK_READY },
     [ 0x43 ] = { cmd_read_toc_pma_atip,             CHECK_READY },
+    [ 0x44 ] = { cmd_read_header,                   CHECK_READY | SFF8020 },
     [ 0x46 ] = { cmd_get_configuration,             ALLOW_UA },
     [ 0x4a ] = { cmd_get_event_status_notification, ALLOW_UA },
     [ 0x51 ] = { cmd_read_disc_information,         CHECK_READY },
+    [ 0x55 ] = { cmd_mode_select, /* (10) */        SFF8020 },
     [ 0x5a ] = { cmd_mode_sense, /* (10) */         0 },
     [ 0xa8 ] = { cmd_read, /* (12) */               CHECK_READY },
     [ 0xad ] = { cmd_read_dvd_structure,            CHECK_READY },
@@ -1293,9 +1694,18 @@ static const struct AtapiCmd {
 void ide_atapi_cmd(IDEState *s)
 {
     uint8_t *buf = s->io_buffer;
-    const struct AtapiCmd *cmd = &atapi_cmd_table[s->io_buffer[0]];
+    struct AtapiCmd known = atapi_cmd_table[s->io_buffer[0]];
+    const struct AtapiCmd *cmd = &known;
+
+    /* without atapi-sff8020, these are unknown commands, as before */
+    if ((known.flags & SFF8020) && !s->bus->atapi_sff8020) {
+        known = (struct AtapiCmd) { 0 };
+    }
 
     trace_ide_atapi_cmd(s, s->io_buffer[0]);
+
+    /* only READ CD of a CD image with tracks reads raw sectors */
+    s->cd_raw = false;
 
     if (trace_event_get_state_backends(TRACE_IDE_ATAPI_CMD_PACKET)) {
         g_autoptr(GString) str =
@@ -1307,11 +1717,17 @@ void ide_atapi_cmd(IDEState *s)
      * If there's a UNIT_ATTENTION condition pending, only command flagged with
      * ALLOW_UA are allowed to complete. with other commands getting a CHECK
      * condition response unless a higher priority status, defined by the drive
-     * here, is pending.
+     * here, is pending. As on a drive with UA_INTLCK_CTRL 00b, the default,
+     * the condition goes once a CHECK condition has reported it: a guest that
+     * retries without REQUEST SENSE gets on with the next command.
      */
     if (s->sense_key == UNIT_ATTENTION && !(cmd->flags & ALLOW_UA)) {
-        ide_atapi_cmd_check_status(s);
-        return;
+        if (!s->ua_reported) {
+            ide_atapi_cmd_check_status(s);
+            return;
+        }
+        s->sense_key = NO_SENSE;
+        s->ua_reported = false;
     }
     /*
      * When a CD gets changed, we have to report an ejected state and

@@ -51,6 +51,11 @@ struct PCIIDEState {
     BMDMAState bmdma[2];
     qemu_irq isa_irq[2];
     uint32_t secondary; /* used only for cmd646 */
+    uint8_t intrq; /* used only for cmd646: INTRQ of channel n in bit n */
+    bool strict_ata; /* given to both buses by bmdma_init() */
+    bool srst_busy;  /* the same */
+    bool float_high; /* the same */
+    bool sync_pio;   /* the same */
     MemoryRegion bmdma_bar;
     MemoryRegion cmd_bar[2];
     MemoryRegion data_bar[2];

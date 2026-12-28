@@ -30,6 +30,10 @@
 #include "exec/cpu-interrupt.h"
 #include "exec/page-protection.h"
 #include "exec/mmap-lock.h"
+#include "exec/debug-cond.h"
+#include "exec/excp-watch.h"
+#include "exec/tb-history.h"
+#include "exec/tb-cover.h"
 #include "exec/translation-block.h"
 #include "tcg/tcg.h"
 #include "qemu/atomic.h"
@@ -315,13 +319,20 @@ static bool check_for_breakpoints_slow(CPUState *cpu, vaddr pc,
     QTAILQ_FOREACH(bp, &cpu->breakpoints, entry) {
         /*
          * If we have an exact pc match, trigger the breakpoint.
-         * Otherwise, note matches within the page.
+         * Otherwise, note matches within the page.  A breakpoint with a
+         * mask (the MCP debug tools) compares only those bits.
          */
-        if (pc == bp->pc) {
+        if (cpu_breakpoint_match(bp, pc)) {
             bool match_bp = false;
 
             if (bp->flags & BP_GDB) {
-                match_bp = true;
+                /*
+                 * The MCP debug tools may stop only when a condition
+                 * holds.  Else the instruction runs alone, so the next
+                 * arrival looks again.
+                 */
+                match_bp = cpu_debug_bp_ok(cpu);
+                match_page |= !match_bp;
             } else if (bp->flags & BP_CPU) {
 #ifdef CONFIG_USER_ONLY
                 g_assert_not_reached();
@@ -336,7 +347,7 @@ static bool check_for_breakpoints_slow(CPUState *cpu, vaddr pc,
                 cpu->exception_index = EXCP_DEBUG;
                 return true;
             }
-        } else if (((pc ^ bp->pc) & TARGET_PAGE_MASK) == 0) {
+        } else if (((pc ^ bp->pc) & bp->mask & TARGET_PAGE_MASK) == 0) {
             match_page = true;
         }
     }
@@ -388,6 +399,15 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
      */
     cpu->neg.can_do_io = true;
 
+    /*
+     * The MCP debug tools work out their condition once for each arrival
+     * at a breakpoint (debug-cond.h).  A lookup that misses goes on to
+     * cpu_exec_loop, which would look at it again: leave it all to that.
+     */
+    if (unlikely(cpu->debug_cond)) {
+        return tcg_code_gen_epilogue;
+    }
+
     TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
     s.cflags = curr_cflags(cpu);
 
@@ -402,6 +422,12 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
 
     if (qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
         log_cpu_exec(s.pc, cpu, tb);
+    }
+    if (unlikely(cpu->tb_history)) {
+        cpu_tb_history_add(cpu->tb_history, s.pc, tb->size);
+    }
+    if (unlikely(cpu->tb_cover)) {
+        cpu_tb_cover_add(cpu->tb_cover, s.pc, tb_page_addr0(tb), tb->size);
     }
 
     return tb->tc.ptr;
@@ -436,6 +462,17 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
 
     if (qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
         log_cpu_exec(log_pc(cpu, itb), cpu, itb);
+    }
+    /*
+     * A block with interrupts kept away runs part of one that stopped
+     * partway, for a watchpoint or I/O: that is not a new place.
+     */
+    if (unlikely(cpu->tb_history) && !(tb_cflags(itb) & CF_NOIRQ)) {
+        cpu_tb_history_add(cpu->tb_history, log_pc(cpu, itb), itb->size);
+    }
+    if (unlikely(cpu->tb_cover) && !(tb_cflags(itb) & CF_NOIRQ)) {
+        cpu_tb_cover_add(cpu->tb_cover, log_pc(cpu, itb), tb_page_addr0(itb),
+                         itb->size);
     }
 
     qemu_thread_jit_execute();
@@ -514,8 +551,14 @@ static void cpu_exec_exit(CPUState *cpu)
 
 static void cpu_exec_longjmp_cleanup(CPUState *cpu)
 {
+    const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
+
     /* Non-buggy compilers preserve this; assert the correct value. */
     g_assert(cpu == current_cpu);
+
+    if (tcg_ops->cpu_exec_longjmp_cleanup) {
+        tcg_ops->cpu_exec_longjmp_cleanup(cpu);
+    }
 
 #ifdef CONFIG_USER_ONLY
     clear_helper_retaddr();
@@ -733,13 +776,31 @@ static inline bool cpu_handle_exception(CPUState *cpu, int *excp)
 #else
     if (replay_exception()) {
         const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
+        CPUExcpWatch *w = cpu->excp_watch;
+        int32_t taken = cpu->exception_index;
+        vaddr from = unlikely(w) ? cpu->cc->get_pc(cpu) : 0;
+        bool stop;
 
-        bql_lock();
-        tcg_ops->do_interrupt(cpu);
-        bql_unlock();
+        if (tcg_ops->do_interrupt_no_bql) {
+            tcg_ops->do_interrupt(cpu);
+        } else {
+            bql_lock();
+            tcg_ops->do_interrupt(cpu);
+            bql_unlock();
+        }
+        qatomic_set(&cpu->exceptions_taken, cpu->exceptions_taken + 1);
         cpu->exception_index = -1;
 
-        if (unlikely(cpu_single_stepping(cpu))) {
+        /* the MCP debug tools stop in the handler (excp-watch.h) */
+        stop = unlikely(w) && cpu_excp_watch_match(w, taken) &&
+               cpu_debug_cond_ok(cpu);
+        if (stop) {
+            w->number = taken;
+            w->from = from;
+            w->to = cpu->cc->get_pc(cpu);
+            w->hit = true;
+        }
+        if (unlikely(cpu_single_stepping(cpu) || stop)) {
             /*
              * After processing the exception, ensure an EXCP_DEBUG is
              * raised when single-stepping so that GDB doesn't miss the
@@ -811,9 +872,11 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
         bql_lock();
         if (cpu_test_interrupt(cpu, CPU_INTERRUPT_DEBUG)) {
             cpu_reset_interrupt(cpu, CPU_INTERRUPT_DEBUG);
-            cpu->exception_index = EXCP_DEBUG;
-            bql_unlock();
-            return true;
+            if (cpu_debug_watch_ok(cpu)) {
+                cpu->exception_index = EXCP_DEBUG;
+                bql_unlock();
+                return true;
+            }
         }
         if (replay_mode == REPLAY_MODE_PLAY && !replay_has_interrupt()) {
             /* Do nothing */
@@ -847,6 +910,8 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
              * and via longjmp via cpu_loop_exit.
              */
             if (tcg_ops->cpu_exec_interrupt(cpu, interrupt_request)) {
+                qatomic_set(&cpu->exceptions_taken,
+                            cpu->exceptions_taken + 1);
                 if (!tcg_ops->need_replay_interrupt ||
                     tcg_ops->need_replay_interrupt(interrupt_request)) {
                     replay_interrupt();

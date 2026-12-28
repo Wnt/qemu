@@ -85,15 +85,28 @@ static int get_physical_address(CPUSPARCState *env, CPUTLBEntryFull *full,
     is_user = mmu_idx == MMU_USER_IDX;
 
     if (mmu_idx == MMU_PHYS_IDX) {
+        /*
+         * In boot mode a fetch and a load from one address go to different
+         * places, the PROM and the bus, but share a TLB entry here. With
+         * buserr-trap, where a load from nothing traps, keep them apart: a
+         * fetch's entry serves fetches only and a load's or store's data
+         * only. Otherwise a load from the page of the trap table finds the
+         * PROM there instead of a time-out, and a fetch after a load from
+         * that page runs whatever the bus returned.
+         */
+        bool split = (env->def.features & CPU_FEATURE_BUSERR_TRAP) &&
+                     (env->mmuregs[0] & env->def.mmu_bm);
+
         full->lg_page_size = TARGET_PAGE_BITS;
         /* Boot mode: instruction fetches are taken from PROM */
         if (rw == 2 && (env->mmuregs[0] & env->def.mmu_bm)) {
             full->phys_addr = env->prom_addr | (address & 0x7ffffULL);
-            full->prot = PAGE_READ | PAGE_EXEC;
+            full->prot = split ? PAGE_EXEC : PAGE_READ | PAGE_EXEC;
             return 0;
         }
         full->phys_addr = address;
-        full->prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
+        full->prot = split ? PAGE_READ | PAGE_WRITE
+                           : PAGE_READ | PAGE_WRITE | PAGE_EXEC;
         return 0;
     }
 
@@ -210,6 +223,42 @@ static int get_physical_address(CPUSPARCState *env, CPUTLBEntryFull *full,
     return error_code;
 }
 
+/*
+ * Called before a write changes the context register: remember how the old
+ * context translates the page of the instruction that writes it.
+ *
+ * A kernel can switch to another context for a moment with traps disabled,
+ * to flush that context from the TLB, and back, all within one page of its
+ * text, which every context maps. Solaris 2.1 (srmmu_l1setup) does so for
+ * a context whose new level 1 table it hasn't filled yet: it writes the
+ * context table entry first and copies the kernel's entries into the table
+ * after the flush (2.2 copies first). On the SuperSPARC the instructions
+ * that follow in the same page still execute. Here the context change
+ * flushes the whole TLB, the next fetch walks the new context's tables,
+ * finds nothing and, with traps disabled, stops the machine (trap 0x21 in
+ * error state).
+ */
+void sparc_hold_ifetch_page(CPUSPARCState *env)
+{
+    CPUTLBEntryFull full = {};
+    int access_index;
+    int mmu_idx = cpu_mmu_index(env_cpu(env), true);
+    target_ulong va = env->pc & TARGET_PAGE_MASK;
+
+    env->ifetch_hold_valid = false;
+    if (mmu_idx == MMU_PHYS_IDX ||
+        get_physical_address(env, &full, &access_index, va,
+                             MMU_INST_FETCH, mmu_idx) != 0) {
+        return;
+    }
+    env->ifetch_hold_valid = true;
+    env->ifetch_hold_mmu_idx = mmu_idx;
+    env->ifetch_hold_vaddr = va;
+    env->ifetch_hold_paddr = full.phys_addr;
+    env->ifetch_hold_prot = full.prot & PAGE_EXEC;
+    env->ifetch_hold_lg_page_size = full.lg_page_size;
+}
+
 /* Perform address translation */
 bool sparc_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                         MMUAccessType access_type, int mmu_idx,
@@ -219,14 +268,6 @@ bool sparc_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
     CPUTLBEntryFull full = {};
     target_ulong vaddr;
     int error_code = 0, access_index;
-
-    /*
-     * TODO: If we ever need tlb_vaddr_to_host for this target,
-     * then we must figure out how to manipulate FSR and FAR
-     * when both MMU_NF and probe are set.  In the meantime,
-     * do not support this use case.
-     */
-    assert(!probe);
 
     address &= TARGET_PAGE_MASK;
     error_code = get_physical_address(env, &full, &access_index,
@@ -241,6 +282,39 @@ bool sparc_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
         return true;
     }
 
+    /*
+     * A probe (the idle helpers read kernel variables with
+     * probe_access_flags) finds no mapping: say so, without a trap, a
+     * change to the fault status and address registers, or a no-fault
+     * mapping. It only comes here when the page is not in the TLB, as
+     * after the kernel flushed it.
+     */
+    if (probe) {
+        return false;
+    }
+
+    /*
+     * An instruction fetch with traps disabled in the page that was being
+     * executed when the context changed, which the new context doesn't
+     * map: go on with the old translation (sparc_hold_ifetch_page). Without
+     * it the fetch would go to neverland below and stop the machine.
+     */
+    if (access_type == MMU_INST_FETCH && env->psret == 0 &&
+        env->ifetch_hold_valid && env->ifetch_hold_vaddr == address &&
+        env->ifetch_hold_mmu_idx == mmu_idx) {
+        full.phys_addr = env->ifetch_hold_paddr;
+        full.prot = env->ifetch_hold_prot;
+        full.lg_page_size = env->ifetch_hold_lg_page_size;
+        qemu_log_mask(CPU_LOG_MMU,
+                      "Translate at %" VADDR_PRIx " -> " HWADDR_FMT_plx
+                      " held from the previous context\n",
+                      address, full.phys_addr);
+        trace_sparc_mmu_ifetch_hold(address, env->mmuregs[2],
+                                    full.phys_addr);
+        tlb_set_page_full(cs, mmu_idx, vaddr, &full);
+        return true;
+    }
+
     if (env->mmuregs[3]) { /* Fault status register */
         env->mmuregs[3] = 1; /* overflow (not read before another fault) */
     }
@@ -248,10 +322,13 @@ bool sparc_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
     env->mmuregs[4] = address; /* Fault address register */
 
     if ((env->mmuregs[0] & MMU_NF) || env->psret == 0)  {
-        /* No fault mode: if a mapping is available, just override
-           permissions. If no mapping is available, redirect accesses to
-           neverland. Fake/overridden mappings will be flushed when
-           switching to normal mode. */
+        /*
+         * No fault mode: if a mapping is available, just override
+         * permissions. If no mapping is available, redirect accesses to
+         * neverland. Fake/overridden mappings will be flushed when
+         * switching to normal mode (helper_st_asi, ASI_M_MMUREGS).
+         */
+        env->mmu_nf_entries = true;
         full.prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
         tlb_set_page_full(cs, mmu_idx, vaddr, &full);
         return true;
@@ -747,6 +824,26 @@ static int get_physical_address(CPUSPARCState *env, CPUTLBEntryFull *full,
        everything when an entry is evicted.  */
     full->lg_page_size = TARGET_PAGE_BITS;
 
+#if !defined(CONFIG_USER_ONLY)
+    if (env->hv_native) {
+        /* debugger / non-faulting lookups: no fault area, no trap */
+        SparcHvFault f;
+        hwaddr pa;
+        int prot;
+        bool bswap;
+
+        if (!sparc_hv_mmu_translate(env, address,
+                                    rw == 2 ? MMU_INST_FETCH :
+                                    rw == 1 ? MMU_DATA_STORE : MMU_DATA_LOAD,
+                                    mmu_idx, &pa, &prot, &bswap, &f)) {
+            return 1;
+        }
+        full->phys_addr = pa;
+        full->prot = prot;
+        return 0;
+    }
+#endif
+
     /* safety net to catch wrong softmmu index use from dynamic code */
     if (env->tl > 0 && mmu_idx != MMU_NUCLEUS_IDX) {
         if (rw == 2) {
@@ -775,6 +872,53 @@ static int get_physical_address(CPUSPARCState *env, CPUTLBEntryFull *full,
     }
 }
 
+#if !defined(CONFIG_USER_ONLY)
+/*
+ * Native sun4v hypervisor (hv_native.c): the guest-visible MMU.  A failed
+ * translation is described in the guest's MMU fault status area and then
+ * taken as the trap the sun4v architecture prescribes.
+ */
+static bool hv_tlb_fill(CPUState *cs, vaddr address, MMUAccessType access_type,
+                        int mmu_idx, bool probe, uintptr_t retaddr)
+{
+    CPUSPARCState *env = cpu_env(cs);
+    CPUTLBEntryFull full = {};
+    SparcHvFault f;
+    hwaddr pa;
+    int prot;
+    bool bswap;
+
+    if (sparc_hv_mmu_translate(env, address, access_type, mmu_idx, &pa, &prot,
+                               &bswap, &f)) {
+        full.phys_addr = pa & TARGET_PAGE_MASK;
+        full.prot = prot;
+        full.lg_page_size = TARGET_PAGE_BITS;
+        if (f.uncached) {
+            /*
+             * A non-cacheable page: a sub-page entry makes QEMU repeat this
+             * translation on every access, so that an atomic on it is always
+             * seen by hv_translate() (hv_atomic) and not served by the TLB.
+             */
+            full.lg_page_size = TARGET_PAGE_BITS - 1;
+        }
+        if (bswap) {
+            full.tlb_fill_flags |= TLB_BSWAP;
+        }
+        if (f.big) {
+            env->hv_mmu.big_cached = true;
+        }
+        tlb_set_page_full(cs, mmu_idx, address & TARGET_PAGE_MASK, &full);
+        return true;
+    }
+    if (probe) {
+        return false;
+    }
+    sparc_hv_mmu_fault(env, &f);
+    cs->exception_index = f.tt;
+    cpu_loop_exit_restore(cs, retaddr);
+}
+#endif
+
 /* Perform address translation */
 bool sparc_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                         MMUAccessType access_type, int mmu_idx,
@@ -783,6 +927,12 @@ bool sparc_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
     CPUSPARCState *env = cpu_env(cs);
     CPUTLBEntryFull full = {};
     int error_code = 0, access_index;
+
+#if !defined(CONFIG_USER_ONLY)
+    if (env->hv_native) {
+        return hv_tlb_fill(cs, address, access_type, mmu_idx, probe, retaddr);
+    }
+#endif
 
     address &= TARGET_PAGE_MASK;
     error_code = get_physical_address(env, &full, &access_index,
@@ -938,6 +1088,10 @@ G_NORETURN void sparc_cpu_do_unaligned_access(CPUState *cs, vaddr addr,
     CPUSPARCState *env = cpu_env(cs);
 
 #ifdef TARGET_SPARC64
+    if (env->hv_native) {
+        /* mem_address_not_aligned: DFA and DFC (spec 3.0 table 14.4) */
+        sparc_hv_mmu_note_dfault(env, addr, mmu_idx);
+    }
     env->dmmu.sfsr = build_sfsr(env, mmu_idx, access_type);
     env->dmmu.sfar = addr;
 #else

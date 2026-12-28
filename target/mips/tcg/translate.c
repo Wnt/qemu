@@ -1514,6 +1514,20 @@ void check_cp1_64bitmode(DisasContext *ctx)
 }
 
 /*
+ * 64-bit integer (L format) conversions. MIPS III/IV CPUs also execute them
+ * with FR=0, the operand living in an even/odd register pair like a double.
+ */
+static void check_cp1_l_fmt(DisasContext *ctx, int regs)
+{
+    if (ctx->insn_flags & ISA_MIPS_R1) {
+        check_cp1_64bitmode(ctx);
+        return;
+    }
+    check_insn(ctx, ISA_MIPS3);
+    check_cp1_registers(ctx, regs);
+}
+
+/*
  * Verify if floating point register is valid; an operation is not defined
  * if bit 0 of any register specification is set and the FR bit in the
  * Status register equals zero, since the register numbers specify an
@@ -4946,6 +4960,11 @@ static inline void gen_mtc0_store32(TCGv arg, target_ulong off)
     tcg_gen_st_i32(t0, tcg_env, off);
 }
 
+static inline bool disas_r3000_mmu(DisasContext *ctx)
+{
+    return ctx->mmu_type == MMU_TYPE_R3000 && !(ctx->insn_flags & INSN_R3000);
+}
+
 #define CP0_CHECK(c)                            \
     do {                                        \
         if (!(c)) {                             \
@@ -5143,12 +5162,24 @@ static inline void gen_mfc0_unimplemented(DisasContext *ctx, TCGv arg)
     }
 }
 
+/*
+ * The R2000/R3000 has Index, Random, EntryLo, Context, BadVAddr, EntryHi,
+ * Status, Cause, EPC and PRId.
+ */
+static bool r3000_has_cp0_reg(DisasContext *ctx, int reg)
+{
+    return !(ctx->insn_flags & INSN_R3000) || ((1u << reg) & 0xf517);
+}
+
 static void gen_mfc0(DisasContext *ctx, TCGv arg, int reg, int sel)
 {
     const char *register_name = "invalid";
 
     if (sel != 0) {
         check_insn(ctx, ISA_MIPS_R1);
+    }
+    if (!r3000_has_cp0_reg(ctx, reg)) {
+        goto cp0_unimplemented;
     }
 
     switch (reg) {
@@ -5186,7 +5217,14 @@ static void gen_mfc0(DisasContext *ctx, TCGv arg, int reg, int sel)
         switch (sel) {
         case CP0_REG01__RANDOM:
             CP0_CHECK(!(ctx->insn_flags & ISA_MIPS_R6));
-            gen_helper_mfc0_random(arg, tcg_env);
+            if (ctx->insn_flags & INSN_R3000) {
+                gen_helper_r3k_mfc0_random(arg, tcg_env,
+                                tcg_constant_i32(ctx->base.num_insns));
+            } else if (disas_r3000_mmu(ctx)) {
+                gen_helper_mfc0_random_r3000(arg, tcg_env);
+            } else {
+                gen_helper_mfc0_random(arg, tcg_env);
+            }
             register_name = "Random";
             break;
         case CP0_REG01__VPECONTROL:
@@ -5908,11 +5946,19 @@ static void gen_mtc0(DisasContext *ctx, TCGv arg, int reg, int sel)
 
     icount = translator_io_start(&ctx->base);
 
+    if (!r3000_has_cp0_reg(ctx, reg)) {
+        goto cp0_unimplemented;
+    }
+
     switch (reg) {
     case CP0_REGISTER_00:
         switch (sel) {
         case CP0_REG00__INDEX:
-            gen_helper_mtc0_index(tcg_env, arg);
+            if (disas_r3000_mmu(ctx)) {
+                gen_helper_mtc0_index_r3000(tcg_env, arg);
+            } else {
+                gen_helper_mtc0_index(tcg_env, arg);
+            }
             register_name = "Index";
             break;
         case CP0_REG00__MVPCONTROL:
@@ -5989,7 +6035,11 @@ static void gen_mtc0(DisasContext *ctx, TCGv arg, int reg, int sel)
     case CP0_REGISTER_02:
         switch (sel) {
         case CP0_REG02__ENTRYLO0:
-            gen_helper_mtc0_entrylo0(tcg_env, arg);
+            if (disas_r3000_mmu(ctx)) {
+                gen_helper_mtc0_entrylo_r3000(tcg_env, arg);
+            } else {
+                gen_helper_mtc0_entrylo0(tcg_env, arg);
+            }
             register_name = "EntryLo0";
             break;
         case CP0_REG02__TCSTATUS:
@@ -6049,7 +6099,11 @@ static void gen_mtc0(DisasContext *ctx, TCGv arg, int reg, int sel)
     case CP0_REGISTER_04:
         switch (sel) {
         case CP0_REG04__CONTEXT:
-            gen_helper_mtc0_context(tcg_env, arg);
+            if (disas_r3000_mmu(ctx)) {
+                gen_helper_mtc0_context_r3000(tcg_env, arg);
+            } else {
+                gen_helper_mtc0_context(tcg_env, arg);
+            }
             register_name = "Context";
             break;
         case CP0_REG04__CONTEXTCONFIG:
@@ -6205,7 +6259,11 @@ static void gen_mtc0(DisasContext *ctx, TCGv arg, int reg, int sel)
     case CP0_REGISTER_10:
         switch (sel) {
         case CP0_REG10__ENTRYHI:
-            gen_helper_mtc0_entryhi(tcg_env, arg);
+            if (disas_r3000_mmu(ctx)) {
+                gen_helper_mtc0_entryhi_r3000(tcg_env, arg);
+            } else {
+                gen_helper_mtc0_entryhi(tcg_env, arg);
+            }
             register_name = "EntryHi";
             break;
         default:
@@ -6693,7 +6751,11 @@ static void gen_dmfc0(DisasContext *ctx, TCGv arg, int reg, int sel)
         switch (sel) {
         case CP0_REG01__RANDOM:
             CP0_CHECK(!(ctx->insn_flags & ISA_MIPS_R6));
-            gen_helper_mfc0_random(arg, tcg_env);
+            if (disas_r3000_mmu(ctx)) {
+                gen_helper_mfc0_random_r3000(arg, tcg_env);
+            } else {
+                gen_helper_mfc0_random(arg, tcg_env);
+            }
             register_name = "Random";
             break;
         case CP0_REG01__VPECONTROL:
@@ -7379,7 +7441,11 @@ static void gen_dmtc0(DisasContext *ctx, TCGv arg, int reg, int sel)
     case CP0_REGISTER_00:
         switch (sel) {
         case CP0_REG00__INDEX:
-            gen_helper_mtc0_index(tcg_env, arg);
+            if (disas_r3000_mmu(ctx)) {
+                gen_helper_mtc0_index_r3000(tcg_env, arg);
+            } else {
+                gen_helper_mtc0_index(tcg_env, arg);
+            }
             register_name = "Index";
             break;
         case CP0_REG00__MVPCONTROL:
@@ -7516,7 +7582,11 @@ static void gen_dmtc0(DisasContext *ctx, TCGv arg, int reg, int sel)
     case CP0_REGISTER_04:
         switch (sel) {
         case CP0_REG04__CONTEXT:
-            gen_helper_mtc0_context(tcg_env, arg);
+            if (disas_r3000_mmu(ctx)) {
+                gen_helper_mtc0_context_r3000(tcg_env, arg);
+            } else {
+                gen_helper_mtc0_context(tcg_env, arg);
+            }
             register_name = "Context";
             break;
         case CP0_REG04__CONTEXTCONFIG:
@@ -7673,7 +7743,11 @@ static void gen_dmtc0(DisasContext *ctx, TCGv arg, int reg, int sel)
     case CP0_REGISTER_10:
         switch (sel) {
         case CP0_REG10__ENTRYHI:
-            gen_helper_mtc0_entryhi(tcg_env, arg);
+            if (disas_r3000_mmu(ctx)) {
+                gen_helper_mtc0_entryhi_r3000(tcg_env, arg);
+            } else {
+                gen_helper_mtc0_entryhi(tcg_env, arg);
+            }
             register_name = "EntryHi";
             break;
         default:
@@ -8659,6 +8733,26 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
         }
         gen_helper_tlbr(tcg_env);
         break;
+    case OPC_RFE:
+        opn = "rfe";
+        if (ctx->insn_flags & INSN_R3000) {
+            save_cpu_state(ctx, 1);
+            gen_helper_rfe(tcg_env);
+            /*
+             * The mode may change. RFE is usually in the delay slot of a JR,
+             * which ends the TB anyway; DISAS_EXIT makes the branch keep the
+             * new hflags.
+             */
+            if (!(ctx->hflags & MIPS_HFLAG_BMASK)) {
+                gen_save_pc(ctx->base.pc_next + 4);
+            }
+        } else if (disas_r3000_mmu(ctx)) {
+            gen_helper_rfe(tcg_env);
+        } else {
+            goto die;
+        }
+        ctx->base.is_jmp = DISAS_EXIT;
+        break;
     case OPC_ERET: /* OPC_ERETNC */
         if ((ctx->insn_flags & ISA_MIPS_R6) &&
             (ctx->hflags & MIPS_HFLAG_BMASK)) {
@@ -9407,7 +9501,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
         }
         break;
     case OPC_ROUND_L_S:
-        check_cp1_64bitmode(ctx);
+        check_cp1_l_fmt(ctx, fd);
         {
             TCGv_i32 fp32 = tcg_temp_new_i32();
             TCGv_i64 fp64 = tcg_temp_new_i64();
@@ -9422,7 +9516,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
         }
         break;
     case OPC_TRUNC_L_S:
-        check_cp1_64bitmode(ctx);
+        check_cp1_l_fmt(ctx, fd);
         {
             TCGv_i32 fp32 = tcg_temp_new_i32();
             TCGv_i64 fp64 = tcg_temp_new_i64();
@@ -9437,7 +9531,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
         }
         break;
     case OPC_CEIL_L_S:
-        check_cp1_64bitmode(ctx);
+        check_cp1_l_fmt(ctx, fd);
         {
             TCGv_i32 fp32 = tcg_temp_new_i32();
             TCGv_i64 fp64 = tcg_temp_new_i64();
@@ -9452,7 +9546,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
         }
         break;
     case OPC_FLOOR_L_S:
-        check_cp1_64bitmode(ctx);
+        check_cp1_l_fmt(ctx, fd);
         {
             TCGv_i32 fp32 = tcg_temp_new_i32();
             TCGv_i64 fp64 = tcg_temp_new_i64();
@@ -9741,7 +9835,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
         }
         break;
     case OPC_CVT_L_S:
-        check_cp1_64bitmode(ctx);
+        check_cp1_l_fmt(ctx, fd);
         {
             TCGv_i32 fp32 = tcg_temp_new_i32();
             TCGv_i64 fp64 = tcg_temp_new_i64();
@@ -9887,7 +9981,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
         }
         break;
     case OPC_ROUND_L_D:
-        check_cp1_64bitmode(ctx);
+        check_cp1_l_fmt(ctx, fs | fd);
         {
             TCGv_i64 fp0 = tcg_temp_new_i64();
 
@@ -9901,7 +9995,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
         }
         break;
     case OPC_TRUNC_L_D:
-        check_cp1_64bitmode(ctx);
+        check_cp1_l_fmt(ctx, fs | fd);
         {
             TCGv_i64 fp0 = tcg_temp_new_i64();
 
@@ -9915,7 +10009,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
         }
         break;
     case OPC_CEIL_L_D:
-        check_cp1_64bitmode(ctx);
+        check_cp1_l_fmt(ctx, fs | fd);
         {
             TCGv_i64 fp0 = tcg_temp_new_i64();
 
@@ -9929,7 +10023,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
         }
         break;
     case OPC_FLOOR_L_D:
-        check_cp1_64bitmode(ctx);
+        check_cp1_l_fmt(ctx, fs | fd);
         {
             TCGv_i64 fp0 = tcg_temp_new_i64();
 
@@ -10250,7 +10344,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
         }
         break;
     case OPC_CVT_L_D:
-        check_cp1_64bitmode(ctx);
+        check_cp1_l_fmt(ctx, fs | fd);
         {
             TCGv_i64 fp0 = tcg_temp_new_i64();
 
@@ -10284,7 +10378,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
         }
         break;
     case OPC_CVT_S_L:
-        check_cp1_64bitmode(ctx);
+        check_cp1_l_fmt(ctx, fs);
         {
             TCGv_i32 fp32 = tcg_temp_new_i32();
             TCGv_i64 fp64 = tcg_temp_new_i64();
@@ -10295,7 +10389,7 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
         }
         break;
     case OPC_CVT_D_L:
-        check_cp1_64bitmode(ctx);
+        check_cp1_l_fmt(ctx, fs | fd);
         {
             TCGv_i64 fp0 = tcg_temp_new_i64();
 
@@ -13315,6 +13409,15 @@ static void decode_opc_special(CPUMIPSState *env, DisasContext *ctx)
 #endif
         break;
     case OPC_SYSCALL:
+#ifndef CONFIG_USER_ONLY
+        if (ctx->hostcall && !(ctx->hflags & MIPS_HFLAG_BMASK) &&
+            (ctx->hflags & MIPS_HFLAG_KSU) == MIPS_HFLAG_UM) {
+            /* this raises the exception if the board doesn't want the call */
+            save_cpu_state(ctx, 1);
+            gen_helper_hostcall(tcg_env);
+            break;
+        }
+#endif
         generate_exception_end(ctx, EXCP_SYSCALL);
         break;
     case OPC_BREAK:
@@ -14471,6 +14574,22 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
     case OPC_CP0:
         check_cp0_enabled(ctx);
         op1 = MASK_CP0(ctx->opcode);
+        if (op1 == OPC_MFTR && (ctx->insn_flags & INSN_R3000)) {
+            /*
+             * BC0F/BC0T: CpCond0 tells that the write buffer is empty.
+             * There is no write buffer here, so it is always true.
+             */
+            int32_t offset = (int16_t)ctx->opcode * 4;
+
+            if (rt == 0) {
+                gen_compute_branch(ctx, OPC_BNE, 4, 0, 0, offset, 4);
+            } else if (rt == 1) {
+                gen_compute_branch(ctx, OPC_BEQ, 4, 0, 0, offset, 4);
+            } else {
+                gen_reserved_instruction(ctx);
+            }
+            break;
+        }
         switch (op1) {
         case OPC_MFC0:
         case OPC_MTC0:
@@ -15084,6 +15203,12 @@ static void decode_opc(CPUMIPSState *env, DisasContext *ctx)
 
     ctx->opcode = translator_ldl_end(env, &ctx->base, ctx->base.pc_next,
                                      mo_endian(ctx));
+#if !defined(CONFIG_USER_ONLY)
+    if (ctx->insn_flags & INSN_R3000) {
+        ctx->opcode = r3000_icache_fetch(env_archcpu(env), ctx->base.pc_next,
+                                         ctx->opcode);
+    }
+#endif
 
     /* Transition to the auto-generated decoder.  */
 
@@ -15132,6 +15257,20 @@ static void mips_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->page_start = ctx->base.pc_first & TARGET_PAGE_MASK;
     ctx->saved_pc = -1;
     ctx->insn_flags = env->insn_flags;
+    ctx->mmu_type = env->cpu_model->mmu_type;
+    ctx->r3k_fetch_cost = 0;
+#if !defined(CONFIG_USER_ONLY)
+    /*
+     * R2000/R3000 code in kseg1 runs uncached: each fetch is a memory
+     * cycle. With -icount, charge it, so that firmware delay loops there
+     * take about as long as on the real machine.
+     */
+    if ((ctx->insn_flags & INSN_R3000) &&
+        (tb_cflags(ctx->base.tb) & CF_USE_ICOUNT) &&
+        ((uint32_t)ctx->base.pc_first >> 29) == 5) {
+        ctx->r3k_fetch_cost = env_archcpu(env)->r3000_uc_fetch;
+    }
+#endif
     ctx->CP0_Config0 = env->CP0_Config0;
     ctx->CP0_Config1 = env->CP0_Config1;
     ctx->CP0_Config2 = env->CP0_Config2;
@@ -15161,11 +15300,16 @@ static void mips_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->mi = (env->CP0_Config5 >> CP0C5_MI) & 1;
     ctx->gi = (env->CP0_Config5 >> CP0C5_GI) & 3;
     ctx->crcp = (env->CP0_Config5 >> CP0C5_CRCP) & 1;
+    ctx->nt_idle = env_archcpu(env)->nt_idle &&
+                   !(tb_cflags(ctx->base.tb) & CF_SINGLE_STEP);
+    ctx->hostcall = env_archcpu(env)->hostcall;
+    ctx->irix_idle = env_archcpu(env)->irix_idle &&
+                     !(tb_cflags(ctx->base.tb) & CF_SINGLE_STEP);
     restore_cpu_state(env, ctx);
 #ifdef CONFIG_USER_ONLY
         ctx->mem_idx = MIPS_HFLAG_UM;
 #else
-        ctx->mem_idx = hflags_mmu_index(ctx->hflags);
+        ctx->mem_idx = mips_data_mmu_index(env, ctx->hflags);
 #endif
     ctx->default_tcg_memop_mask = (!(ctx->insn_flags & ISA_NANOMIPS32) &&
                                   (ctx->insn_flags & (ISA_MIPS_R6 |
@@ -15199,7 +15343,208 @@ static void mips_tr_insn_start(DisasContextBase *dcbase, CPUState *cs)
 
     tcg_gen_insn_start(ctx->base.pc_next, ctx->hflags & MIPS_HFLAG_BMASK,
                        ctx->btarget);
+    if (ctx->r3k_fetch_cost) {
+        TCGv_i32 t = tcg_temp_new_i32();
+        intptr_t off = offsetof(CPUState, neg.icount_decr.u16.low) -
+                       sizeof(CPUState);
+
+        tcg_gen_ld16u_i32(t, tcg_env, off);
+        tcg_gen_subi_i32(t, t, ctx->r3k_fetch_cost);
+        tcg_gen_smax_i32(t, t, tcg_constant_i32(0));
+        tcg_gen_st16_i32(t, tcg_env, off);
+    }
 }
+
+#if !defined(CONFIG_USER_ONLY)
+/*
+ * The Windows NT 4.0 idle loop (KiIdleLoop) enables interrupts for five
+ * nops, disables them, checks the DPC list and the next thread, and then
+ * calls HalProcessorIdle, which on MIPS returns without waiting, so an idle
+ * NT spins. Each word with its mask; the masks skip branch and load offsets.
+ */
+static const uint32_t nt_idle_loop[][2] = {
+    { 0x409e6000, 0xffffffff },     /* mtc0  s8,psr      enable */
+    { 0, 0xffffffff }, { 0, 0xffffffff }, { 0, 0xffffffff },
+    { 0, 0xffffffff }, { 0, 0xffffffff },
+    { 0x40966000, 0xffffffff },     /* mtc0  s6,psr      disable */
+    { 0, 0xffffffff }, { 0, 0xffffffff }, { 0, 0xffffffff },
+    { 0x8e640000, 0xffffffff },     /* lw    a0,0(s3)    DPC list */
+    { 0x50930000, 0xffff0000 },     /* beql  a0,s3,...   empty */
+    { 0x8e120000, 0xffff0000 },     /* lw    s2,n(s0)    next thread */
+};
+
+/*
+ * The NT 3.51 idle loop has no enable. Its HalProcessorIdle enables
+ * interrupts and returns to the top of the loop, which disables them and
+ * checks the DPC list and the next thread as NT 4.0 does, with a0 in the
+ * delay slot. The vCPU halts before that disable, while interrupts are on.
+ */
+static const uint32_t nt351_idle_loop[][2] = {
+    { 0x40966000, 0xffffffff },     /* mtc0  s6,psr      disable */
+    { 0, 0xffffffff }, { 0, 0xffffffff }, { 0, 0xffffffff },
+    { 0x8e640000, 0xffffffff },     /* lw    a0,0(s3)    DPC list */
+    { 0x50930000, 0xffff0000 },     /* beql  a0,s3,...   empty */
+    { 0x8e040000, 0xffff0000 },     /* lw    a0,n(s0)    next thread */
+};
+
+/*
+ * The NT 3.1 idle loop keeps interrupts on and does not call the HAL. Its
+ * top loads KdDebuggerEnabled into t0 and polls the debugger when that is
+ * set. Then, at the target of its first branch, it checks the DPC list
+ * (beql s3,t0) and loads the next thread from the processor block at s2.
+ */
+static const uint32_t nt31_idle_loop[][2] = {
+    { 0x93880000, 0xffff0000 },     /* lbu   t0,n(gp)    debugger on */
+    { 0x50080000, 0xffff0000 },     /* beql  zero,t0,... off */
+    { 0x8e680000, 0xffffffff },     /* lw    t0,0(s3)    DPC list */
+    { 0x26f7ffff, 0xffffffff },     /* addiu s7,s7,-1    poll count */
+    { 0x5ee00000, 0xffff0000 },     /* bgtzl s7,...      */
+    { 0x8e680000, 0xffffffff },     /* lw    t0,0(s3)    */
+};
+
+/*
+ * The routine that the IRIX idle loop calls to wait. It returns at once
+ * unless PRId says R4600; there it looks at the memory at a0 with interrupts
+ * off and executes WAIT. a0 points to a word that is not 0 while there is
+ * nothing to run in IRIX 5.3, and to the next thread, if any, in IRIX 6.5.
+ */
+static const uint32_t irix53_idle_wait[][2] = {
+    { 0x400a7800, 0xffffffff },     /* mfc0  t2,prid */
+    { 0, 0xffffffff }, { 0, 0xffffffff }, { 0, 0xffffffff },
+    { 0, 0xffffffff },
+    { 0x314aff00, 0xffffffff },     /* andi  t2,t2,0xff00 */
+    { 0x214ae000, 0xffffffff },     /* addi  t2,t2,-0x2000   R4600? */
+    { 0x15400000, 0xffff0000 },     /* bnez  t2,...          no */
+    { 0, 0xffffffff },
+    { 0x40056000, 0xffffffff },     /* mfc0  a1,sr */
+    { 0x40806000, 0xffffffff },     /* mtc0  zero,sr */
+    { 0x8c890000, 0xffffffff },     /* lw    t1,0(a0) */
+};
+
+static const uint32_t irix65_idle_wait[][2] = {
+    { 0x400e7800, 0xffffffff },     /* mfc0  t6,prid */
+    { 0, 0xffffffff }, { 0, 0xffffffff }, { 0, 0xffffffff },
+    { 0, 0xffffffff },
+    { 0x31ceff00, 0xffffffff },     /* andi  t6,t6,0xff00 */
+    { 0x25cee000, 0xffffffff },     /* addiu t6,t6,-0x2000   R4600? */
+    { 0x11c00000, 0xffff0000 },     /* beqz  t6,...          yes */
+    { 0, 0xffffffff },
+    { 0x25ceff00, 0xffffffff },     /* addiu t6,t6,-0x100    R4700? */
+    { 0x11c00000, 0xffff0000 },     /* beqz  t6,... */
+    { 0, 0xffffffff },
+    { 0x25cefe00, 0xffffffff },     /* addiu t6,t6,-0x200    R5000? */
+    { 0x11c00000, 0xffff0000 },     /* beqz  t6,... */
+    { 0, 0xffffffff },
+    { 0x25cefb00, 0xffffffff },     /* addiu t6,t6,-0x500    RM5200? */
+    { 0x15c00000, 0xffff0000 },     /* bnez  t6,...          no */
+    { 0, 0xffffffff },
+    { 0x40056000, 0xffffffff },     /* mfc0  a1,sr */
+    { 0x40806000, 0xffffffff },     /* mtc0  zero,sr */
+    { 0x908d0000, 0xffffffff },     /* lbu   t5,0(a0) */
+};
+
+/*
+ * Do the words after the one at pc match the loop? Then return the last
+ * one, the load of the next thread, whose offset helper_nt_idle needs.
+ */
+static bool nt_idle_match(DisasContext *ctx, CPUMIPSState *env,
+                          const uint32_t (*loop)[2], int len, uint32_t *last)
+{
+    vaddr pc = ctx->base.pc_next;
+    uint32_t insn = 0;
+    int i;
+
+    if (!translator_is_same_page(&ctx->base, pc + 4 * (len - 1))) {
+        return false;
+    }
+    for (i = 1; i < len; i++) {
+        insn = translator_ldl_end(env, &ctx->base, pc + 4 * i,
+                                  mo_endian(ctx));
+        if ((insn & loop[i][1]) != loop[i][0]) {
+            return false;
+        }
+    }
+    *last = insn;
+    return true;
+}
+
+/* After the mtc0 that enables interrupts, let helper_nt_idle halt */
+static void gen_nt_idle(DisasContext *ctx, CPUMIPSState *env)
+{
+    uint32_t insn;
+
+    if (nt_idle_match(ctx, env, nt_idle_loop, ARRAY_SIZE(nt_idle_loop),
+                      &insn)) {
+        gen_helper_nt_idle(tcg_env, tcg_constant_tl(ctx->base.pc_next + 4),
+                           tcg_constant_i32((int16_t)insn));
+    }
+}
+
+/*
+ * End the TB after the load of the debugger flag, so that the helper may
+ * read the clock with -icount, and let helper_nt31_idle halt. The vCPU
+ * resumes at the branch on t0.
+ */
+static void gen_nt31_idle(DisasContext *ctx, CPUMIPSState *env)
+{
+    vaddr pc = ctx->base.pc_next;
+    vaddr target;
+    uint32_t insn;
+
+    if (!nt_idle_match(ctx, env, nt31_idle_loop, ARRAY_SIZE(nt31_idle_loop),
+                       &insn)) {
+        return;
+    }
+    insn = translator_ldl_end(env, &ctx->base, pc + 4, mo_endian(ctx));
+    target = pc + 8 + ((int16_t)insn << 2);
+    if (!translator_is_same_page(&ctx->base, target) ||
+        !translator_is_same_page(&ctx->base, target + 4)) {
+        return;
+    }
+    insn = translator_ldl_end(env, &ctx->base, target, mo_endian(ctx));
+    if ((insn & 0xffff0000) != 0x52680000) {     /* beql  s3,t0,... */
+        return;
+    }
+    insn = translator_ldl_end(env, &ctx->base, target + 4, mo_endian(ctx));
+    if ((insn & 0xffff0000) != 0x8e440000) {     /* lw    a0,n(s2) */
+        return;
+    }
+    save_cpu_state(ctx, 1);
+    gen_helper_nt31_idle(tcg_env, tcg_constant_tl(pc + 4),
+                         tcg_constant_i32((int16_t)insn));
+    ctx->base.is_jmp = DISAS_TOO_MANY;
+}
+
+/* Before the mtc0 that disables interrupts, let helper_nt_idle halt */
+static void gen_nt351_idle(DisasContext *ctx, CPUMIPSState *env)
+{
+    uint32_t insn;
+
+    if (nt_idle_match(ctx, env, nt351_idle_loop, ARRAY_SIZE(nt351_idle_loop),
+                      &insn)) {
+        save_cpu_state(ctx, 1);
+        gen_helper_nt351_idle(tcg_env, tcg_constant_tl(ctx->base.pc_next),
+                              tcg_constant_i32((int16_t)insn));
+    }
+}
+
+/* After the mfc0 at its top, which ends the TB, let helper_irix_idle halt */
+static void gen_irix_idle(DisasContext *ctx, CPUMIPSState *env)
+{
+    bool irix65 = ctx->opcode == irix65_idle_wait[0][0];
+    uint32_t insn;
+
+    if (irix65 ? nt_idle_match(ctx, env, irix65_idle_wait,
+                               ARRAY_SIZE(irix65_idle_wait), &insn)
+               : nt_idle_match(ctx, env, irix53_idle_wait,
+                               ARRAY_SIZE(irix53_idle_wait), &insn)) {
+        save_cpu_state(ctx, 1);
+        gen_helper_irix_idle(tcg_env, tcg_constant_tl(ctx->base.pc_next + 4),
+                             tcg_constant_i32(irix65));
+        ctx->base.is_jmp = DISAS_TOO_MANY;
+    }
+}
+#endif
 
 static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
 {
@@ -15213,7 +15558,30 @@ static void mips_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
         insn_bytes = decode_isa_nanomips(env, ctx);
     } else if (!(ctx->hflags & MIPS_HFLAG_M16)) {
         insn_bytes = 4;
+#if !defined(CONFIG_USER_ONLY)
+        /* Before the mtc0, so before decode_opc() loads the opcode */
+        if (ctx->nt_idle && !is_slot &&
+            translator_ldl_end(env, &ctx->base, ctx->base.pc_next,
+                               mo_endian(ctx)) == nt351_idle_loop[0][0]) {
+            gen_nt351_idle(ctx, env);
+        }
+#endif
         decode_opc(env, ctx);
+#if !defined(CONFIG_USER_ONLY)
+        if (ctx->nt_idle && ctx->opcode == nt_idle_loop[0][0] && !is_slot &&
+            ctx->base.is_jmp == DISAS_EXIT) {
+            gen_nt_idle(ctx, env);
+        }
+        if (ctx->nt_idle && !is_slot && ctx->base.is_jmp == DISAS_NEXT &&
+            (ctx->opcode & nt31_idle_loop[0][1]) == nt31_idle_loop[0][0]) {
+            gen_nt31_idle(ctx, env);
+        }
+        if (ctx->irix_idle && !is_slot && ctx->base.is_jmp == DISAS_NEXT &&
+            (ctx->opcode == irix53_idle_wait[0][0] ||
+             ctx->opcode == irix65_idle_wait[0][0])) {
+            gen_irix_idle(ctx, env);
+        }
+#endif
     } else if (ctx->insn_flags & ASE_MICROMIPS) {
         insn_bytes = decode_isa_micromips(env, ctx);
     } else if (ctx->insn_flags & ASE_MIPS16) {

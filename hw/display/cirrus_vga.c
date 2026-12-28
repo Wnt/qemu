@@ -3,6 +3,7 @@
  *
  * Copyright (c) 2004 Fabrice Bellard
  * Copyright (c) 2004 Makoto Suzuki (suzu)
+ * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -184,6 +185,8 @@ typedef void (*cirrus_fill_t)(struct CirrusVGAState *s,
 struct PCICirrusVGAState {
     PCIDevice dev;
     CirrusVGAState cirrus_vga;
+    uint32_t bar_mb;
+    MemoryRegion aperture[3];
 };
 
 #define TYPE_PCI_CIRRUS_VGA "cirrus-vga"
@@ -247,6 +250,20 @@ static bool blit_is_unsafe(struct CirrusVGAState *s, bool dst_only)
     }
     if (dst_only) {
         return false;
+    }
+    /*
+     * Color expansion reads its source as packed bits, a whole number of
+     * bytes per line, whatever the source pitch: drivers leave it at 0.
+     * Only with colorexpand-packed (the BeBox); others keep the pitch
+     * check below.
+     */
+    if (s->colorexpand_packed &&
+        (s->cirrus_blt_mode & CIRRUS_BLTMODE_COLOREXPAND)) {
+        int64_t bits = (s->vga.gr[0x2f] & 0x07) +
+                       s->cirrus_blt_width / s->cirrus_blt_pixelwidth;
+
+        return s->cirrus_blt_srcaddr +
+               (bits + 7) / 8 * s->cirrus_blt_height > s->vga.vram_size;
     }
     if (blit_region_is_unsafe(s, s->cirrus_blt_srcpitch,
                               s->cirrus_blt_srcaddr)) {
@@ -794,9 +811,16 @@ static int cirrus_do_copy(CirrusVGAState *s, int dst, int src, int w, int h)
     return 1;
 }
 
+/* ROPs that never read the source; drivers leave its pitch unprogrammed */
+static bool cirrus_rop_uses_src(uint8_t rop)
+{
+    return rop != CIRRUS_ROP_0 && rop != CIRRUS_ROP_1 &&
+           rop != CIRRUS_ROP_NOP && rop != CIRRUS_ROP_NOTDST;
+}
+
 static int cirrus_bitblt_videotovideo_copy(CirrusVGAState * s)
 {
-    if (blit_is_unsafe(s, false))
+    if (blit_is_unsafe(s, !cirrus_rop_uses_src(s->vga.gr[0x32])))
         return 0;
 
     return cirrus_do_copy(s, s->cirrus_blt_dstaddr - s->vga.params.start_addr,
@@ -890,8 +914,9 @@ static int cirrus_bitblt_cputovideo(CirrusVGAState * s)
     } else {
         if (s->cirrus_blt_mode & CIRRUS_BLTMODE_COLOREXPAND) {
             w = s->cirrus_blt_width / s->cirrus_blt_pixelwidth;
+            /* each line starts on a dword: the pitch is in bytes */
             if (s->cirrus_blt_modeext & CIRRUS_BLTMODEEXT_DWORDGRANULARITY)
-                s->cirrus_blt_srcpitch = ((w + 31) >> 5);
+                s->cirrus_blt_srcpitch = ((w + 31) >> 5) << 2;
             else
                 s->cirrus_blt_srcpitch = ((w + 7) >> 3);
         } else {
@@ -1089,8 +1114,11 @@ static void cirrus_write_bitblt(CirrusVGAState * s, unsigned reg_value)
     if (((old_value & CIRRUS_BLT_RESET) != 0) &&
         ((reg_value & CIRRUS_BLT_RESET) == 0)) {
         cirrus_bitblt_reset(s);
-    } else if (((old_value & CIRRUS_BLT_START) == 0) &&
-               ((reg_value & CIRRUS_BLT_START) != 0)) {
+    }
+    /* Releasing reset and setting start in one write (NT driver) starts */
+    if (((old_value & CIRRUS_BLT_START) == 0) &&
+        ((reg_value & (CIRRUS_BLT_START | CIRRUS_BLT_RESET)) ==
+         CIRRUS_BLT_START)) {
         cirrus_bitblt_start(s);
     }
 }
@@ -1102,6 +1130,8 @@ static void cirrus_write_bitblt(CirrusVGAState * s, unsigned reg_value)
  *
  ***************************************/
 
+static int cirrus_get_bpp(VGACommonState *s1);
+
 static void cirrus_get_params(VGACommonState *s1,
                               VGADisplayParams *params)
 {
@@ -1111,6 +1141,15 @@ static void cirrus_get_params(VGACommonState *s1,
     line_offset = s->vga.cr[0x13]
         | ((s->vga.cr[0x1b] & 0x10) << 4);
     line_offset <<= 3;
+    /*
+     * Up to the GD5434, the offset counts in twice the bytes in 32 bpp, as
+     * in 86Box: BeOS programs 0xa0 for 640 pixels of 4 bytes. Only with
+     * gd5434-pitch32 (the BeBox).
+     */
+    if (s->gd5434_pitch32 && s->device_id < CIRRUS_ID_CLGD5436 &&
+        cirrus_get_bpp(s1) == 32) {
+        line_offset <<= 1;
+    }
     params->line_offset = line_offset;
 
     params->start_addr = (s->vga.cr[0x0c] << 8)
@@ -1122,9 +1161,35 @@ static void cirrus_get_params(VGACommonState *s1,
     params->line_compare = s->vga.cr[0x18] |
         ((s->vga.cr[0x07] & 0x10) << 4) |
         ((s->vga.cr[0x09] & 0x40) << 3);
+    /* The vertical counter counts pairs of lines: see cirrus_get_resolution */
+    if (s->vga.cr[VGA_CRTC_MODE] & 0x04) {
+        params->line_compare = params->line_compare * 2 + 1;
+    }
+    /*
+     * Interlaced (CR1A bit 0): the counter counts the lines of one field.
+     * Without this, line compare 1023 wrapped a 1600x1200 interlaced
+     * screen to its top at line 1024 (SINIX-Z X server).
+     */
+    if (s->vga.cr[0x1a] & 0x01) {
+        params->line_compare = params->line_compare * 2 + 1;
+    }
 
     params->hpel = s->vga.ar[VGA_ATC_PEL];
     params->hpel_split = s->vga.ar[VGA_ATC_MODE] & 0x20;
+}
+
+/*
+ * Above about 85 MHz the 5434 and later clock two 8 bpp pixels at a time:
+ * SR7 selects 16 bpp clocking and the hidden DAC register reads 0x4a. The
+ * CRTC then counts 16 pixels per character. XFree86 uses it for 1280x1024.
+ */
+static bool cirrus_mux8(CirrusVGAState *s)
+{
+    uint8_t bpp = s->vga.sr[0x07] & CIRRUS_SR7_BPP_MASK;
+
+    return (s->vga.sr[0x07] & 0x01) &&
+           (bpp == CIRRUS_SR7_BPP_16 || bpp == CIRRUS_SR7_BPP_16_DOUBLEVCLK) &&
+           (s->cirrus_hidden_dac_data & 0x0f) == 0x0a;
 }
 
 static uint32_t cirrus_get_bpp16_depth(CirrusVGAState * s)
@@ -1160,13 +1225,11 @@ static int cirrus_get_bpp(VGACommonState *s1)
             ret = 8;
             break;
         case CIRRUS_SR7_BPP_16_DOUBLEVCLK:
-            ret = cirrus_get_bpp16_depth(s);
+        case CIRRUS_SR7_BPP_16:
+            ret = cirrus_mux8(s) ? 8 : cirrus_get_bpp16_depth(s);
             break;
         case CIRRUS_SR7_BPP_24:
             ret = 24;
-            break;
-        case CIRRUS_SR7_BPP_16:
-            ret = cirrus_get_bpp16_depth(s);
             break;
         case CIRRUS_SR7_BPP_32:
             ret = 32;
@@ -1186,15 +1249,33 @@ static int cirrus_get_bpp(VGACommonState *s1)
     return ret;
 }
 
+/*
+ * SR7 bit 0 selects packed pixels at get_bpp() depth. The chip then ignores
+ * the shift mode in GR05: SNI's NT 3.51 driver for the RM200 leaves GR05 at 0.
+ */
+static bool cirrus_native_mode(VGACommonState *s)
+{
+    return s->sr[0x07] & 0x01;
+}
+
 static void cirrus_get_resolution(VGACommonState *s, int *pwidth, int *pheight)
 {
+    CirrusVGAState *cs = container_of(s, CirrusVGAState, vga);
     int width, height;
 
-    width = (s->cr[0x01] + 1) * 8;
+    width = (s->cr[0x01] + 1) * (cirrus_mux8(cs) ? 16 : 8);
     height = s->cr[0x12] |
         ((s->cr[0x07] & 0x02) << 7) |
         ((s->cr[0x07] & 0x40) << 3);
     height = (height + 1);
+    /*
+     * CR17 bit 2 clocks the vertical counter on every second line. The
+     * vertical registers have 10 bits, so a mode with more than 1024 lines
+     * in total needs it: XFree86 sets it for 1280x1024.
+     */
+    if (s->cr[VGA_CRTC_MODE] & 0x04) {
+        height = height * 2;
+    }
     /* interlace support */
     if (s->cr[0x1a] & 0x01)
         height = height * 2;
@@ -2184,11 +2265,54 @@ static inline void cirrus_cursor_compute_yrange(CirrusVGAState *s)
     }
 }
 
-/* NOTE: we do not currently handle the cursor bitmap change, so we
-   update the cursor only if it moves. */
+/* The cursor image the card shows, @len bytes */
+static const uint8_t *cirrus_cursor_image(CirrusVGAState *s, size_t *len)
+{
+    const uint8_t *src = s->vga.vram_ptr + s->real_vram_size - 16 * KiB;
+
+    if (s->vga.sr[0x12] & CIRRUS_CURSOR_LARGE) {
+        *len = 1024;
+        return src + (s->vga.sr[0x13] & 0x3c) * 256;
+    }
+    *len = 256;
+    return src + (s->vga.sr[0x13] & 0x3f) * 256;
+}
+
+/*
+ * Has the guest changed the cursor image since the last frame? NT changes it in
+ * place (arrow to hourglass and back) without moving the pointer.
+ */
+static bool cirrus_cursor_image_changed(CirrusVGAState *s)
+{
+    size_t len;
+    const uint8_t *src = cirrus_cursor_image(s, &len);
+
+    if (!memcmp(s->last_hw_cursor_image, src, len)) {
+        return false;
+    }
+    memcpy(s->last_hw_cursor_image, src, len);
+    return true;
+}
+
+/*
+ * The cursor position counts as the CRTC does: in VCLKs, two pixels each in
+ * clock x2 8 bpp, and in pairs of lines when CR17 bit 2 is set. XFree86
+ * halves both for 1280x1024.
+ */
+static int cirrus_cursor_x(CirrusVGAState *s)
+{
+    return s->vga.hw_cursor_x * (cirrus_mux8(s) ? 2 : 1);
+}
+
+static int cirrus_cursor_y(CirrusVGAState *s)
+{
+    return s->vga.hw_cursor_y * ((s->vga.cr[VGA_CRTC_MODE] & 0x04) ? 2 : 1);
+}
+
 static void cirrus_cursor_invalidate(VGACommonState *s1)
 {
     CirrusVGAState *s = container_of(s1, CirrusVGAState, vga);
+    bool image_changed;
     int size;
 
     if (!(s->vga.sr[0x12] & CIRRUS_CURSOR_SHOW)) {
@@ -2199,16 +2323,17 @@ static void cirrus_cursor_invalidate(VGACommonState *s1)
         else
             size = 32;
     }
+    image_changed = size && cirrus_cursor_image_changed(s);
     /* invalidate last cursor and new cursor if any change */
-    if (s->last_hw_cursor_size != size ||
-        s->last_hw_cursor_x != s->vga.hw_cursor_x ||
-        s->last_hw_cursor_y != s->vga.hw_cursor_y) {
+    if (image_changed || s->last_hw_cursor_size != size ||
+        s->last_hw_cursor_x != cirrus_cursor_x(s) ||
+        s->last_hw_cursor_y != cirrus_cursor_y(s)) {
 
         invalidate_cursor1(s);
 
         s->last_hw_cursor_size = size;
-        s->last_hw_cursor_x = s->vga.hw_cursor_x;
-        s->last_hw_cursor_y = s->vga.hw_cursor_y;
+        s->last_hw_cursor_x = cirrus_cursor_x(s);
+        s->last_hw_cursor_y = cirrus_cursor_y(s);
         /* compute the real cursor min and max y */
         cirrus_cursor_compute_yrange(s);
         invalidate_cursor1(s);
@@ -2249,6 +2374,22 @@ static void vga_draw_cursor_line(uint8_t *d1,
     }
 }
 
+static bool cirrus_cursor_state(VGACommonState *s1, QemuCursorState *cs)
+{
+    CirrusVGAState *s = container_of(s1, CirrusVGAState, vga);
+    int size = (s->vga.sr[0x12] & CIRRUS_CURSOR_LARGE) ? 64 : 32;
+    size_t len;
+    const uint8_t *img = cirrus_cursor_image(s, &len);
+
+    cs->visible = s->vga.sr[0x12] & CIRRUS_CURSOR_SHOW;
+    cs->x = cirrus_cursor_x(s);
+    cs->y = cirrus_cursor_y(s);
+    cs->w = size;
+    cs->h = size;
+    cs->shape = qemu_cursor_shape(0, img, len);
+    return true;
+}
+
 static void cirrus_cursor_draw_line(VGACommonState *s1, uint8_t *d1, int scr_y)
 {
     CirrusVGAState *s = container_of(s1, CirrusVGAState, vga);
@@ -2265,15 +2406,15 @@ static void cirrus_cursor_draw_line(VGACommonState *s1, uint8_t *d1, int scr_y)
     } else {
         h = 32;
     }
-    if (scr_y < s->vga.hw_cursor_y ||
-        scr_y >= (s->vga.hw_cursor_y + h)) {
+    if (scr_y < cirrus_cursor_y(s) ||
+        scr_y >= (cirrus_cursor_y(s) + h)) {
         return;
     }
 
     src = s->vga.vram_ptr + s->real_vram_size - 16 * KiB;
     if (s->vga.sr[0x12] & CIRRUS_CURSOR_LARGE) {
         src += (s->vga.sr[0x13] & 0x3c) * 256;
-        src += (scr_y - s->vga.hw_cursor_y) * 16;
+        src += (scr_y - cirrus_cursor_y(s)) * 16;
         poffset = 8;
         content = ((uint32_t *)src)[0] |
             ((uint32_t *)src)[1] |
@@ -2281,7 +2422,7 @@ static void cirrus_cursor_draw_line(VGACommonState *s1, uint8_t *d1, int scr_y)
             ((uint32_t *)src)[3];
     } else {
         src += (s->vga.sr[0x13] & 0x3f) * 256;
-        src += (scr_y - s->vga.hw_cursor_y) * 4;
+        src += (scr_y - cirrus_cursor_y(s)) * 4;
 
 
         poffset = 128;
@@ -2293,10 +2434,10 @@ static void cirrus_cursor_draw_line(VGACommonState *s1, uint8_t *d1, int scr_y)
         return;
     w = h;
 
-    x1 = s->vga.hw_cursor_x;
+    x1 = cirrus_cursor_x(s);
     if (x1 >= s->vga.last_scr_width)
         return;
-    x2 = s->vga.hw_cursor_x + w;
+    x2 = cirrus_cursor_x(s) + w;
     if (x2 > s->vga.last_scr_width)
         x2 = s->vga.last_scr_width;
     w = x2 - x1;
@@ -2525,7 +2666,7 @@ static uint64_t cirrus_vga_ioport_read(void *opaque, hwaddr addr,
                 val = 0;
             break;
         case 0x3c2:
-            val = s->st00;
+            val = s->st00 | vga_switch_sense(s);
             break;
         case 0x3c4:
             val = s->sr_index;
@@ -2827,6 +2968,52 @@ static const MemoryRegionOps cirrus_linear_io_ops = {
     },
 };
 
+/*
+ * The GD5436 decodes 16 MB of linear space as four 4 MB apertures onto
+ * the same memory: the second swaps the bytes of each 16-bit word, the
+ * third those of each 32-bit word, the fourth swaps nothing. The MMIO
+ * registers answer at the top 256 bytes of each, here without a swap.
+ * SINIX-Z's X server uses the ones at 0xffff00.
+ */
+static hwaddr cirrus_aperture_addr(CirrusVGAState *s, hwaddr addr,
+                                   unsigned swap)
+{
+    if ((s->vga.sr[0x17] & 0x44) == 0x44 &&
+        ((addr & s->cirrus_addr_mask & s->linear_mmio_mask) ==
+         s->linear_mmio_mask)) {
+        return addr;
+    }
+    return addr ^ swap;
+}
+
+#define CIRRUS_APERTURE_OPS(n, swap)                                        \
+static uint64_t cirrus_aperture##n##_read(void *opaque, hwaddr addr,        \
+                                          unsigned size)                    \
+{                                                                           \
+    return cirrus_linear_read(opaque,                                       \
+                              cirrus_aperture_addr(opaque, addr, swap),     \
+                              size);                                        \
+}                                                                           \
+static void cirrus_aperture##n##_write(void *opaque, hwaddr addr,           \
+                                       uint64_t val, unsigned size)         \
+{                                                                           \
+    cirrus_linear_write(opaque, cirrus_aperture_addr(opaque, addr, swap),   \
+                        val, size);                                         \
+}                                                                           \
+static const MemoryRegionOps cirrus_aperture##n##_ops = {                   \
+    .read = cirrus_aperture##n##_read,                                      \
+    .write = cirrus_aperture##n##_write,                                    \
+    .endianness = DEVICE_LITTLE_ENDIAN,                                     \
+    .impl = {                                                               \
+        .min_access_size = 1,                                               \
+        .max_access_size = 1,                                               \
+    },                                                                      \
+};
+
+CIRRUS_APERTURE_OPS(1, 1)
+CIRRUS_APERTURE_OPS(2, 3)
+CIRRUS_APERTURE_OPS(3, 0)
+
 static const MemoryRegionOps cirrus_vga_io_ops = {
     .read = cirrus_vga_ioport_read,
     .write = cirrus_vga_ioport_write,
@@ -2875,7 +3062,8 @@ void cirrus_init_common(CirrusVGAState *s, Object *owner,
     memory_region_init_io(&s->cirrus_vga_io, owner, &cirrus_vga_io_ops, s,
                           "cirrus-io", 0x30);
     memory_region_set_flush_coalesced(&s->cirrus_vga_io);
-    memory_region_add_subregion(system_io, 0x3b0, &s->cirrus_vga_io);
+    /* lower priority so an LPT at 0x3bc stays visible */
+    memory_region_add_subregion_overlap(system_io, 0x3b0, &s->cirrus_vga_io, -1);
 
     memory_region_init(&s->low_mem_container, owner,
                        "cirrus-lowmem-container",
@@ -2925,10 +3113,12 @@ void cirrus_init_common(CirrusVGAState *s, Object *owner,
     s->linear_mmio_mask = s->real_vram_size - 256;
 
     s->vga.get_bpp = cirrus_get_bpp;
+    s->vga.native_mode = cirrus_native_mode;
     s->vga.get_params = cirrus_get_params;
     s->vga.get_resolution = cirrus_get_resolution;
     s->vga.cursor_invalidate = cirrus_cursor_invalidate;
     s->vga.cursor_draw_line = cirrus_cursor_draw_line;
+    s->vga.cursor_state = cirrus_cursor_state;
 
     s->vga.big_endian_fb = false;
 
@@ -2958,6 +3148,10 @@ static void pci_cirrus_vga_realize(PCIDevice *dev, Error **errp)
                    s->vga.vram_size_mb);
         return;
     }
+    if (d->bar_mb != 16 && d->bar_mb != 32) {
+        error_setg(errp, "cirrus-vga: bar0-mb must be 16 or 32");
+        return;
+    }
     /* setup VGA */
     if (!vga_common_init(&s->vga, OBJECT(dev), errp)) {
         return;
@@ -2967,17 +3161,40 @@ static void pci_cirrus_vga_realize(PCIDevice *dev, Error **errp)
     s->vga.con = qemu_graphic_console_create(DEVICE(dev), 0, s->vga.hw_ops, &s->vga);
 
     /* setup PCI */
-    memory_region_init(&s->pci_bar, OBJECT(dev), "cirrus-pci-bar0", 0x2000000);
+    memory_region_init(&s->pci_bar, OBJECT(dev), "cirrus-pci-bar0",
+                       d->bar_mb * MiB);
 
     /* XXX: add byte swapping apertures */
     memory_region_add_subregion(&s->pci_bar, 0, &s->cirrus_linear_io);
-    memory_region_add_subregion(&s->pci_bar, 0x1000000,
-                                &s->cirrus_linear_bitblt_io);
+    /*
+     * The blitter aperture at 16 MiB is QEMU's own; a 16 MiB BAR, as
+     * firmware that packs BARs without aligning them needs, has none.
+     */
+    if (d->bar_mb == 32) {
+        memory_region_add_subregion(&s->pci_bar, 0x1000000,
+                                    &s->cirrus_linear_bitblt_io);
+    }
 
     /* setup memory space */
     /* memory #0 LFB */
     /* memory #1 memory-mapped I/O */
     /* XXX: s->vga.vram_size must be a power of two */
+    if (device_id == CIRRUS_ID_CLGD5436 && s->vga.vram_size_mb == 4) {
+        static const MemoryRegionOps *const ops[] = {
+            &cirrus_aperture1_ops, &cirrus_aperture2_ops, &cirrus_aperture3_ops,
+        };
+        static const char *const names[] = {
+            "cirrus-linear-wswap", "cirrus-linear-dswap", "cirrus-linear-ap3",
+        };
+        int i;
+
+        for (i = 0; i < 3; i++) {
+            memory_region_init_io(&d->aperture[i], OBJECT(dev), ops[i], s,
+                                  names[i], 4 * MiB);
+            memory_region_add_subregion(&s->pci_bar, (i + 1) * 4 * MiB,
+                                        &d->aperture[i]);
+        }
+    }
     pci_register_bar(&d->dev, 0, PCI_BASE_ADDRESS_MEM_PREFETCH, &s->pci_bar);
     if (device_id == CIRRUS_ID_CLGD5446) {
         pci_register_bar(&d->dev, 1, 0, &s->cirrus_mmio_io);
@@ -2989,6 +3206,13 @@ static const Property pci_vga_cirrus_properties[] = {
                        cirrus_vga.vga.vram_size_mb, 4),
     DEFINE_PROP_BOOL("blitter", struct PCICirrusVGAState,
                      cirrus_vga.enable_blitter, true),
+    DEFINE_PROP_BOOL("partial-init", struct PCICirrusVGAState,
+                     cirrus_vga.vga.partial_init, false),
+    DEFINE_PROP_UINT32("bar0-mb", struct PCICirrusVGAState, bar_mb, 32),
+    DEFINE_PROP_BOOL("colorexpand-packed", struct PCICirrusVGAState,
+                     cirrus_vga.colorexpand_packed, false),
+    DEFINE_PROP_BOOL("gd5434-pitch32", struct PCICirrusVGAState,
+                     cirrus_vga.gd5434_pitch32, false),
 };
 
 static void cirrus_vga_class_init(ObjectClass *klass, const void *data)
@@ -3019,9 +3243,37 @@ static const TypeInfo cirrus_vga_info = {
     },
 };
 
+/* GD5434 variant: 2 MB, no separate MMIO BAR; what the SNI RM200 X server wants */
+static void cirrus_vga_gd5434_class_init(ObjectClass *klass, const void *data)
+{
+    PCI_DEVICE_CLASS(klass)->device_id = CIRRUS_ID_CLGD5434;
+    DEVICE_CLASS(klass)->desc = "Cirrus CLGD 5434 VGA";
+}
+
+static const TypeInfo cirrus_vga_gd5434_info = {
+    .name          = "cirrus-vga-gd5434",
+    .parent        = TYPE_PCI_CIRRUS_VGA,
+    .class_init    = cirrus_vga_gd5434_class_init,
+};
+
+/* GD5436 variant: 2 MB, no separate MMIO BAR; SINIX-Z's X server wants it */
+static void cirrus_vga_gd5436_class_init(ObjectClass *klass, const void *data)
+{
+    PCI_DEVICE_CLASS(klass)->device_id = CIRRUS_ID_CLGD5436;
+    DEVICE_CLASS(klass)->desc = "Cirrus CLGD 5436 VGA";
+}
+
+static const TypeInfo cirrus_vga_gd5436_info = {
+    .name          = "cirrus-vga-gd5436",
+    .parent        = TYPE_PCI_CIRRUS_VGA,
+    .class_init    = cirrus_vga_gd5436_class_init,
+};
+
 static void cirrus_vga_register_types(void)
 {
     type_register_static(&cirrus_vga_info);
+    type_register_static(&cirrus_vga_gd5434_info);
+    type_register_static(&cirrus_vga_gd5436_info);
 }
 
 type_init(cirrus_vga_register_types)

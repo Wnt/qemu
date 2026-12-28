@@ -99,6 +99,7 @@ meson_options_help() {
   printf "%s\n" 'disabled with --disable-FEATURE, default is enabled if available'
   printf "%s\n" '(unless built with --without-default-features):'
   printf "%s\n" ''
+  printf "%s\n" '  aaruformat      AaruFormat image support (libaaruformat)'
   printf "%s\n" '  af-xdp          AF_XDP network backend support'
   printf "%s\n" '  alsa            ALSA sound support'
   printf "%s\n" '  attr            attr/xattr support'
@@ -184,6 +185,7 @@ meson_options_help() {
   printf "%s\n" '  qpl             Query Processing Library support'
   printf "%s\n" '  rbd             Ceph block device driver'
   printf "%s\n" '  rdma            Enable RDMA-based migration'
+  printf "%s\n" '  rdp             RDP server'
   printf "%s\n" '  replication     replication support'
   printf "%s\n" '  rust            Rust support'
   printf "%s\n" '  rutabaga-gfx    rutabaga_gfx support'
@@ -242,6 +244,8 @@ meson_options_help() {
 }
 _meson_option_parse() {
   case $1 in
+    --enable-aaruformat) printf "%s" -Daaruformat=enabled ;;
+    --disable-aaruformat) printf "%s" -Daaruformat=disabled ;;
     --enable-af-xdp) printf "%s" -Daf_xdp=enabled ;;
     --disable-af-xdp) printf "%s" -Daf_xdp=disabled ;;
     --enable-alsa) printf "%s" -Dalsa=enabled ;;
@@ -479,6 +483,8 @@ _meson_option_parse() {
     --disable-rbd) printf "%s" -Drbd=disabled ;;
     --enable-rdma) printf "%s" -Drdma=enabled ;;
     --disable-rdma) printf "%s" -Drdma=disabled ;;
+    --enable-rdp) printf "%s" -Drdp=enabled ;;
+    --disable-rdp) printf "%s" -Drdp=disabled ;;
     --enable-relocatable) printf "%s" -Drelocatable=true ;;
     --disable-relocatable) printf "%s" -Drelocatable=false ;;
     --enable-replication) printf "%s" -Dreplication=enabled ;;

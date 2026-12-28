@@ -118,6 +118,8 @@ int get_physical_address(const CPUMIPSState *env, hwaddr *physical,
                          int *prot, target_ulong real_address,
                          MMUAccessType access_type, int mmu_idx)
 {
+    /* R3000 cache models */
+    mmu_idx = mips_mmu_index_mode(mmu_idx);
     /* User mode can only access useg/xuseg */
 #if defined(TARGET_MIPS64)
     int user_mode = mmu_idx == MIPS_HFLAG_UM;
@@ -129,6 +131,21 @@ int get_physical_address(const CPUMIPSState *env, hwaddr *physical,
 #endif
     int ret = TLBRET_MATCH;
     target_ulong address = real_address;
+
+    /*
+     * MIPS-I isolate-cache mode (Status.IsC) makes data references hit the
+     * cache only; instruction fetches still come from main memory.  The ARC
+     * PROM uses this to zero cache lines while executing out of RAM.  LEMU
+     * does not model real caches, so give isolated data accesses a private
+     * shadow instead of letting them overwrite the code being executed.
+     */
+    if (mips_is_r3000a(env) &&
+        access_type != MMU_INST_FETCH &&
+        (env->CP0_Status & (1 << 16))) {
+        *physical = 0x20000000 | ((hwaddr)real_address & 0x03ffffff);
+        *prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
+        return TLBRET_MATCH;
+    }
 
     if (address <= USEG_LIMIT) {
         /* useg */

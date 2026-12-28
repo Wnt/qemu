@@ -30,6 +30,29 @@ config JAZZ
     select FDC_SYSBUS
     select MC146818RTC
     select PCKBD
+    select VMMOUSE_MMIO
+    select SERIAL_MM
+    select PARALLEL
+    select DS1225Y
+    select JAZZ_LED
+
+config R3KJAZZ
+    bool
+    default y
+    depends on MIPS && !MIPS64 && !TARGET_BIG_ENDIAN
+    select ISA_BUS
+    select RC4030
+    select I8259
+    select I8254
+    select I8257
+    select PCSPK
+    select G300FB
+    select DP8393X
+    select ESP
+    select FDC_SYSBUS
+    select MC146818RTC
+    select PCKBD
+    select VMMOUSE_MMIO
     select SERIAL_MM
     select PARALLEL
     select DS1225Y
@@ -86,3 +109,44 @@ config MIPS_BOSTON
 
 config FW_CFG_MIPS
     bool
+
+config SNI_RM200
+    bool
+    default y
+    depends on MIPS64
+    imply PCI_DEVICES
+    imply LSI_SCSI_PCI
+    imply PCNET_PCI
+    imply VGA_CIRRUS
+    select ISA_BUS
+    select I8259
+    select I8254
+    select I8257
+    select PCSPK
+    select MC146818RTC
+    select PCKBD
+    select VMMOUSE_MMIO
+    select SERIAL_ISA
+    select PARALLEL
+    select FDC_ISA
+
+config MIPS_RX2030
+    bool
+    default y
+    depends on MIPS && TARGET_BIG_ENDIAN
+    select UNIMP
+    select SCSI
+    select PS2
+    select PCNET_COMMON
+
+config SGI_INDY
+    bool
+    default y
+    depends on MIPS64 && TARGET_BIG_ENDIAN
+    select ESCC
+    select NMC93XX_EEPROM
+    select WD33C93
+    select PCKBD
+    select SGI_NEWPORT
+    select SGI_HAL2
+    select HOSTGL

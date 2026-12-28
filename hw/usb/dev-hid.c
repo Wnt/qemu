@@ -585,6 +585,8 @@ static void usb_hid_handle_control(USBDevice *dev, USBPacket *p,
     }
 
     switch (request) {
+    case EndpointOutRequest | USB_REQ_CLEAR_FEATURE:
+        break;
         /* hid specific requests */
     case InterfaceRequest | USB_REQ_GET_DESCRIPTOR:
         switch (value >> 8) {
@@ -844,6 +846,9 @@ static const TypeInfo usb_mouse_info = {
 static const Property usb_keyboard_properties[] = {
         DEFINE_PROP_UINT32("usb_version", USBHIDState, usb_version, 2),
         DEFINE_PROP_STRING("display", USBHIDState, display),
+        /* see HIDState.coalesce_reports */
+        DEFINE_PROP_BOOL("coalesce-reports", USBHIDState,
+                         hid.coalesce_reports, false),
 };
 
 static void usb_keyboard_class_initfn(ObjectClass *klass, const void *data)

@@ -72,6 +72,12 @@ int cpu_get_free_index(void)
 
 CPUTailQ cpus_queue = QTAILQ_HEAD_INITIALIZER(cpus_queue);
 static unsigned int cpu_list_generation_id;
+static unsigned int cpu_list_count;
+
+unsigned int cpu_list_count_get(void)
+{
+    return qatomic_load_acquire(&cpu_list_count);
+}
 
 unsigned int cpu_list_generation_id_get(void)
 {
@@ -91,6 +97,7 @@ void cpu_list_add(CPUState *cpu)
         assert(!cpu_index_auto_assigned);
     }
     QTAILQ_INSERT_TAIL_RCU(&cpus_queue, cpu, node);
+    qatomic_store_release(&cpu_list_count, cpu_list_count + 1);
     cpu_list_generation_id++;
 }
 
@@ -103,6 +110,7 @@ void cpu_list_remove(CPUState *cpu)
     }
 
     QTAILQ_REMOVE_RCU(&cpus_queue, cpu, node);
+    qatomic_store_release(&cpu_list_count, cpu_list_count - 1);
     cpu->cpu_index = UNASSIGNED_CPU_INDEX;
     cpu_list_generation_id++;
 }
@@ -395,7 +403,7 @@ bool cpu_breakpoint_test(CPUState *cpu, vaddr pc, int mask)
 
     if (unlikely(!QTAILQ_EMPTY(&cpu->breakpoints))) {
         QTAILQ_FOREACH(bp, &cpu->breakpoints, entry) {
-            if (bp->pc == pc && (bp->flags & mask)) {
+            if (cpu_breakpoint_match(bp, pc) && (bp->flags & mask)) {
                 return true;
             }
         }
@@ -416,6 +424,7 @@ int cpu_breakpoint_insert(CPUState *cpu, vaddr pc, int flags,
     bp = g_malloc(sizeof(*bp));
 
     bp->pc = pc;
+    bp->mask = -1;
     bp->flags = flags;
 
     /* keep all GDB-injected breakpoints in front */

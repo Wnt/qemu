@@ -47,7 +47,7 @@ static uint64_t io_eir_read(void *opaque, hwaddr addr, unsigned size)
     HPPACPU *cpu = opaque;
 
     /* ??? What does a read of this register over the GSC bus do?  */
-    return cpu->env.cr[CR_EIRR];
+    return qatomic_read(&cpu->env.cr[CR_EIRR]);
 }
 
 static void io_eir_write(void *opaque, hwaddr addr,
@@ -64,7 +64,11 @@ static void io_eir_write(void *opaque, hwaddr addr,
     }
     le_bit = ~data & widthm1;
 
-    env->cr[CR_EIRR] |= 1ull << le_bit;
+    /*
+     * Atomic, because code outside the BQL (the idle loop code) reads EIRR:
+     * see HELPER(write_eirr).
+     */
+    qatomic_or(&env->cr[CR_EIRR], 1ull << le_bit);
     eval_interrupt(cpu);
 }
 
@@ -104,11 +108,40 @@ void HELPER(write_eirr)(CPUHPPAState *env, target_ulong val)
      * read-modify-write here drops any bit set between the load and the
      * store.  A dropped interval timer bit is never re-armed and the guest
      * clock stops, which is how HP-UX 10.20 installs wedged under load.
+     * The clear is also atomic: readers such as the idle loop code read
+     * EIRR without the BQL.
      */
     bql_lock();
-    env->cr[CR_EIRR] &= ~val;
+    qatomic_and(&env->cr[CR_EIRR], ~val);
     eval_interrupt(env_archcpu(env));
     bql_unlock();
+}
+
+/*
+ * The insn word at IAOQ_F, as the CPU with this PSW sees it, or 0 if it
+ * can't be read.  Read it from physical memory, lest we raise another
+ * exception from some sort of TLB issue.
+ * ??? An alternate fool-proof method would be to store the instruction
+ * data into the unwind info.  That's probably a bit too much in the way
+ * of extra storage required.
+ */
+uint32_t hppa_insn_at_iaoq_f(CPUHPPAState *env, uint64_t psw,
+                             uint64_t gva_offset_mask)
+{
+    vaddr vaddr = env->iaoq_f & -4;
+    hwaddr paddr = vaddr;
+
+    if (psw & PSW_C) {
+        int prot, t;
+
+        vaddr = hppa_form_gva_mask(gva_offset_mask, env->iasq_f, vaddr);
+        t = hppa_get_physical_address(env, vaddr, MMU_KERNEL_IDX,
+                                      0, 0, &paddr, &prot);
+        if (t >= 0) {
+            return 0;
+        }
+    }
+    return ldl_be_phys(env_cpu(env)->as, paddr);
 }
 
 void hppa_cpu_do_interrupt(CPUState *cs)
@@ -118,6 +151,9 @@ void hppa_cpu_do_interrupt(CPUState *cs)
     int i = cs->exception_index;
     uint64_t old_psw, old_gva_offset_mask;
     uint64_t last_pc = cs->cc->get_pc(cs);
+
+    /* hpux_idle.c notices that the idle loop was left */
+    cpu->hpux_idle_ints++;
 
     /* As documented in pa2.0 -- interruption handling.  */
     /* step 1 */
@@ -178,34 +214,13 @@ void hppa_cpu_do_interrupt(CPUState *cs)
         case EXCP_TLB_DIRTY:
         case EXCP_PAGE_REF:
         case EXCP_ASSIST_EMU:
-            {
-                /* Avoid reading directly from the virtual address, lest we
-                   raise another exception from some sort of TLB issue.  */
-                /* ??? An alternate fool-proof method would be to store the
-                   instruction data into the unwind info.  That's probably
-                   a bit too much in the way of extra storage required.  */
-                vaddr vaddr = env->iaoq_f & -4;
-                hwaddr paddr = vaddr;
-
-                if (old_psw & PSW_C) {
-                    int prot, t;
-
-                    vaddr = hppa_form_gva_mask(old_gva_offset_mask,
-					       env->iasq_f, vaddr);
-                    t = hppa_get_physical_address(env, vaddr, MMU_KERNEL_IDX,
-                                                  0, 0, &paddr, &prot);
-                    if (t >= 0) {
-                        /* We can't re-load the instruction.  */
-                        env->cr[CR_IIR] = 0;
-                        break;
-                    }
-                }
-                env->cr[CR_IIR] = ldl_be_phys(cs->as, paddr);
-                if (i == EXCP_ASSIST) {
-                    /* stuff insn code into bits of FP exception register #1 */
-                    env->fr[0] |= (env->cr[CR_IIR] & 0x03ffffff);
-                }
-            }
+            /*
+             * For EXCP_ASSIST this is the next FP insn, which takes a
+             * delayed trap: fp_delayed_trap() already put the insn that
+             * failed into FP exception register 1.
+             */
+            env->cr[CR_IIR] = hppa_insn_at_iaoq_f(env, old_psw,
+                                                  old_gva_offset_mask);
             break;
 
         default:

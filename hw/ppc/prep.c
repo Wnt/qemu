@@ -29,6 +29,7 @@
 #include "net/net.h"
 #include "hw/isa/isa.h"
 #include "hw/pci/pci.h"
+#include "hw/pci/pci_device.h"
 #include "hw/pci/pci_host.h"
 #include "hw/ppc/ppc.h"
 #include "hw/core/boards.h"
@@ -39,6 +40,9 @@
 #include "hw/core/loader.h"
 #include "hw/rtc/mc146818rtc.h"
 #include "hw/isa/pc87312.h"
+#include "hw/input/vmmouse-mmio.h"
+#include "hw/char/serial-isa.h"
+#include "chardev/char.h"
 #include "hw/core/qdev-properties.h"
 #include "exec/target_page.h"
 #include "system/kvm.h"
@@ -58,6 +62,17 @@
 #define BIOS_ADDR         0xfff00000
 #define BIOS_SIZE         (1 * MiB)
 #define NVRAM_SIZE        0x2000
+
+/* OS/2's S3 PMI driver expects the frame buffer here */
+#define PREP_VGA_FB_BASE  0x02800000
+
+/* The firmware leaves network cards unconfigured, place them after the SCSI */
+#define PREP_NIC_IO_BASE  0x20001000
+#define PREP_NIC_MEM_BASE 0x08000000
+#define PREP_PCI_IRQ      15
+
+/* Two ports physically on the machine */
+#define PREP_SERIAL_PORTS 2
 
 static void fw_cfg_boot_set(void *opaque, const char *boot_device,
                             Error **errp)
@@ -229,6 +244,139 @@ static int prep_set_cmos_checksum(DeviceState *dev, void *opaque)
     return 0;
 }
 
+static PCIBus *prep_pci_bus;
+static PCIDevice *prep_vga;
+
+/* -M 40p,vga-bar=on also assigns the BARs of command-line display devices */
+static bool prep_vga_bar;
+
+static bool ibm_40p_get_vga_bar(Object *obj, Error **errp)
+{
+    return prep_vga_bar;
+}
+
+static void ibm_40p_set_vga_bar(Object *obj, bool value, Error **errp)
+{
+    prep_vga_bar = value;
+}
+
+static void prep_vga_bar_assign(PCIBus *bus, PCIDevice *d, void *opaque)
+{
+    if (pci_get_byte(d->config + PCI_CLASS_DEVICE + 1) != PCI_BASE_CLASS_DISPLAY ||
+        !d->io_regions[0].size) {
+        return;
+    }
+
+    /*
+     * The video framebuffer lives at the fixed PCI memory address
+     * PREP_VGA_FB_BASE (CPU 0xC2800000), where the S3 PMI drivers of OS/2
+     * for PowerPC look for it; the constant is driver expectation, not
+     * something the planar documents (no 0x02800000 appears in the P12
+     * ROM). The P12 ROM never programs video memory BARs itself, so a
+     * guest that expects a pre-assigned framebuffer finds none when the
+     * VGA comes from the command line instead of the machine's own
+     * pci_vga_init(): the OS/2 PPC Beta 1 video layer computed a bogus
+     * VRAM address and its conmgr gave up with "Memory range does not
+     * start on page alignment".
+     *
+     * The machine's own VGA always gets the BAR, as it has since the
+     * NT-port days. Command-line display devices only get it behind the
+     * vga-bar machine property: the other 40p kits all pass their own
+     * card (-device s3-trio64 with a 64 MB BAR on AIX and NT, p9100 on
+     * NT 3.51 and Solaris, s3-trio on the OS/2 GA) and never got an
+     * assigned BAR before, so they must stay untouched by default.
+     */
+    pci_default_write_config(d, PCI_BASE_ADDRESS_0, PREP_VGA_FB_BASE, 4);
+    pci_default_write_config(d, PCI_COMMAND,
+                             pci_get_word(d->config + PCI_COMMAND) |
+                             PCI_COMMAND_MEMORY, 2);
+}
+
+typedef struct PrepNicWindows {
+    pcibus_t io;
+    pcibus_t mem;
+} PrepNicWindows;
+
+static void prep_nic_bar_assign(PCIBus *bus, PCIDevice *d, void *opaque)
+{
+    PrepNicWindows *w = opaque;
+    int r;
+
+    if (pci_get_byte(d->config + PCI_CLASS_DEVICE + 1) !=
+        PCI_BASE_CLASS_NETWORK) {
+        return;
+    }
+    for (r = 0; r < PCI_ROM_SLOT; r++) {
+        PCIIORegion *region = &d->io_regions[r];
+        pcibus_t *next = region->type & PCI_BASE_ADDRESS_SPACE_IO ?
+                         &w->io : &w->mem;
+
+        if (!region->size || region->type & PCI_BASE_ADDRESS_MEM_TYPE_64) {
+            continue;
+        }
+        *next = ROUND_UP(*next, region->size);
+        pci_default_write_config(d, pci_bar(d, r), *next, 4);
+        *next += region->size;
+    }
+    pci_default_write_config(d, PCI_INTERRUPT_LINE, PREP_PCI_IRQ, 1);
+    pci_default_write_config(d, PCI_COMMAND, PCI_COMMAND_IO |
+                             PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER, 2);
+}
+
+static void prep_pci_bar_reset(void *opaque)
+{
+    PCIBus *bus = opaque;
+    PrepNicWindows w = { PREP_NIC_IO_BASE, PREP_NIC_MEM_BASE };
+
+    if (prep_vga) {
+        prep_vga_bar_assign(bus, prep_vga, NULL);
+    }
+    if (prep_vga_bar) {
+        pci_for_each_device(bus, 0, prep_vga_bar_assign, NULL);
+    }
+    pci_for_each_device(bus, 0, prep_nic_bar_assign, &w);
+}
+
+static void prep_machine_done(Notifier *notifier, void *data)
+{
+    qemu_register_reset(prep_pci_bar_reset, prep_pci_bus);
+    prep_pci_bar_reset(prep_pci_bus);
+}
+
+static Notifier prep_machine_done_notifier = {
+    .notify = prep_machine_done,
+};
+
+static bool ibm_40p_panel;
+
+static bool ibm_40p_get_panel(Object *obj, Error **errp)
+{
+    return ibm_40p_panel;
+}
+
+static void ibm_40p_set_panel(Object *obj, bool value, Error **errp)
+{
+    ibm_40p_panel = value;
+}
+
+/* Halt the CPU in the idle loop of the OS, see target/ppc/translate.c */
+static bool ibm_40p_idle = true;
+
+static bool ibm_40p_get_idle(Object *obj, Error **errp)
+{
+    return ibm_40p_idle;
+}
+
+static void ibm_40p_set_idle(Object *obj, bool value, Error **errp)
+{
+    ibm_40p_idle = value;
+}
+
+static bool nvram_kept(Nvram *nvram)
+{
+    return object_property_get_bool(OBJECT(nvram), "persistent", NULL);
+}
+
 static void ibm_40p_init(MachineState *machine)
 {
     const char *bios_name = machine->firmware ?: "openbios-ppc";
@@ -249,6 +397,7 @@ static void ibm_40p_init(MachineState *machine)
     uint32_t kernel_base = 0, initrd_base = 0;
     long kernel_size = 0, initrd_size = 0;
     char boot_device;
+    int i;
 
     if (kvm_enabled()) {
         error_report("machine %s does not support the KVM accelerator",
@@ -263,9 +412,19 @@ static void ibm_40p_init(MachineState *machine)
         error_report("only 6xx bus is supported on this machine");
         exit(1);
     }
+    env->os_idle = ibm_40p_idle;
 
-    /* Set time-base frequency to 100 Mhz */
-    cpu_ppc_tb_init(env, 100UL * 1000UL * 1000UL);
+    /*
+     * The IBM firmware tells the OS in the residual data that the bus runs
+     * at 60 MHz with 4 bus clocks per time-base tick, so 15 MHz. The 601
+     * RTC and decrementer count nanoseconds, so it runs on a 1 GHz time
+     * base instead.
+     */
+    if (env->flags & POWERPC_FLAG_601) {
+        cpu_ppc_tb_init(env, NANOSECONDS_PER_SECOND);
+    } else {
+        cpu_ppc_tb_init(env, 60UL * 1000UL * 1000UL / 4);
+    }
     qemu_register_reset(ppc_prep_reset, cpu);
 
     /* allocate and load firmware */
@@ -300,12 +459,12 @@ static void ibm_40p_init(MachineState *machine)
     }
 
     /* PCI -> ISA bridge */
-    i82378_dev = DEVICE(pci_new(PCI_DEVFN(11, 0), "i82378"));
+    i82378_dev = DEVICE(pci_new(PCI_DEVFN(0, 0), "i82378"));
     qdev_realize_and_unref(i82378_dev, BUS(pci_bus), &error_fatal);
     qdev_connect_gpio_out(i82378_dev, 0,
                           qdev_get_gpio_in(DEVICE(cpu), PPC6xx_INPUT_INT));
 
-    sysbus_connect_irq(pcihost, 0, qdev_get_gpio_in(i82378_dev, 15));
+    sysbus_connect_irq(pcihost, 0, qdev_get_gpio_in(i82378_dev, PREP_PCI_IRQ));
     isa_bus = ISA_BUS(qdev_get_child_bus(i82378_dev, "isa.0"));
 
     /* system control ports */
@@ -315,6 +474,19 @@ static void ibm_40p_init(MachineState *machine)
     qdev_prop_set_uint32(dev, "equipment", 0xc0);
     isa_realize_and_unref(isa_dev, isa_bus, &error_fatal);
 
+    qdev_connect_gpio_out(dev, 0, qdev_get_gpio_in(DEVICE(pcihost), 0));
+
+    if (ibm_40p_panel) {
+        DeviceState *panel = DEVICE(isa_new("prep-panel"));
+
+        panel->id = g_strdup("panel");
+        object_property_add_child(OBJECT(machine), "front-panel",
+                                  OBJECT(panel));
+        isa_realize_and_unref(ISA_DEVICE(panel), isa_bus, &error_fatal);
+        qdev_connect_gpio_out_named(dev, "hardfile-light", 0,
+                                    qdev_get_gpio_in(panel, 0));
+    }
+
     /* Memory controller */
     isa_dev = isa_new("rs6000-mc");
     dev = DEVICE(isa_dev);
@@ -323,8 +495,6 @@ static void ibm_40p_init(MachineState *machine)
 
     /* RTC */
     isa_dev = isa_new(TYPE_MC146818_RTC);
-    dev = DEVICE(isa_dev);
-    qdev_prop_set_int32(dev, "base_year", 1900);
     isa_realize_and_unref(isa_dev, isa_bus, &error_fatal);
 
     /* initialize CMOS checksums */
@@ -348,19 +518,51 @@ static void ibm_40p_init(MachineState *machine)
         isa_dev = isa_new("pc87312");
         dev = DEVICE(isa_dev);
         qdev_prop_set_uint32(dev, "config", 12);
+        qdev_prop_set_bit(dev, "uarts", false);
         isa_realize_and_unref(isa_dev, isa_bus, &error_fatal);
+
+        /*
+         * VMMouse backdoor (seamless absolute mouse) for the NT vmmouse.sys
+         * driver. It adopts the i8042 inside the pc87312 super-I/O by itself
+         * and rings it as a doorbell. Mapped in the ISA/PCI memory window
+         * below the PCI BARs; the NT driver maps this page.
+         */
+        {
+            DeviceState *vmm = qdev_new(TYPE_VMMOUSE_MMIO);
+
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(vmm), &error_fatal);
+            memory_region_add_subregion_overlap(get_system_memory(),
+                0xc0f00000,
+                sysbus_mmio_get_region(SYS_BUS_DEVICE(vmm), 0), 1000);
+        }
+
+        for (i = 0; i < PREP_SERIAL_PORTS; i++) {
+            Chardev *chr = serial_hd(i);
+
+            if (!chr) {
+                g_autofree char *label = g_strdup_printf("prep-serial%d", i);
+
+                chr = qemu_chr_new(label, "null", NULL);
+            }
+            isa_dev = isa_new(TYPE_ISA_SERIAL);
+            dev = DEVICE(isa_dev);
+            qdev_prop_set_uint32(dev, "index", i);
+            qdev_prop_set_chr(dev, "chardev", chr);
+            isa_realize_and_unref(isa_dev, isa_bus, &error_fatal);
+        }
 
         dev = DEVICE(pci_create_simple(pci_bus, PCI_DEVFN(1, 0), "lsi53c810"));
         lsi53c8xx_handle_legacy_cmdline(dev);
         qdev_connect_gpio_out(dev, 0, qdev_get_gpio_in(i82378_dev, 13));
 
-        /* XXX: s3-trio at PCI_DEVFN(2, 0) */
-        pci_vga_init(pci_bus);
+        prep_vga = pci_vga_init(pci_bus);
 
         /* First PCNET device at PCI_DEVFN(3, 0) */
         pci_init_nic_in_slot(pci_bus, mc->default_nic, NULL, "3");
         pci_init_nic_devices(pci_bus, mc->default_nic);
     }
+    prep_pci_bus = pci_bus;
+    qemu_add_machine_init_done_notifier(&prep_machine_done_notifier);
 
     /* Prepare firmware configuration for OpenBIOS */
     dev = qdev_new(TYPE_FW_CFG_MEM);
@@ -429,7 +631,7 @@ static void ibm_40p_init(MachineState *machine)
     qemu_register_boot_set(fw_cfg_boot_set, fw_cfg);
 
     /* Prepare firmware configuration for Open Hack'Ware */
-    if (m48t59) {
+    if (m48t59 && !nvram_kept(m48t59)) {
         PPC_NVRAM_set_params(m48t59, NVRAM_SIZE, "PREP", machine->ram_size,
                              boot_device,
                              kernel_base, kernel_size,
@@ -443,6 +645,32 @@ static void ibm_40p_init(MachineState *machine)
 
 static void ibm_40p_machine_init(MachineClass *mc)
 {
+    /*
+     * These make shared device models act as the 40p's chips do; other
+     * machines keep them off.
+     */
+    static GlobalProperty compat[] = {
+        { TYPE_ISA_FDC, "sra", "on" },
+        { TYPE_ISA_FDC, "seek-latency-us", "1000" },
+        { TYPE_ISA_FDC, "cmd-drops-irq", "on" },
+        { TYPE_ISA_FDC, "recal-eqpmt-check", "on" },
+        { TYPE_MC146818_RTC, "base_year", "2000" },
+        { TYPE_MC146818_RTC, "century-byte", "off" },
+        { "scsi-cd", "quirk_mode_sense_rom_use_dbd", "on" },
+        { "pcnet", "dword-decode", "on" },
+        { "i8042", "ctrl-reply-first", "on" },
+        { "lsi53c810", "wait-phase-idle", "on" },
+        { "lsi53c810", "stack-sist", "on" },
+        { "lsi53c810", "sip-until-read", "on" },
+        { "lsi53c810", "reg-alias", "on" },
+        /*
+         * The residual data gives the video no interrupt, and Solaris
+         * turns on the P9100 vblank interrupt without a handler: on the
+         * slots' shared IRQ 15 that would hang it once the PCnet unmasks it.
+         */
+        { "p9100", "intx", "off" },
+    };
+
     mc->desc = "IBM RS/6000 7020 (40p)",
     mc->init = ibm_40p_init;
     mc->max_cpus = 1;
@@ -452,8 +680,24 @@ static void ibm_40p_machine_init(MachineClass *mc)
     mc->default_cpu_type = POWERPC_CPU_TYPE_NAME("604");
     mc->default_display = "std";
     mc->default_nic = "pcnet";
+    compat_props_add(mc->compat_props, compat, G_N_ELEMENTS(compat));
 
     machine_add_audiodev_property(mc);
+    object_class_property_add_bool(OBJECT_CLASS(mc), "panel",
+                                   ibm_40p_get_panel, ibm_40p_set_panel);
+    object_class_property_set_description(OBJECT_CLASS(mc), "panel",
+        "Front panel window with the lights and firmware progress codes");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "idle",
+                                   ibm_40p_get_idle, ibm_40p_set_idle);
+    object_class_property_set_description(OBJECT_CLASS(mc), "idle",
+        "Halt the CPU while AIX, Windows NT, Solaris or OS/2 is idle, "
+        "instead of spinning (default: on)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "vga-bar",
+                                   ibm_40p_get_vga_bar, ibm_40p_set_vga_bar);
+    object_class_property_set_description(OBJECT_CLASS(mc), "vga-bar",
+        "Assign the fixed framebuffer BAR to command-line display devices "
+        "too, as the OS/2 for PowerPC Beta 1 video layer expects "
+        "(default: off)");
 }
 
 DEFINE_MACHINE("40p", ibm_40p_machine_init)

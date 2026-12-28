@@ -37,8 +37,11 @@ struct TCGCPUOps {
      * @precise_smc: Stores which modify code within the current TB force
      *               the TB to exit; the next executed instruction will see
      *               the result of the store.
+     * @precise_smc_enabled: Optional run-time predicate for targets which
+     *                       require precise SMC only in some execution modes.
      */
     bool precise_smc;
+    bool (*precise_smc_enabled)(CPUState *cpu);
 
     /**
      * @guest_default_memory_order: default barrier that is required
@@ -98,6 +101,12 @@ struct TCGCPUOps {
     void (*cpu_exec_enter)(CPUState *cpu);
     /** @cpu_exec_exit: Callback for cpu_exec cleanup */
     void (*cpu_exec_exit)(CPUState *cpu);
+    /**
+     * @cpu_exec_longjmp_cleanup: Target cleanup during TCG longjmp recovery
+     *
+     * Must not raise an exception.
+     */
+    void (*cpu_exec_longjmp_cleanup)(CPUState *cpu);
     /** @debug_excp_handler: Callback for handling debug exceptions */
     void (*debug_excp_handler)(CPUState *cpu);
 
@@ -191,6 +200,13 @@ struct TCGCPUOps {
     void (*leaving_halt)(CPUState *cpu);
     /** @do_interrupt: Callback for interrupt handling.  */
     void (*do_interrupt)(CPUState *cpu);
+    /**
+     * @do_interrupt_no_bql: @do_interrupt works without the BQL
+     *
+     * Exceptions of the CPU itself, such as a TLB miss, then never wait for
+     * a device that has the lock. Interrupts still come with it held.
+     */
+    bool do_interrupt_no_bql;
     /** @cpu_exec_interrupt: Callback for processing interrupts in cpu_exec */
     bool (*cpu_exec_interrupt)(CPUState *cpu, int interrupt_request);
     /** @cpu_exec_reset: Callback for reset in cpu_exec.  */
@@ -288,6 +304,13 @@ struct TCGCPUOps {
 #endif /* !CONFIG_USER_ONLY */
 };
 
+static inline bool tcg_cpu_precise_smc_enabled(const TCGCPUOps *ops,
+                                               CPUState *cpu)
+{
+    return ops->precise_smc &&
+           (!ops->precise_smc_enabled || ops->precise_smc_enabled(cpu));
+}
+
 /**
  * cpu_check_watchpoint:
  * @cpu: cpu context
@@ -304,6 +327,23 @@ void cpu_check_watchpoint(CPUState *cpu, vaddr addr, vaddr len,
                           MemTxAttrs attrs, int flags, uintptr_t ra);
 
 /**
+ * cpu_check_watchpoint_phys:
+ * @cpu: cpu context
+ * @addr: guest virtual address
+ * @paddr: the physical address of @addr
+ * @len: access length
+ * @attrs: memory access attributes
+ * @flags: watchpoint access type
+ * @ra: unwind return address
+ *
+ * LEMU: cpu_check_watchpoint() that also checks the watchpoints on
+ * physical addresses (BP_PHYS) against [paddr, paddr+len).
+ */
+void cpu_check_watchpoint_phys(CPUState *cpu, vaddr addr, uint64_t paddr,
+                               vaddr len, MemTxAttrs attrs, int flags,
+                               uintptr_t ra);
+
+/**
  * cpu_watchpoint_address_matches:
  * @cpu: cpu context
  * @addr: guest virtual address
@@ -311,8 +351,20 @@ void cpu_check_watchpoint(CPUState *cpu, vaddr addr, vaddr len,
  *
  * Return the watchpoint flags that apply to [addr, addr+len).
  * If no watchpoint is registered for the range, the result is 0.
+ * Watchpoints on physical addresses (BP_PHYS) do not count.
  */
 int cpu_watchpoint_address_matches(CPUState *cpu, vaddr addr, vaddr len);
+
+/**
+ * cpu_watchpoint_phys_matches:
+ * @cpu: cpu context
+ * @paddr: guest physical address
+ * @len: access length
+ *
+ * LEMU: the flags of the watchpoints on physical addresses (BP_PHYS)
+ * that apply to [paddr, paddr+len), or 0.
+ */
+int cpu_watchpoint_phys_matches(CPUState *cpu, uint64_t paddr, uint64_t len);
 
 /*
  * Common pointer_wrap implementations.

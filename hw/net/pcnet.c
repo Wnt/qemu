@@ -44,6 +44,7 @@
 #include "net/eth.h"
 #include "qemu/timer.h"
 #include "trace.h"
+#include "hw/nvram/eeprom93xx.h"
 
 #include "pcnet.h"
 
@@ -296,6 +297,40 @@ struct pcnet_RMD {
         GET_FIELD((R)->msg_length, RMDM, MCNT),         \
         GET_FIELD((R)->msg_length, RMDM, ZEROS))
 
+static void pcnet_update_irq(PCNetState *s);
+
+/*
+ * A bus error while the chip is the bus master sets MERR and stops both the
+ * transmitter and the receiver, so a descriptor ring that has become
+ * inaccessible (SBus Lance only; for example because the host's DMA mapping was torn
+ * under a chip that was left running) is not polled forever.
+ */
+static void pcnet_dma_error(PCNetState *s)
+{
+    if (!s->lance_compat) {
+        return;
+    }
+    s->csr[0] |= 0x0800;        /* MERR */
+    s->csr[0] &= ~0x0030;       /* clear TXON and RXON */
+    pcnet_update_irq(s);
+}
+
+static void pcnet_dma_read(PCNetState *s, hwaddr addr, uint8_t *buf, int len,
+                           int do_bswap)
+{
+    if (!s->phys_mem_read(s->dma_opaque, addr, buf, len, do_bswap)) {
+        pcnet_dma_error(s);
+    }
+}
+
+static void pcnet_dma_write(PCNetState *s, hwaddr addr, uint8_t *buf, int len,
+                            int do_bswap)
+{
+    if (!s->phys_mem_write(s->dma_opaque, addr, buf, len, do_bswap)) {
+        pcnet_dma_error(s);
+    }
+}
+
 static inline void pcnet_tmd_load(PCNetState *s, struct pcnet_TMD *tmd,
                                   hwaddr addr)
 {
@@ -305,14 +340,14 @@ static inline void pcnet_tmd_load(PCNetState *s, struct pcnet_TMD *tmd,
             int16_t length;
             int16_t status;
         } xda;
-        s->phys_mem_read(s->dma_opaque, addr, (void *)&xda, sizeof(xda), 0);
+        pcnet_dma_read(s, addr, (void *)&xda, sizeof(xda), 0);
         tmd->tbadr = le32_to_cpu(xda.tbadr) & 0xffffff;
         tmd->length = le16_to_cpu(xda.length);
         tmd->status = (le32_to_cpu(xda.tbadr) >> 16) & 0xff00;
         tmd->misc = le16_to_cpu(xda.status) << 16;
         tmd->res = 0;
     } else {
-        s->phys_mem_read(s->dma_opaque, addr, (void *)tmd, sizeof(*tmd), 0);
+        pcnet_dma_read(s, addr, (void *)tmd, sizeof(*tmd), 0);
         le32_to_cpus(&tmd->tbadr);
         le16_to_cpus((uint16_t *)&tmd->length);
         le16_to_cpus((uint16_t *)&tmd->status);
@@ -339,7 +374,7 @@ static inline void pcnet_tmd_store(PCNetState *s, const struct pcnet_TMD *tmd,
                                 ((tmd->status & 0xff00) << 16));
         xda.length = cpu_to_le16(tmd->length);
         xda.status = cpu_to_le16(tmd->misc >> 16);
-        s->phys_mem_write(s->dma_opaque, addr, (void *)&xda, sizeof(xda), 0);
+        pcnet_dma_write(s, addr, (void *)&xda, sizeof(xda), 0);
     } else {
         struct {
             uint32_t tbadr;
@@ -358,7 +393,7 @@ static inline void pcnet_tmd_store(PCNetState *s, const struct pcnet_TMD *tmd,
             xda.tbadr = xda.misc;
             xda.misc = tmp;
         }
-        s->phys_mem_write(s->dma_opaque, addr, (void *)&xda, sizeof(xda), 0);
+        pcnet_dma_write(s, addr, (void *)&xda, sizeof(xda), 0);
     }
 }
 
@@ -371,14 +406,14 @@ static inline void pcnet_rmd_load(PCNetState *s, struct pcnet_RMD *rmd,
             int16_t buf_length;
             int16_t msg_length;
         } rda;
-        s->phys_mem_read(s->dma_opaque, addr, (void *)&rda, sizeof(rda), 0);
+        pcnet_dma_read(s, addr, (void *)&rda, sizeof(rda), 0);
         rmd->rbadr = le32_to_cpu(rda.rbadr) & 0xffffff;
         rmd->buf_length = le16_to_cpu(rda.buf_length);
         rmd->status = (le32_to_cpu(rda.rbadr) >> 16) & 0xff00;
         rmd->msg_length = le16_to_cpu(rda.msg_length);
         rmd->res = 0;
     } else {
-        s->phys_mem_read(s->dma_opaque, addr, (void *)rmd, sizeof(*rmd), 0);
+        pcnet_dma_read(s, addr, (void *)rmd, sizeof(*rmd), 0);
         le32_to_cpus(&rmd->rbadr);
         le16_to_cpus((uint16_t *)&rmd->buf_length);
         le16_to_cpus((uint16_t *)&rmd->status);
@@ -405,7 +440,7 @@ static inline void pcnet_rmd_store(PCNetState *s, struct pcnet_RMD *rmd,
                                 ((rmd->status & 0xff00) << 16));
         rda.buf_length = cpu_to_le16(rmd->buf_length);
         rda.msg_length = cpu_to_le16(rmd->msg_length);
-        s->phys_mem_write(s->dma_opaque, addr, (void *)&rda, sizeof(rda), 0);
+        pcnet_dma_write(s, addr, (void *)&rda, sizeof(rda), 0);
     } else {
         struct {
             uint32_t rbadr;
@@ -424,7 +459,7 @@ static inline void pcnet_rmd_store(PCNetState *s, struct pcnet_RMD *rmd,
             rda.rbadr = rda.msg_length;
             rda.msg_length = tmp;
         }
-        s->phys_mem_write(s->dma_opaque, addr, (void *)&rda, sizeof(rda), 0);
+        pcnet_dma_write(s, addr, (void *)&rda, sizeof(rda), 0);
     }
 }
 
@@ -443,7 +478,7 @@ static inline void pcnet_rmd_store(PCNetState *s, struct pcnet_RMD *rmd,
     struct pcnet_RMD rmd;                       \
     RMDLOAD(&rmd,(ADDR));                       \
     (RES) |= (GET_FIELD(rmd.buf_length, RMDL, ONES) != 15) \
-          || (GET_FIELD(rmd.msg_length, RMDM, ZEROS) != 0); \
+          || (!s->am7990 && GET_FIELD(rmd.msg_length, RMDM, ZEROS) != 0); \
 } while (0)
 
 #define CHECK_TMD(ADDR,RES) do {                \
@@ -459,7 +494,7 @@ static inline void pcnet_rmd_store(PCNetState *s, struct pcnet_RMD *rmd,
     case 0x00:                                  \
         {                                       \
             uint16_t rda[4];                    \
-            s->phys_mem_read(s->dma_opaque, (ADDR), \
+            pcnet_dma_read(s, (ADDR), \
                 (void *)&rda[0], sizeof(rda), 0); \
             (RES) |= (rda[2] & 0xf000)!=0xf000; \
             (RES) |= (rda[3] & 0xf000)!=0x0000; \
@@ -469,7 +504,7 @@ static inline void pcnet_rmd_store(PCNetState *s, struct pcnet_RMD *rmd,
     case 0x02:                                  \
         {                                       \
             uint32_t rda[4];                    \
-            s->phys_mem_read(s->dma_opaque, (ADDR), \
+            pcnet_dma_read(s, (ADDR), \
                 (void *)&rda[0], sizeof(rda), 0); \
             (RES) |= (rda[1] & 0x0000f000L)!=0x0000f000L; \
             (RES) |= (rda[2] & 0x0000f000L)!=0x00000000L; \
@@ -478,7 +513,7 @@ static inline void pcnet_rmd_store(PCNetState *s, struct pcnet_RMD *rmd,
     case 0x03:                                  \
         {                                       \
             uint32_t rda[4];                    \
-            s->phys_mem_read(s->dma_opaque, (ADDR), \
+            pcnet_dma_read(s, (ADDR), \
                 (void *)&rda[0], sizeof(rda), 0); \
             (RES) |= (rda[0] & 0x0000f000L)!=0x00000000L; \
             (RES) |= (rda[1] & 0x0000f000L)!=0x0000f000L; \
@@ -492,7 +527,7 @@ static inline void pcnet_rmd_store(PCNetState *s, struct pcnet_RMD *rmd,
     case 0x00:                                  \
         {                                       \
             uint16_t xda[4];                    \
-            s->phys_mem_read(s->dma_opaque, (ADDR), \
+            pcnet_dma_read(s, (ADDR), \
                 (void *)&xda[0], sizeof(xda), 0); \
             (RES) |= (xda[2] & 0xf000)!=0xf000; \
         }                                       \
@@ -502,7 +537,7 @@ static inline void pcnet_rmd_store(PCNetState *s, struct pcnet_RMD *rmd,
     case 0x03:                                  \
         {                                       \
             uint32_t xda[4];                    \
-            s->phys_mem_read(s->dma_opaque, (ADDR), \
+            pcnet_dma_read(s, (ADDR), \
                 (void *)&xda[0], sizeof(xda), 0); \
             (RES) |= (xda[1] & 0x0000f000L)!=0x0000f000L; \
         }                                       \
@@ -699,7 +734,8 @@ static void pcnet_s_reset(PCNetState *s)
     s->csr[76]  = 1;
     s->csr[78]  = 1;
     s->csr[80]  = 0x1410;
-    s->csr[88]  = 0x1003;
+    /* part ID 0x2621 (Am79C970A) or 0x2623 (Am79C971), AMD */
+    s->csr[88]  = s->fast ? 0x3003 : 0x1003;
     s->csr[89]  = 0x0262;
     s->csr[94]  = 0x0000;
     s->csr[100] = 0x0200;
@@ -777,7 +813,7 @@ static void pcnet_init(PCNetState *s)
 
     if (BCR_SSIZE32(s)) {
         struct pcnet_initblk32 initblk;
-        s->phys_mem_read(s->dma_opaque, PHYSADDR(s,CSR_IADR(s)),
+        pcnet_dma_read(s, PHYSADDR(s,CSR_IADR(s)),
                 (uint8_t *)&initblk, sizeof(initblk), 0);
         mode = le16_to_cpu(initblk.mode);
         rlen = initblk.rlen >> 4;
@@ -793,7 +829,7 @@ static void pcnet_init(PCNetState *s)
         tdra = le32_to_cpu(initblk.tdra);
     } else {
         struct pcnet_initblk16 initblk;
-        s->phys_mem_read(s->dma_opaque, PHYSADDR(s,CSR_IADR(s)),
+        pcnet_dma_read(s, PHYSADDR(s,CSR_IADR(s)),
                 (uint8_t *)&initblk, sizeof(initblk), 0);
         mode = le16_to_cpu(initblk.mode);
         ladrf[0] = le16_to_cpu(initblk.ladrf[0]);
@@ -865,6 +901,9 @@ static void pcnet_stop(PCNetState *s)
 #endif
     s->csr[0] &= ~0xffeb;
     s->csr[0] |= 0x0014;
+    if (s->stop_clears_txon) {
+        s->csr[0] &= ~0x0010;
+    }
     s->csr[4] &= ~0x02c2;
     s->csr[5] &= ~0x0011;
     pcnet_poll_timer(s);
@@ -983,6 +1022,29 @@ static int pcnet_tdte_poll(PCNetState *s)
 
 #define MIN_BUF_SIZE 60
 
+/*
+ * Whether the receive buffers the card owns, from the current descriptor
+ * on, hold len bytes. The chip chains a frame through as many as it needs.
+ * If even the whole ring is too small, say yes and let the frame overflow.
+ */
+static bool pcnet_rx_room(PCNetState *s, int len)
+{
+    struct pcnet_RMD rmd;
+    int i;
+
+    for (i = 0; i < CSR_RCVRL(s); i++) {
+        RMDLOAD(&rmd, PHYSADDR(s, pcnet_rdra_addr(s, CSR_RCVRC(s) - i)));
+        if (!GET_FIELD(rmd.status, RMDS, OWN)) {
+            return false;
+        }
+        len -= 4096 - GET_FIELD(rmd.buf_length, RMDL, BCNT);
+        if (len <= 0) {
+            return true;
+        }
+    }
+    return true;
+}
+
 ssize_t pcnet_receive(NetClientState *nc, const uint8_t *buf, size_t size_)
 {
     PCNetState *s = qemu_get_nic_opaque(nc);
@@ -994,6 +1056,10 @@ ssize_t pcnet_receive(NetClientState *nc, const uint8_t *buf, size_t size_)
     if (CSR_DRX(s) || CSR_STOP(s) || CSR_SPND(s) || !size ||
         (CSR_LOOP(s) && !s->looptest)) {
         return -1;
+    }
+    if (size < ETH_ALEN) {
+        /* too short to hold a destination address; the matchers read it */
+        return size_;
     }
 #ifdef PCNET_DEBUG
     printf("pcnet_receive size=%zu\n", size);
@@ -1029,10 +1095,24 @@ ssize_t pcnet_receive(NetClientState *nc, const uint8_t *buf, size_t size_)
             }
         }
 
-        if (!(CSR_CRST(s) & 0x8000)) {
+        if (!(CSR_CRST(s) & 0x8000) ||
+            (!s->looptest && !pcnet_rx_room(s, MIN(size, 4092) + 4))) {
 #ifdef PCNET_DEBUG_RMD
             printf("pcnet - no buffer: RCVRC=%d\n", CSR_RCVRC(s));
 #endif
+            /*
+             * Ring full, or too few free buffers for this frame: hold the
+             * packet until the guest returns buffers. Host backends burst
+             * far faster than a wire, so dropping it stalls NFS and TCP on
+             * retransmit timeouts.
+             */
+            if (!s->looptest) {
+                if (!timer_pending(s->poll_timer)) {
+                    timer_mod(s->poll_timer, pcnet_get_next_poll_time(s,
+                              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)));
+                }
+                return 0;
+            }
             s->csr[0] |= 0x1000; /* Set MISS flag */
             CSR_MISSC(s)++;
         } else {
@@ -1040,6 +1120,12 @@ ssize_t pcnet_receive(NetClientState *nc, const uint8_t *buf, size_t size_)
             hwaddr crda = CSR_CRDA(s);
             struct pcnet_RMD rmd;
             int pktcount = 0;
+
+            if (s->am7990 && s->looptest &&
+                s->xmit_pos > 0 && s->xmit_pos < size) {
+                /* the frame as sent, without the net layer's padding */
+                size = s->xmit_pos;
+            }
 
             if (!s->looptest) {
                 if (size > 4092) {
@@ -1049,12 +1135,35 @@ ssize_t pcnet_receive(NetClientState *nc, const uint8_t *buf, size_t size_)
                     size = 4092;
                 }
                 memcpy(src, buf, size);
+                if (size < ETH_ZLEN) {
+                    memset(src + size, 0, ETH_ZLEN - size);
+                    size = ETH_ZLEN;
+                }
                 /* no need to compute the CRC */
                 src[size] = 0;
                 src[size + 1] = 0;
                 src[size + 2] = 0;
                 src[size + 3] = 0;
                 size += 4;
+            } else if (s->lance_loop) {
+                /*
+                 * The FCS as it goes on the wire: the chip's own, or the
+                 * last 4 bytes of what was sent
+                 */
+                uint32_t fcs = ~0;
+                uint8_t *p = src;
+
+                memmove(src, buf, size);    /* buf is usually s->buffer */
+                if (s->looptest == PCNET_LOOPTEST_CRC) {
+                    while (p != &src[size])
+                        CRC(fcs, *p++);
+                    stl_le_p(p, ~fcs);
+                    size += 4;
+                } else if (size >= 4) {
+                    while (p != &src[size - 4])
+                        CRC(fcs, *p++);
+                    crc_err = ldl_le_p(p) != ~fcs;
+                }
             } else if (s->looptest == PCNET_LOOPTEST_CRC ||
                        !CSR_DXMTFCS(s) || size < MIN_BUF_SIZE+4) {
                 uint32_t fcs = ~0;
@@ -1084,7 +1193,7 @@ ssize_t pcnet_receive(NetClientState *nc, const uint8_t *buf, size_t size_)
 #define PCNET_RECV_STORE() do {                                 \
     int count = MIN(4096 - GET_FIELD(rmd.buf_length, RMDL, BCNT),remaining); \
     hwaddr rbadr = PHYSADDR(s, rmd.rbadr);          \
-    s->phys_mem_write(s->dma_opaque, rbadr, src, count, CSR_BSWP(s)); \
+    pcnet_dma_write(s, rbadr, src, count, CSR_BSWP(s)); \
     src += count; remaining -= count;                           \
     SET_FIELD(&rmd.status, RMDS, OWN, 0);                       \
     RMDSTORE(&rmd, PHYSADDR(s,crda));                           \
@@ -1093,26 +1202,23 @@ ssize_t pcnet_receive(NetClientState *nc, const uint8_t *buf, size_t size_)
 
             remaining = size;
             PCNET_RECV_STORE();
-            if ((remaining > 0) && CSR_NRDA(s)) {
-                hwaddr nrda = CSR_NRDA(s);
+            /*
+             * Chain on through as many buffers as the frame needs, as the
+             * chip does, not just the two it looks ahead to (NRDA, NNRD).
+             * Solaris's pcn driver gives it 128-byte buffers.
+             */
+            while (remaining > 0 && pktcount < CSR_RCVRL(s)) {
+                hwaddr nrda = pcnet_rdra_addr(s, CSR_RCVRC(s) - pktcount);
+
 #ifdef PCNET_DEBUG_RMD
                 PRINT_RMD(&rmd);
 #endif
                 RMDLOAD(&rmd, PHYSADDR(s,nrda));
-                if (GET_FIELD(rmd.status, RMDS, OWN)) {
-                    crda = nrda;
-                    PCNET_RECV_STORE();
-#ifdef PCNET_DEBUG_RMD
-                    PRINT_RMD(&rmd);
-#endif
-                    if ((remaining > 0) && (nrda=CSR_NNRD(s))) {
-                        RMDLOAD(&rmd, PHYSADDR(s,nrda));
-                        if (GET_FIELD(rmd.status, RMDS, OWN)) {
-                            crda = nrda;
-                            PCNET_RECV_STORE();
-                        }
-                    }
+                if (!GET_FIELD(rmd.status, RMDS, OWN)) {
+                    break;
                 }
+                crda = nrda;
+                PCNET_RECV_STORE();
             }
 
 #undef PCNET_RECV_STORE
@@ -1120,6 +1226,10 @@ ssize_t pcnet_receive(NetClientState *nc, const uint8_t *buf, size_t size_)
             RMDLOAD(&rmd, PHYSADDR(s,crda));
             if (remaining == 0) {
                 SET_FIELD(&rmd.msg_length, RMDM, MCNT, size);
+                if (s->am7990) {
+                    /* the reserved bits, written as zeros */
+                    SET_FIELD(&rmd.msg_length, RMDM, ZEROS, 0);
+                }
                 SET_FIELD(&rmd.status, RMDS, ENP, 1);
                 SET_FIELD(&rmd.status, RMDS, PAM, !CSR_PROM(s) && is_padr);
                 SET_FIELD(&rmd.status, RMDS, LFAM, !CSR_PROM(s) && is_ladr);
@@ -1226,7 +1336,7 @@ txagain:
             goto txdone;
         }
 
-        s->phys_mem_read(s->dma_opaque, PHYSADDR(s, tmd.tbadr),
+        pcnet_dma_read(s, PHYSADDR(s, tmd.tbadr),
                          s->buffer + s->xmit_pos, bcnt, CSR_BSWP(s));
         s->xmit_pos += bcnt;
 
@@ -1240,8 +1350,25 @@ txagain:
         if (CSR_LOOP(s)) {
             if (BCR_SWSTYLE(s) == 1)
                 add_crc = !GET_FIELD(tmd.status, TMDS, NOFCS);
+            else if (s->lance_loop && !CSR_DXMTFCS(s))
+                add_crc = 1;
             s->looptest = add_crc ? PCNET_LOOPTEST_CRC : PCNET_LOOPTEST_NOCRC;
-            qemu_receive_packet(qemu_get_queue(s->nic), s->buffer, s->xmit_pos);
+            if (s->lance_loop && (s->csr[15] & 0x0010)) {
+                /* COLL: every try collides; after 16 the chip gives up */
+                SET_FIELD(&tmd.misc, TMDM, RTRY, 1);
+                SET_FIELD(&tmd.status, TMDS, ERR, 1);
+            } else if (s->lance_loop) {
+                /* qemu_receive_packet pads unless the NIC says not to */
+                NetClientState *nc = qemu_get_queue(s->nic);
+                bool pad = nc->do_not_pad;
+
+                nc->do_not_pad = true;
+                qemu_receive_packet(nc, s->buffer, s->xmit_pos);
+                nc->do_not_pad = pad;
+            } else {
+                qemu_receive_packet(qemu_get_queue(s->nic), s->buffer,
+                                    s->xmit_pos);
+            }
             s->looptest = 0;
         } else {
             if (s->nic) {
@@ -1303,6 +1430,16 @@ static void pcnet_poll(PCNetState *s)
     }
 }
 
+/* Retry packets pcnet_receive() held back while the RX ring was full */
+static void pcnet_rx_flush(PCNetState *s)
+{
+    NetClientState *nc = qemu_get_queue(s->nic);
+
+    if (nc->receive_disabled) {
+        qemu_flush_queued_packets(nc);
+    }
+}
+
 static void pcnet_poll_timer(void *opaque)
 {
     PCNetState *s = opaque;
@@ -1331,6 +1468,7 @@ static void pcnet_poll_timer(void *opaque)
         timer_mod(s->poll_timer,
             pcnet_get_next_poll_time(s,qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)));
     }
+    pcnet_rx_flush(s);
 }
 
 
@@ -1364,6 +1502,7 @@ static void pcnet_csr_writew(PCNetState *s, uint32_t rap, uint32_t new_value)
         if (CSR_TDMD(s)) {
             pcnet_transmit(s);
         }
+        pcnet_rx_flush(s);
         return;
     case 1:
     case 2:
@@ -1471,12 +1610,133 @@ static uint32_t pcnet_csr_readw(PCNetState *s, uint32_t rap)
     return val;
 }
 
+/*
+ * The Am79C971's external PHY, a National DP83840 as on IBM's 10/100 Mbps
+ * adapter. QEMU's link is always 100 Mbps full duplex once negotiated.
+ */
+#define PHY_BMCR        0x00
+#define PHY_BMSR        0x01
+#define PHY_PAR         0x19    /* DP83840: duplex and speed status */
+#define BMCR_RESET      0x8000
+#define BMCR_SPEED100   0x2000
+#define BMCR_ANENABLE   0x1000
+#define BMCR_ANRESTART  0x0200
+#define BMCR_FULLDPLX   0x0100
+#define BMSR_LSTATUS    0x0004
+#define BMSR_ANEGDONE   0x0020
+#define PAR_DUPLEX      0x0080
+#define PAR_SPEED_10    0x0040
+
+static void pcnet_phy_reset(PCNetState *s)
+{
+    memset(s->phy, 0, sizeof(s->phy));
+    s->phy[PHY_BMCR] = BMCR_SPEED100 | BMCR_ANENABLE | BMCR_FULLDPLX;
+    s->phy[PHY_BMSR] = 0x7809;          /* 10/100, half/full, AN able */
+    s->phy[0x02] = 0x2000;              /* National Semiconductor */
+    s->phy[0x03] = 0x5c01;              /* DP83840 */
+    s->phy[0x04] = 0x01e1;              /* we advertise 10/100 half/full */
+    s->phy[0x05] = 0x45e1;              /* so does the link partner */
+    s->phy[0x06] = 0x0001;
+    s->phy[PHY_PAR] = PCNET_PHY_ADDR;
+}
+
+static uint16_t pcnet_phy_read(PCNetState *s, unsigned reg)
+{
+    bool up = !qemu_get_queue(s->nic)->link_down;
+    uint16_t bmcr = s->phy[PHY_BMCR];
+    uint16_t val = s->phy[reg];
+
+    switch (reg) {
+    case PHY_BMSR:
+        if (up) {
+            val |= BMSR_LSTATUS;
+            if (bmcr & BMCR_ANENABLE) {
+                val |= BMSR_ANEGDONE;
+            }
+        }
+        break;
+    case PHY_PAR:
+        val &= ~(PAR_DUPLEX | PAR_SPEED_10);
+        if (bmcr & BMCR_ANENABLE) {
+            val |= PAR_DUPLEX;
+        } else {
+            val |= (bmcr & BMCR_FULLDPLX) ? PAR_DUPLEX : 0;
+            val |= (bmcr & BMCR_SPEED100) ? 0 : PAR_SPEED_10;
+        }
+        break;
+    }
+    return val;
+}
+
+static void pcnet_phy_write(PCNetState *s, unsigned reg, uint16_t val)
+{
+    switch (reg) {
+    case PHY_BMCR:
+        if (val & BMCR_RESET) {
+            pcnet_phy_reset(s);
+            return;
+        }
+        s->phy[reg] = val & ~BMCR_ANRESTART;   /* negotiates at once */
+        break;
+    case 0x04:
+    case 0x10 ... 0x1f:
+        if (reg != PHY_PAR) {
+            s->phy[reg] = val;
+        }
+        break;
+    }
+}
+
+/*
+ * BCR19 of the Am79C971: PVALID and EEDET say an EEPROM is there, and
+ * with EEN set the driver clocks the 93C46 itself (ECS, ESK, EDI; EDO is
+ * read back in bit 0).
+ */
+static void pcnet_eeprom_writew(PCNetState *s, uint32_t val)
+{
+    s->bcr[BCR_EECAS] = BCR19_PVALID | BCR19_EEDET |
+                        (val & (BCR19_EEN | BCR19_ECS | BCR19_ESK |
+                                BCR19_EDI));
+    if (val & BCR19_EEN) {
+        eeprom93xx_write(s->eeprom, !!(val & BCR19_ECS),
+                         !!(val & BCR19_ESK), val & BCR19_EDI);
+    }
+}
+
+static uint16_t pcnet_eeprom_readw(PCNetState *s)
+{
+    uint16_t val = s->bcr[BCR_EECAS] & ~BCR19_EDI;
+
+    if (val & BCR19_EEN) {
+        val |= eeprom93xx_read(s->eeprom) & 1;
+    }
+    return val;
+}
+
 static void pcnet_bcr_writew(PCNetState *s, uint32_t rap, uint32_t val)
 {
     rap &= 127;
 #ifdef PCNET_DEBUG_BCR
     printf("pcnet_bcr_writew rap=%d val=0x%04x\n", rap, val);
 #endif
+    if (s->fast) {
+        switch (rap) {
+        case BCR_EECAS:
+            pcnet_eeprom_writew(s, val);
+            return;
+        case BCR_MIICAS:
+            s->mii_cas = val;
+            return;
+        case BCR_MIIADDR:
+            s->mii_addr = val & 0x03ff;
+            return;
+        case BCR_MIIMDR:
+            if (((s->mii_addr >> 5) & 0x1f) == PCNET_PHY_ADDR) {
+                pcnet_phy_write(s, s->mii_addr & 0x1f, val);
+            }
+            return;
+        }
+    }
     switch (rap) {
     case BCR_SWS:
         if (!(CSR_STOP(s) || CSR_SPND(s)))
@@ -1523,6 +1783,21 @@ uint32_t pcnet_bcr_readw(PCNetState *s, uint32_t rap)
 {
     uint32_t val;
     rap &= 127;
+    if (s->fast) {
+        switch (rap) {
+        case BCR_EECAS:
+            return pcnet_eeprom_readw(s);
+        case BCR_MIICAS:
+            return s->mii_cas | 0x4000;         /* MIIPD: PHY detected */
+        case BCR_MIIADDR:
+            return s->mii_addr;
+        case BCR_MIIMDR:
+            if (((s->mii_addr >> 5) & 0x1f) == PCNET_PHY_ADDR) {
+                return pcnet_phy_read(s, s->mii_addr & 0x1f);
+            }
+            return 0xffff;
+        }
+    }
     switch (rap) {
     case BCR_LNKST:
     case BCR_LED1:
@@ -1554,9 +1829,15 @@ void pcnet_h_reset(void *opaque)
     s->bcr[BCR_LED3 ] = 0x0090;
     s->bcr[BCR_FDC  ] = 0x0000;
     s->bcr[BCR_BSBC ] = 0x9001;
-    s->bcr[BCR_EECAS] = 0x0002;
+    s->bcr[BCR_EECAS] = 0x8002; /* PVALID: APROM loaded from EEPROM */
     s->bcr[BCR_SWS  ] = 0x0200;
     s->bcr[BCR_PLAT ] = 0xff06;
+    if (s->fast) {
+        s->bcr[BCR_EECAS] = BCR19_PVALID | BCR19_EEDET;
+        s->mii_cas = 0;
+        s->mii_addr = 0;
+        pcnet_phy_reset(s);
+    }
 
     pcnet_s_reset(s);
     pcnet_update_irq(s);
@@ -1635,8 +1916,11 @@ void pcnet_ioport_writel(void *opaque, uint32_t addr, uint32_t val)
             break;
         }
     } else if ((addr & 0x0f) == 0) {
-        /* switch device to dword i/o mode */
+        /* switch device to dword i/o mode, the data still goes to the RDP */
         pcnet_bcr_writew(s, BCR_BSBC, pcnet_bcr_readw(s, BCR_BSBC) | 0x0080);
+        if (s->dword_decode) {
+            pcnet_csr_writew(s, s->rap, val & 0xffff);
+        }
 #ifdef PCNET_DEBUG_IO
         printf("device switched into dword i/o mode\n");
 #endif
@@ -1678,6 +1962,26 @@ static bool is_version_2(void *opaque, int version_id)
     return version_id == 2;
 }
 
+static bool pcnet_fast_needed(void *opaque)
+{
+    PCNetState *s = opaque;
+
+    return s->fast;
+}
+
+static const VMStateDescription vmstate_pcnet_fast = {
+    .name = "pcnet/fast",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = pcnet_fast_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16(mii_cas, PCNetState),
+        VMSTATE_UINT16(mii_addr, PCNetState),
+        VMSTATE_UINT16_ARRAY(phy, PCNetState, 32),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_pcnet = {
     .name = "pcnet",
     .version_id = 3,
@@ -1698,6 +2002,10 @@ const VMStateDescription vmstate_pcnet = {
         VMSTATE_INT32(tx_busy, PCNetState),
         VMSTATE_TIMER_PTR(poll_timer, PCNetState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_pcnet_fast,
+        NULL
     }
 };
 
@@ -1712,6 +2020,14 @@ void pcnet_common_init(DeviceState *dev, PCNetState *s, NetClientInfo *info)
     s->nic = qemu_new_nic(info, &s->conf, object_get_typename(OBJECT(dev)),
                           dev->id, &dev->mem_reentrancy_guard, s);
     qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
+    /*
+     * Internal loopback goes through qemu_receive_packet(), which would pad
+     * short frames to ETH_ZLEN. A real chip returns exactly what it sent
+     * (plus FCS) and guests such as the SPARCstation boot ROM check the
+     * length, so opt out here, for the SBus Lance only. Frames arriving from the network are padded
+     * in pcnet_receive() instead.
+     */
+    qemu_get_queue(s->nic)->do_not_pad = s->lance_compat;
 
     /* Initialize the PROM */
 

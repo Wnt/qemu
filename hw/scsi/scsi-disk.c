@@ -2,6 +2,7 @@
  * SCSI Device emulation
  *
  * Copyright (c) 2006 CodeSourcery.
+ * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  * Based on code by Fabrice Bellard
  *
  * Written by Paul Brook
@@ -11,6 +12,8 @@
  *                                 than 36.
  *  2009-Oct-13 Artyom Tarasenko : implemented the block descriptor in the
  *                                 MODE SENSE response.
+ *
+ * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  *
  * This code is licensed under the LGPL.
  *
@@ -111,7 +114,12 @@ struct SCSIDiskState {
     char *vendor;
     char *product;
     char *device_id;
+    char *aix_vscsi_id;
     char *loadparm;     /* only for s390x */
+    /* CD tracks: "0:3402:160186" lists the 2048-byte block of each start */
+    char *tracks;
+    uint32_t *track_starts;
+    int ntracks;
     bool tray_open;
     bool tray_locked;
     /*
@@ -231,6 +239,8 @@ static bool scsi_handle_rw_error(SCSIDiskReq *r, int ret, bool acct_failed)
     bool req_has_sense = false;
     BlockErrorAction action;
     int status;
+
+    trace_scsi_disk_rw_error(r->req.tag, r->sector, ret, is_read);
 
     /*
      * host_status should only be set for SG_IO requests that came back with a
@@ -718,7 +728,19 @@ static int scsi_disk_emulate_vpd_page(SCSIRequest *req, uint8_t *outbuf)
 
         trace_scsi_disk_emulate_vpd_page_83(req->cmd.xfer);
 
-        if (id_len) {
+        if (s->aix_vscsi_id) {
+            /* AIX's QEMU mode also requires a recognized VPD identifier. */
+            int aix_id_len = strlen(s->aix_vscsi_id);
+
+            outbuf[buflen++] = 0x2; /* ASCII */
+            outbuf[buflen++] = 0x1; /* T10 vendor identification, logical unit */
+            outbuf[buflen++] = 0;
+            outbuf[buflen++] = 8 + aix_id_len;
+            strpadcpy((char *)&outbuf[buflen], 8, s->vendor, ' ');
+            buflen += 8;
+            memcpy(&outbuf[buflen], s->aix_vscsi_id, aix_id_len);
+            buflen += aix_id_len;
+        } else if (id_len) {
             outbuf[buflen++] = 0x2; /* ASCII */
             outbuf[buflen++] = 0;   /* not officially assigned */
             outbuf[buflen++] = 0;   /* reserved */
@@ -867,6 +889,19 @@ static int scsi_disk_emulate_inquiry(SCSIRequest *req, uint8_t *outbuf)
 
     /* Sync data transfer and TCQ.  */
     outbuf[7] = 0x10 | (req->bus->info->tcq ? 0x02 : 0);
+
+    if (s->aix_vscsi_id) {
+        /*
+         * AIX's disk/vscsi/vdisk configuration method reads its unique_id
+         * from the vendor-specific bytes 96..254 of standard INQUIRY.
+         * Without it, installation succeeds but existing MPIO paths are
+         * left missing after restbase, preventing the next disk boot.
+         * Advertise the complete response even for a short allocation.
+         */
+        strpadcpy((char *)&outbuf[96], 159, s->aix_vscsi_id, ' ');
+        outbuf[4] = 255 - 5;
+        buflen = MIN(req->cmd.xfer, 255);
+    }
     return buflen;
 }
 
@@ -896,6 +931,23 @@ static inline bool media_is_cd(SCSIDiskState *s)
     return nb_sectors <= CD_MAX_SECTORS;
 }
 
+/* The track list of a CD image with tracks, or NULL (a plain ISO image) */
+static BlockCdToc *scsi_cd_image_toc(SCSIDiskState *s)
+{
+    BlockCdToc *toc;
+
+    if (s->qdev.type != TYPE_ROM) {
+        return NULL;
+    }
+
+    toc = g_new0(BlockCdToc, 1);
+    if (blk_get_cd_toc(s->qdev.conf.blk, toc) < 0 || toc->n_tracks == 0) {
+        g_free(toc);
+        return NULL;
+    }
+    return toc;
+}
+
 static int scsi_read_disc_information(SCSIDiskState *s, SCSIDiskReq *r,
                                       uint8_t *outbuf)
 {
@@ -920,6 +972,27 @@ static int scsi_read_disc_information(SCSIDiskState *s, SCSIDiskReq *r,
     outbuf[6] = 1;   /* last track of last session */
     outbuf[7] = 0x20; /* unrestricted use */
     outbuf[8] = 0x00; /* CD-ROM or DVD-ROM */
+
+    {
+        g_autofree BlockCdToc *toc = scsi_cd_image_toc(s);
+
+        if (toc) {
+            const BlockCdTrack *last = &toc->tracks[toc->n_tracks - 1];
+            int first_last = last->number;
+
+            for (int i = 0; i < toc->n_tracks; i++) {
+                if (toc->tracks[i].session == toc->last_session) {
+                    first_last = toc->tracks[i].number;
+                    break;
+                }
+            }
+            outbuf[3] = toc->tracks[0].number;
+            outbuf[4] = toc->last_session - toc->first_session + 1;
+            outbuf[5] = first_last;
+            outbuf[6] = last->number;
+            outbuf[8] = toc->disc_type;
+        }
+    }
     /* 9-10-11: most significant byte corresponding bytes 4-5-6 */
     /* 12-23: not meaningful for CD-ROM or DVD-ROM */
     /* 24-31: disc bar code */
@@ -1139,6 +1212,7 @@ static int mode_sense_page(SCSIDiskState *s, int page, uint8_t **p_outbuf,
 {
     static const int mode_sense_valid[0x3f] = {
         [MODE_PAGE_VENDOR_SPECIFIC]        = (1 << TYPE_DISK) | (1 << TYPE_ROM),
+        [MODE_PAGE_FORMAT_DEVICE]          = (1 << TYPE_DISK),
         [MODE_PAGE_HD_GEOMETRY]            = (1 << TYPE_DISK),
         [MODE_PAGE_FLEXIBLE_DISK_GEOMETRY] = (1 << TYPE_DISK),
         [MODE_PAGE_CACHING]                = (1 << TYPE_DISK) | (1 << TYPE_ROM),
@@ -1153,6 +1227,11 @@ static int mode_sense_page(SCSIDiskState *s, int page, uint8_t **p_outbuf,
 
     assert(page < ARRAY_SIZE(mode_sense_valid));
     if ((mode_sense_valid[page] & (1 << s->qdev.type)) == 0) {
+        return -1;
+    }
+    /* Solaris 2.5.1 overruns its buffer once it gets this page */
+    if (page == MODE_PAGE_FORMAT_DEVICE &&
+        !(s->quirks & (1 << SCSI_DISK_QUIRK_MODE_PAGE_FORMAT_DEVICE))) {
         return -1;
     }
 
@@ -1178,6 +1257,26 @@ static int mode_sense_page(SCSIDiskState *s, int page, uint8_t **p_outbuf,
      * 2-byte and 4-byte headers.
      */
     switch (page) {
+    case MODE_PAGE_FORMAT_DEVICE:
+        length = 0x16;
+        if (page_control == 1) { /* Changeable Values */
+            break;
+        }
+        /* Tracks per zone: one zone per cylinder */
+        p[0] = (s->qdev.conf.heads >> 8) & 0xff;
+        p[1] = s->qdev.conf.heads & 0xff;
+        /* Sectors per track */
+        p[8] = (s->qdev.conf.secs >> 8) & 0xff;
+        p[9] = s->qdev.conf.secs & 0xff;
+        /* Data bytes per physical sector */
+        p[10] = (s->qdev.blocksize >> 8) & 0xff;
+        p[11] = s->qdev.blocksize & 0xff;
+        /* Interleave 1 */
+        p[13] = 1;
+        /* Hard sectored */
+        p[18] = 0x40;
+        break;
+
     case MODE_PAGE_HD_GEOMETRY:
         length = 0x16;
         if (page_control == 1) { /* Changeable Values */
@@ -1262,7 +1361,12 @@ static int mode_sense_page(SCSIDiskState *s, int page, uint8_t **p_outbuf,
             }
             break;
         }
-        p[0] = 0x80; /* Automatic Write Reallocation Enabled */
+        if (s->quirks & (1 << SCSI_DISK_QUIRK_MODE_PAGE_RW_ERROR_VMS)) {
+            /* OpenVMS wants TB and PER, and no automatic reallocation. */
+            p[0] = 0x24;
+        } else {
+            p[0] = 0x80; /* Automatic Write Reallocation Enabled */
+        }
         if (s->qdev.type == TYPE_ROM) {
             p[1] = 0x20; /* Read Retry Count */
         }
@@ -1318,8 +1422,14 @@ static int mode_sense_page(SCSIDiskState *s, int page, uint8_t **p_outbuf,
         }
 
     case MODE_PAGE_VENDOR_SPECIFIC:
+        /*
+         * Real disks implement a (vendor specific) page 0, and some
+         * initiators, such as OPENSTEP, ask for it and log a fatal error
+         * when it is refused.  With the quirk, return an empty one.
+         */
         if (s->qdev.type == TYPE_DISK && (s->quirks &
-            (1 << SCSI_DISK_QUIRK_MODE_PAGE_VENDOR_SPECIFIC_APPLE))) {
+            (1 << SCSI_DISK_QUIRK_MODE_PAGE_VENDOR_SPECIFIC_APPLE |
+             1 << SCSI_DISK_QUIRK_MODE_PAGE_VENDOR_SPECIFIC_EMPTY))) {
             length = 0x2;
             if (page_control == 1) { /* Changeable Values */
                 p[0] = 0xff;
@@ -1388,6 +1498,10 @@ static int scsi_disk_emulate_mode_sense(SCSIDiskReq *r, uint8_t *outbuf)
              */
             dev_specific_param = 0x00;
             dbd = true;
+        }
+        /* OpenVMS takes a CD-ROM for read-only only when WP is set. */
+        if (s->quirks & (1 << SCSI_DISK_QUIRK_MODE_SENSE_ROM_WP)) {
+            dev_specific_param |= 0x80;
         }
     }
 
@@ -1460,17 +1574,40 @@ static int scsi_disk_emulate_mode_sense(SCSIDiskReq *r, uint8_t *outbuf)
 static int scsi_disk_emulate_read_toc(SCSIRequest *req, uint8_t *outbuf)
 {
     SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev, req->dev);
+    SCSIDiskReq *r = DO_UPCAST(SCSIDiskReq, req, req);
     int start_track, format, msf, toclen;
     uint64_t nb_sectors;
+    g_autofree BlockCdToc *toc = NULL;
 
     msf = req->cmd.buf[1] & 2;
     format = req->cmd.buf[2] & 0xf;
     start_track = req->cmd.buf[6];
+
+    toc = scsi_cd_image_toc(s);
+    if (toc) {
+        switch (format) {
+        case 0:
+            return cdrom_read_toc_tracks(toc, outbuf, msf, start_track);
+        case 1:
+            return cdrom_read_session_info(toc, outbuf, msf);
+        case 2:
+            return cdrom_read_toc_raw_tracks(toc, outbuf, r->buflen);
+        default:
+            return -1;
+        }
+    }
+
     blk_get_geometry(s->qdev.conf.blk, &nb_sectors);
     trace_scsi_disk_emulate_read_toc(start_track, format, msf >> 1);
     nb_sectors /= s->qdev.blocksize / BDRV_SECTOR_SIZE;
     switch (format) {
     case 0:
+        if (s->ntracks) {
+            toclen = cdrom_read_toc_starts(nb_sectors, outbuf, msf,
+                                           start_track, s->track_starts,
+                                           s->ntracks);
+            break;
+        }
         toclen = cdrom_read_toc(nb_sectors, outbuf, msf, start_track);
         break;
     case 1:
@@ -1482,6 +1619,12 @@ static int scsi_disk_emulate_read_toc(SCSIRequest *req, uint8_t *outbuf)
         outbuf[3] = 0x01;
         break;
     case 2:
+        if (s->ntracks) {
+            toclen = cdrom_read_toc_raw_starts(nb_sectors, outbuf, msf,
+                                               start_track, s->track_starts,
+                                               s->ntracks);
+            break;
+        }
         toclen = cdrom_read_toc_raw(nb_sectors, outbuf, msf, start_track);
         break;
     default:
@@ -1635,8 +1778,10 @@ static int mode_select_pages(SCSIDiskReq *r, uint8_t *p, int len, bool change)
             page_len = len;
         }
 
+        trace_scsi_disk_mode_select_page(page, page_len);
         if (!change) {
-            if (scsi_disk_check_mode_select(s, page, p, page_len) < 0) {
+            if (scsi_disk_check_mode_select(s, page, p, page_len) < 0 &&
+                !(s->quirks & (1 << SCSI_DISK_QUIRK_MODE_SELECT_IGNORE))) {
                 goto invalid_param;
             }
         } else {
@@ -1666,13 +1811,16 @@ static void scsi_disk_emulate_mode_select(SCSIDiskReq *r, uint8_t *inbuf)
     int hdr_len = (cmd == MODE_SELECT ? 4 : 8);
     int bd_len, bs;
     int pass;
+    bool pf = r->req.cmd.buf[1] & 0x10;
 
-    if ((r->req.cmd.buf[1] & 0x11) != 0x10) {
-        if (!(s->quirks &
-            (1 << SCSI_DISK_QUIRK_MODE_PAGE_VENDOR_SPECIFIC_APPLE))) {
-            /* We only support PF=1, SP=0.  */
-            goto invalid_field;
-        }
+    /*
+     * Need PF=1; SP=1 is accepted, pages are not saved.  Without pages PF
+     * says nothing: IRIX sets the block size with PF=0.
+     */
+    if (!pf && !(s->quirks &
+                 ((1 << SCSI_DISK_QUIRK_MODE_PAGE_VENDOR_SPECIFIC_APPLE) |
+                  (1 << SCSI_DISK_QUIRK_MODE_PAGE_SET_BLOCK_SIZE)))) {
+        goto invalid_field;
     }
 
     if (len < hdr_len) {
@@ -1687,6 +1835,11 @@ static void scsi_disk_emulate_mode_select(SCSIDiskReq *r, uint8_t *inbuf)
     }
     if (bd_len != 0 && bd_len != 8) {
         goto invalid_param;
+    }
+    if (!pf && len > bd_len &&
+        !(s->quirks &
+          (1 << SCSI_DISK_QUIRK_MODE_PAGE_VENDOR_SPECIFIC_APPLE))) {
+        goto invalid_field;
     }
 
     /*
@@ -1705,7 +1858,11 @@ static void scsi_disk_emulate_mode_select(SCSIDiskReq *r, uint8_t *inbuf)
          * size of 256 since we cannot handle anything below BDRV_SECTOR_SIZE.
          */
         if (bs && !(bs & ~0xfe00) && bs != s->qdev.blocksize) {
+            uint64_t nb_sectors;
+
             s->qdev.blocksize = bs;
+            blk_get_geometry(s->qdev.conf.blk, &nb_sectors);
+            s->qdev.max_lba = MAX(nb_sectors / (bs / BDRV_SECTOR_SIZE), 1) - 1;
             trace_scsi_disk_mode_select_set_blocksize(s->qdev.blocksize);
         }
     }
@@ -2041,7 +2198,7 @@ static int32_t scsi_disk_emulate_command(SCSIRequest *req, uint8_t *buf)
     SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev, req->dev);
     uint64_t nb_sectors;
     uint8_t *outbuf;
-    int buflen;
+    int buflen = req->cmd.xfer;
 
     switch (req->cmd.buf[0]) {
     case INQUIRY:
@@ -2168,11 +2325,16 @@ static int32_t scsi_disk_emulate_command(SCSIRequest *req, uint8_t *buf)
         outbuf[7] = 0;
         break;
     case REQUEST_SENSE:
-        /* Just return "NO SENSE".  */
-        buflen = scsi_convert_sense(NULL, 0, outbuf, r->buflen,
-                                    (req->cmd.buf[1] & 1) == 0);
+        /* Sense may have arrived while this request waited in an HBA queue. */
+        buflen = scsi_device_get_sense(req->dev, outbuf, r->buflen,
+                                      (req->cmd.buf[1] & 1) == 0);
         if (buflen < 0) {
             goto illegal_request;
+        }
+        if (req->dev->sense_is_ua) {
+            scsi_device_unit_attention_reported(req->dev);
+            req->dev->sense_len = 0;
+            req->dev->sense_is_ua = false;
         }
         break;
     case MECHANISM_STATUS:
@@ -2261,6 +2423,8 @@ static int32_t scsi_disk_emulate_command(SCSIRequest *req, uint8_t *buf)
             goto illegal_lba;
         }
         break;
+    case REZERO_UNIT:
+        break;
     case MODE_SELECT:
         trace_scsi_disk_emulate_command_MODE_SELECT(r->req.cmd.xfer);
         break;
@@ -2286,6 +2450,14 @@ static int32_t scsi_disk_emulate_command(SCSIRequest *req, uint8_t *buf)
     case FORMAT_UNIT:
         trace_scsi_disk_emulate_command_FORMAT_UNIT(r->req.cmd.xfer);
         break;
+    case READ_DEFECT_DATA:
+        /* No defects: echo the requested list format, empty list */
+        if (s->qdev.type != TYPE_DISK) {
+            scsi_check_condition(r, SENSE_CODE(INVALID_OPCODE));
+            return 0;
+        }
+        outbuf[1] = req->cmd.buf[2] & 0x1f;
+        break;
     default:
         trace_scsi_disk_emulate_command_UNKNOWN(buf[0],
                                                 scsi_command_name(buf[0]));
@@ -2294,6 +2466,15 @@ static int32_t scsi_disk_emulate_command(SCSIRequest *req, uint8_t *buf)
     }
     assert(!r->req.aiocb);
     r->iov.iov_len = MIN(r->buflen, req->cmd.xfer);
+    /*
+     * A drive sends no more than it has to say, and ends the data phase. By
+     * default the reply is padded with zeros to the allocation length. OpenVMS
+     * Alpha asks for up to 255 bytes of mode pages with a DMA list for 32: the
+     * padding then runs over the end of the list, into other memory.
+     */
+    if (s->quirks & (1 << SCSI_DISK_QUIRK_SHORT_REPLIES)) {
+        r->iov.iov_len = MIN(r->iov.iov_len, buflen);
+    }
     if (r->iov.iov_len == 0) {
         scsi_req_complete(&r->req, GOOD);
     }
@@ -2633,6 +2814,22 @@ static void scsi_hd_realize(SCSIDevice *dev, Error **errp)
 {
     SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev, dev);
 
+    if (s->aix_vscsi_id) {
+        size_t len = strlen(s->aix_vscsi_id);
+
+        if (!len || len > 159) {
+            error_setg(errp, "x-aix-vscsi-id must contain 1 to 159 characters");
+            return;
+        }
+        for (size_t i = 0; i < len; i++) {
+            if (!g_ascii_isgraph(s->aix_vscsi_id[i])) {
+                error_setg(errp, "x-aix-vscsi-id must contain printable "
+                           "ASCII characters without spaces");
+                return;
+            }
+        }
+    }
+
     /* can happen for devices without drive. The error message for missing
      * backend will be issued in scsi_realize
      */
@@ -2670,12 +2867,248 @@ static void scsi_cd_realize(SCSIDevice *dev, Error **errp)
     s->qdev.blocksize = blocksize;
     s->qdev.type = TYPE_ROM;
     s->features |= 1 << SCSI_DISK_F_REMOVABLE;
+    if (s->tracks && !cdrom_parse_tracks(s->tracks, &s->track_starts,
+                                         &s->ntracks, errp)) {
+        return;
+    }
     if (!s->product) {
         s->product = g_strdup("QEMU CD-ROM");
     }
     scsi_realize(&s->qdev, errp);
 }
 
+
+/*
+ * READ CD of scsi-cd with a CD image with tracks: the fields asked for,
+ * made from the raw sectors of the image. Other images do not have it.
+ */
+typedef struct SCSIDiskReadCdReq {
+    SCSIDiskReq r;
+    BlockCdToc *toc;
+    int64_t lba;
+    uint32_t remaining;   /* sectors */
+    int sector_size;      /* bytes of each sector sent */
+    int chunk;            /* sectors being read */
+    uint64_t sent;        /* bytes given to the HBA's scatter/gather list */
+    uint8_t fields;
+    uint8_t sub;
+    uint8_t *raw;
+    uint8_t *subchannel;
+} SCSIDiskReadCdReq;
+
+static const BlockCdTrack *scsi_read_cd_track(SCSIDiskReadCdReq *rc,
+                                              int64_t lba)
+{
+    const BlockCdTrack *t = block_cd_toc_find(rc->toc, lba);
+
+    /* a sector in a gap takes the format of the next track */
+    for (int i = 0; !t && i < rc->toc->n_tracks; i++) {
+        if (rc->toc->tracks[i].start > lba) {
+            t = &rc->toc->tracks[i];
+        }
+    }
+    return t ? t : &rc->toc->tracks[rc->toc->n_tracks - 1];
+}
+
+static int32_t scsi_disk_read_cd_command(SCSIRequest *req, uint8_t *buf)
+{
+    SCSIDiskReadCdReq *rc = DO_UPCAST(SCSIDiskReadCdReq, r.req, req);
+    SCSIDiskReq *r = &rc->r;
+    SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev, req->dev);
+    static const SCSISense illegal_mode = {
+        .key = ILLEGAL_REQUEST, .asc = 0x64, .ascq = 0x00
+    };
+    int expected = (buf[1] >> 2) & 7;
+    uint32_t nb_sectors = ldl_be_p(buf + 5) & 0xffffff;   /* bytes 6-8 */
+    uint64_t total_sectors;
+
+    if (!blk_is_available(s->qdev.conf.blk)) {
+        scsi_check_condition(r, SENSE_CODE(NO_MEDIUM));
+        return 0;
+    }
+
+    rc->toc = scsi_cd_image_toc(s);
+    if (!rc->toc) {
+        scsi_check_condition(r, SENSE_CODE(INVALID_OPCODE));
+        return 0;
+    }
+
+    rc->lba = ldl_be_p(buf + 2);
+    rc->remaining = nb_sectors;
+    rc->fields = buf[9] & 0xfe;
+    rc->sub = buf[10] & 7;
+
+    blk_get_geometry(s->qdev.conf.blk, &total_sectors);
+    total_sectors /= s->qdev.blocksize / BDRV_SECTOR_SIZE;
+    if (rc->lba + nb_sectors > total_sectors) {
+        scsi_check_condition(r, SENSE_CODE(LBA_OUT_OF_RANGE));
+        return 0;
+    }
+    if (nb_sectors == 0) {
+        scsi_req_complete(req, GOOD);
+        return 0;
+    }
+
+    rc->sector_size = cdrom_read_cd_sector_size(scsi_read_cd_track(rc, rc->lba),
+                                                rc->fields, rc->sub);
+    if (rc->sector_size < 0) {
+        scsi_check_condition(r, SENSE_CODE(INVALID_FIELD));
+        return 0;
+    }
+
+    /* every sector must be of the type asked for, and of the same size */
+    for (uint32_t i = 0; i < nb_sectors; i++) {
+        const BlockCdTrack *t = scsi_read_cd_track(rc, rc->lba + i);
+
+        if (!cdrom_read_cd_type_matches(t, expected) ||
+            cdrom_read_cd_sector_size(t, rc->fields, rc->sub) !=
+            rc->sector_size) {
+            scsi_check_condition(r, illegal_mode);
+            return 0;
+        }
+        if (t->end > rc->lba + i) {
+            i = MIN(nb_sectors - 1, t->end - rc->lba);
+        }
+    }
+
+    if (rc->sector_size == 0) {
+        scsi_req_complete(req, GOOD);
+        return 0;
+    }
+    if ((uint64_t)nb_sectors * rc->sector_size > INT32_MAX) {
+        scsi_check_condition(r, SENSE_CODE(INVALID_FIELD));
+        return 0;
+    }
+
+    return (int32_t)nb_sectors * rc->sector_size;
+}
+
+/*
+ * Copies @len bytes to the HBA's scatter/gather list, @offset bytes into
+ * it. scsi_req_data() can only fill a list once, from its start, and READ
+ * CD gives the data a chunk at a time.
+ */
+static void scsi_read_cd_to_sg(QEMUSGList *sg, uint64_t offset,
+                               const uint8_t *buf, uint64_t len)
+{
+    for (int i = 0; i < sg->nsg && len > 0; i++) {
+        ScatterGatherEntry *e = &sg->sg[i];
+        dma_addr_t n;
+
+        if (offset >= e->len) {
+            offset -= e->len;
+            continue;
+        }
+        n = MIN(len, e->len - offset);
+        dma_memory_write(sg->as, e->base + offset, buf, n,
+                         MEMTXATTRS_UNSPECIFIED);
+        buf += n;
+        len -= n;
+        offset = 0;
+    }
+}
+
+static void scsi_disk_read_cd_data(SCSIRequest *req);
+
+static void scsi_disk_read_cd_complete(void *opaque, int ret)
+{
+    SCSIDiskReadCdReq *rc = opaque;
+    SCSIDiskReq *r = &rc->r;
+    uint32_t len = rc->chunk * rc->sector_size;
+
+    assert(r->req.aiocb != NULL);
+    r->req.aiocb = NULL;
+
+    if (r->req.io_canceled) {
+        scsi_req_cancel_complete(&r->req);
+        goto done;
+    }
+    if (ret < 0) {
+        scsi_check_condition(r, ret == -ENOMEDIUM ? SENSE_CODE(NO_MEDIUM) :
+                                                    SENSE_CODE(IO_ERROR));
+        goto done;
+    }
+
+    for (int i = 0; i < rc->chunk; i++) {
+        int64_t lba = rc->lba + i;
+
+        cdrom_read_cd_format((uint8_t *)r->iov.iov_base + i * rc->sector_size,
+                             rc->raw + i * BLOCK_CD_RAW_SECTOR,
+                             rc->sub && ret != BLOCK_CD_NO_SUBCHANNEL ?
+                             rc->subchannel + i * BLOCK_CD_SUBCHANNEL : NULL,
+                             rc->toc, scsi_read_cd_track(rc, lba), lba,
+                             rc->fields, rc->sub);
+    }
+
+    rc->lba += rc->chunk;
+    rc->remaining -= rc->chunk;
+
+    if (!r->req.sg) {
+        scsi_req_data(&r->req, len);
+        goto done;
+    }
+
+    /* with a scatter/gather list, fill it here and read the next chunk */
+    if (rc->sent < r->req.sg->size) {
+        scsi_read_cd_to_sg(r->req.sg, rc->sent, r->iov.iov_base,
+                           MIN(len, r->req.sg->size - rc->sent));
+    }
+    rc->sent += len;
+    r->req.residual = r->req.sg->size - MIN(rc->sent, r->req.sg->size);
+    scsi_disk_read_cd_data(&r->req);
+
+done:
+    scsi_req_unref(&r->req);
+}
+
+static void scsi_disk_read_cd_data(SCSIRequest *req)
+{
+    SCSIDiskReadCdReq *rc = DO_UPCAST(SCSIDiskReadCdReq, r.req, req);
+    SCSIDiskReq *r = &rc->r;
+    SCSIDiskState *s = DO_UPCAST(SCSIDiskState, qdev, req->dev);
+
+    if (rc->remaining == 0) {
+        scsi_req_complete(req, GOOD);
+        return;
+    }
+
+    assert(r->req.aiocb == NULL);
+
+    rc->chunk = MIN(rc->remaining,
+                    MAX(1, SCSI_DMA_BUF_SIZE / rc->sector_size));
+    if (!r->iov.iov_base) {
+        r->buflen = MAX(SCSI_DMA_BUF_SIZE, rc->sector_size);
+        r->iov.iov_base = blk_blockalign(s->qdev.conf.blk, r->buflen);
+        rc->raw = g_malloc(rc->chunk * BLOCK_CD_RAW_SECTOR);
+        rc->subchannel = g_malloc0(rc->chunk * BLOCK_CD_SUBCHANNEL);
+    }
+    r->iov.iov_len = rc->chunk * rc->sector_size;
+    qemu_iovec_init_external(&r->qiov, &r->iov, 1);
+
+    scsi_req_ref(&r->req);
+    r->req.aiocb = blk_aio_read_cd_raw(s->qdev.conf.blk, rc->lba, rc->chunk,
+                                       rc->raw,
+                                       rc->sub ? rc->subchannel : NULL,
+                                       scsi_disk_read_cd_complete, rc);
+}
+
+static void scsi_disk_read_cd_free(SCSIRequest *req)
+{
+    SCSIDiskReadCdReq *rc = DO_UPCAST(SCSIDiskReadCdReq, r.req, req);
+
+    g_free(rc->toc);
+    g_free(rc->raw);
+    g_free(rc->subchannel);
+    scsi_free_request(req);
+}
+
+static const SCSIReqOps scsi_disk_read_cd_reqops = {
+    .size         = sizeof(SCSIDiskReadCdReq),
+    .free_req     = scsi_disk_read_cd_free,
+    .send_command = scsi_disk_read_cd_command,
+    .read_data    = scsi_disk_read_cd_data,
+    .get_buf      = scsi_get_buf,
+};
 
 static const SCSIReqOps scsi_disk_emulate_reqops = {
     .size         = sizeof(SCSIDiskReq),
@@ -2726,6 +3159,7 @@ static const SCSIReqOps *const scsi_disk_reqops_dispatch[256] = {
     [VERIFY_12]                       = &scsi_disk_emulate_reqops,
     [VERIFY_16]                       = &scsi_disk_emulate_reqops,
     [FORMAT_UNIT]                     = &scsi_disk_emulate_reqops,
+    [REZERO_UNIT]                     = &scsi_disk_emulate_reqops,
 
     [READ_6]                          = &scsi_disk_dma_reqops,
     [READ_10]                         = &scsi_disk_dma_reqops,
@@ -2760,6 +3194,9 @@ static SCSIRequest *scsi_new_request(SCSIDevice *d, uint32_t tag, uint32_t lun,
 
     command = buf[0];
     ops = scsi_disk_reqops_dispatch[command];
+    if (command == READ_CD && d->type == TYPE_ROM) {
+        ops = &scsi_disk_read_cd_reqops;
+    }
     if (!ops) {
         ops = &scsi_disk_emulate_reqops;
     }
@@ -3283,6 +3720,7 @@ static const TypeInfo scsi_disk_base_info = {
 
 static const Property scsi_hd_properties[] = {
     DEFINE_SCSI_DISK_PROPERTIES(),
+    DEFINE_PROP_STRING("x-aix-vscsi-id", SCSIDiskState, aix_vscsi_id),
     DEFINE_PROP_BIT("removable", SCSIDiskState, features,
                     SCSI_DISK_F_REMOVABLE, false),
     DEFINE_PROP_BIT("dpofua", SCSIDiskState, features,
@@ -3300,8 +3738,19 @@ static const Property scsi_hd_properties[] = {
     DEFINE_PROP_BIT("quirk_mode_page_vendor_specific_apple", SCSIDiskState,
                     quirks, SCSI_DISK_QUIRK_MODE_PAGE_VENDOR_SPECIFIC_APPLE,
                     0),
+    DEFINE_PROP_BIT("quirk_mode_page_vendor_specific_empty", SCSIDiskState,
+                    quirks, SCSI_DISK_QUIRK_MODE_PAGE_VENDOR_SPECIFIC_EMPTY,
+                    0),
     DEFINE_PROP_BIT("quirk_mode_page_set_block_size", SCSIDiskState,
                     quirks, SCSI_DISK_QUIRK_MODE_PAGE_SET_BLOCK_SIZE, 0),
+    DEFINE_PROP_BIT("quirk_mode_select_ignore", SCSIDiskState, quirks,
+                    SCSI_DISK_QUIRK_MODE_SELECT_IGNORE, 0),
+    DEFINE_PROP_BIT("quirk_mode_page_format_device", SCSIDiskState, quirks,
+                    SCSI_DISK_QUIRK_MODE_PAGE_FORMAT_DEVICE, 0),
+    DEFINE_PROP_BIT("quirk_mode_page_rw_error_vms", SCSIDiskState, quirks,
+                    SCSI_DISK_QUIRK_MODE_PAGE_RW_ERROR_VMS, 0),
+    DEFINE_PROP_BIT("quirk_short_replies", SCSIDiskState, quirks,
+                    SCSI_DISK_QUIRK_SHORT_REPLIES, 0),
     DEFINE_PROP_BIT("quirk_mode_page_no_flexible_disk", SCSIDiskState,
                     quirks, SCSI_DISK_QUIRK_MODE_PAGE_NO_FLEXIBLE_DISK, 0),
     DEFINE_BLOCK_CHS_PROPERTIES(SCSIDiskState, qdev.conf),
@@ -3394,6 +3843,7 @@ static const TypeInfo scsi_hd_info = {
 
 static const Property scsi_cd_properties[] = {
     DEFINE_SCSI_DISK_PROPERTIES(),
+    DEFINE_PROP_STRING("tracks", SCSIDiskState, tracks),
     DEFINE_PROP_UINT64("wwn", SCSIDiskState, qdev.wwn, 0),
     DEFINE_PROP_UINT64("port_wwn", SCSIDiskState, qdev.port_wwn, 0),
     DEFINE_PROP_UINT16("port_index", SCSIDiskState, port_index, 0),
@@ -3408,10 +3858,21 @@ static const Property scsi_cd_properties[] = {
     DEFINE_PROP_BIT("quirk_mode_page_vendor_specific_apple", SCSIDiskState,
                     quirks, SCSI_DISK_QUIRK_MODE_PAGE_VENDOR_SPECIFIC_APPLE,
                     0),
+    DEFINE_PROP_BIT("quirk_mode_page_vendor_specific_empty", SCSIDiskState,
+                    quirks, SCSI_DISK_QUIRK_MODE_PAGE_VENDOR_SPECIFIC_EMPTY,
+                    0),
     DEFINE_PROP_BIT("quirk_mode_page_truncated", SCSIDiskState, quirks,
                     SCSI_DISK_QUIRK_MODE_PAGE_TRUNCATED, 0),
     DEFINE_PROP_BIT("quirk_mode_page_set_block_size", SCSIDiskState,
                     quirks, SCSI_DISK_QUIRK_MODE_PAGE_SET_BLOCK_SIZE, 0),
+    DEFINE_PROP_BIT("quirk_mode_select_ignore", SCSIDiskState, quirks,
+                    SCSI_DISK_QUIRK_MODE_SELECT_IGNORE, 0),
+    DEFINE_PROP_BIT("quirk_mode_page_rw_error_vms", SCSIDiskState, quirks,
+                    SCSI_DISK_QUIRK_MODE_PAGE_RW_ERROR_VMS, 0),
+    DEFINE_PROP_BIT("quirk_short_replies", SCSIDiskState, quirks,
+                    SCSI_DISK_QUIRK_SHORT_REPLIES, 0),
+    DEFINE_PROP_BIT("quirk_mode_sense_rom_wp", SCSIDiskState, quirks,
+                    SCSI_DISK_QUIRK_MODE_SENSE_ROM_WP, 0),
     DEFINE_PROP_BIT("quirk_mode_page_no_flexible_disk", SCSIDiskState,
                     quirks, SCSI_DISK_QUIRK_MODE_PAGE_NO_FLEXIBLE_DISK, 0),
 };

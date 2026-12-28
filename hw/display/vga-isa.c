@@ -99,6 +99,8 @@ static const VMStateDescription vmstate_vga_isa = {
 
 static const Property vga_isa_properties[] = {
     DEFINE_PROP_UINT32("vgamem_mb", ISAVGAState, state.vram_size_mb, 8),
+    /* for CGA-era text software: see vga_ioport_write */
+    DEFINE_PROP_BOOL("cga-crtc", ISAVGAState, state.cga_crtc, false),
 };
 
 static void vga_isa_class_initfn(ObjectClass *klass, const void *data)

@@ -33,6 +33,8 @@
 #include "hw/core/qdev-clock.h"
 #include "disas/capstone.h"
 #include "fpu_helper.h"
+#include "exec/breakpoint.h"
+#include "exec/watchpoint.h"
 #ifndef CONFIG_USER_ONLY
 #include "semihosting/semihost.h"
 #endif
@@ -153,6 +155,11 @@ static bool mips_cpu_has_work(CPUState *cs)
             (env->insn_flags & ISA_MIPS_R6)) {
             has_work = true;
         }
+    }
+
+    /* Another vCPU wrote where the NT idle loop looks for work */
+    if (qatomic_read(&MIPS_CPU(cs)->nt_idle_wake)) {
+        has_work = true;
     }
 
     /* MIPS-MT has the ability to halt the CPU.  */
@@ -352,14 +359,33 @@ static void mips_cpu_reset_hold(Object *obj, ResetType type)
     env->CP0_Random = env->tlb->nb_tlb - 1;
     env->tlb->tlb_in_use = env->tlb->nb_tlb;
     env->CP0_Wired = 0;
+    if (mips_is_r3000a(env)) {
+        /*
+         * The R3000 PROM installs eight wired mappings and expects random
+         * TLB writes to stay above them.  MAME's MIPS-I core hardcodes the
+         * same split; QEMU's generic Random helper honours CP0_Wired.
+         */
+        env->CP0_Wired = 8;
+    }
     env->CP0_GlobalNumber = (cs->cpu_index & 0xFF) << CP0GN_VPId;
     env->CP0_EBase = KSEG0_BASE | (cs->cpu_index & 0x3FF);
     if (env->CP0_Config3 & (1 << CP0C3_CMGCR)) {
         env->CP0_CMGCRBase = 0x1fbf8000 >> 4;
     }
-    env->CP0_EntryHi_ASID_mask = (env->CP0_Config5 & (1 << CP0C5_MI)) ?
-            0x0 : (env->CP0_Config4 & (1 << CP0C4_AE)) ? 0x3ff : 0xff;
+    if (mips_is_r3000a(env)) {
+        /* MIPS-I EntryHi.ASID occupies bits 11:6. */
+        env->CP0_EntryHi_ASID_mask = 0xfc0;
+    } else {
+        env->CP0_EntryHi_ASID_mask = (env->CP0_Config5 & (1 << CP0C5_MI)) ?
+                0x0 : (env->CP0_Config4 & (1 << CP0C4_AE)) ? 0x3ff : 0xff;
+    }
     env->CP0_Status = (1 << CP0St_BEV) | (1 << CP0St_ERL);
+    if (env->insn_flags & INSN_R3000) {
+        /* ASID is EntryHi bits 11:6; no ERL, the KU/IE stack is cleared */
+        env->CP0_EntryHi_ASID_mask = 0xfc0;
+        env->CP0_Status = 1 << CP0St_BEV;
+        r3000_cache_reset(cpu);
+    }
     if (env->insn_flags & INSN_LOONGSON2F) {
         /* Loongson-2F has those bits hardcoded to 1 */
         env->CP0_Status |= (1 << CP0St_KX) | (1 << CP0St_SX) |
@@ -434,6 +460,13 @@ static void mips_cpu_reset_hold(Object *obj, ResetType type)
                          (1 << CP0SC_EU) | (2 << CP0SC_C)) << 16;
     /* XKPhys (note, SegCtl2.XR = 0, so XAM won't be used) */
     env->CP0_SegCtl1 |= (CP0SC_AM_UK << CP0SC1_XAM);
+
+    /* Forget what the NT idle loop watched, see tcg/nt_idle.c */
+    cpu_watchpoint_remove_all(cs, BP_CPU);
+    cpu->nt_idle_wake = false;
+    cpu->nt_idle_watched = 0;
+    cpu->nt_idle_next = 0;
+    cpu->nt_idle_dpc = 0;
 #endif /* !CONFIG_USER_ONLY */
     if ((env->insn_flags & ISA_MIPS_R6) &&
         (env->active_fpu.fcr0 & (1 << FCR0_F64))) {
@@ -609,6 +642,11 @@ static void mips_cpu_realizefn(DeviceState *dev, Error **errp)
 #if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
     mmu_init(env, env->cpu_model);
 #endif
+#if !defined(CONFIG_USER_ONLY)
+    if (env->cpu_model->insn_flags & INSN_R3000) {
+        r3000_cache_init(cpu);
+    }
+#endif
     fpu_init(env, env->cpu_model);
     mvp_init(env);
 
@@ -669,6 +707,15 @@ static const struct SysemuCPUOps mips_sysemu_ops = {
 
 static const Property mips_cpu_properties[] = {
     DEFINE_PROP_BOOL("big-endian", MIPSCPU, is_big_endian, false),
+    /* Match at once a Compare that Count passed before TCG wrote it */
+    DEFINE_PROP_BOOL("late-compare", MIPSCPU, late_compare, false),
+#if !defined(CONFIG_USER_ONLY)
+    /* R2000/R3000: model the data cache, so that cached data can be stale */
+    DEFINE_PROP_BOOL("r3000-dcache", MIPSCPU, r3000_dcache, true),
+    /* R2000/R3000: keep modelling it once user programs run (slow) */
+    DEFINE_PROP_BOOL("r3000-dcache-user", MIPSCPU, r3000_dcache_user, false),
+    DEFINE_PROP_UINT32("r3000-uncached-fetch", MIPSCPU, r3000_uc_fetch, 4),
+#endif
 };
 
 #ifdef CONFIG_TCG
@@ -676,7 +723,10 @@ static const Property mips_cpu_properties[] = {
 
 static int mips_cpu_mmu_index(CPUState *cs, bool ifunc)
 {
-    return mips_env_mmu_index(cpu_env(cs));
+    int idx = mips_env_mmu_index(cpu_env(cs));
+
+    /* R3000 cache models take loads and stores, not fetches */
+    return ifunc ? mips_mmu_index_mode(idx) : idx;
 }
 
 static TCGTBCPUState mips_get_tb_cpu_state(CPUState *cs)
@@ -705,8 +755,12 @@ static vaddr mips_pointer_wrap(CPUState *cs, int mmu_idx,
 #endif
 
 static const TCGCPUOps mips_tcg_ops = {
-    .mttcg_supported = TARGET_LONG_BITS == 32,
-    .guest_default_memory_order = 0,
+    .mttcg_supported = true,
+    /*
+     * R4x00 multiprocessors only let a load pass an earlier store (TSO), and
+     * Windows NT relies on that: KeReleaseSpinLock is a plain store, no SYNC.
+     */
+    .guest_default_memory_order = TCG_MO_ALL & ~TCG_MO_ST_LD,
 
     .initialize = mips_tcg_init,
     .translate_code = mips_translate_code,
@@ -724,6 +778,7 @@ static const TCGCPUOps mips_tcg_ops = {
     .do_transaction_failed = mips_cpu_do_transaction_failed,
     .do_unaligned_access = mips_cpu_do_unaligned_access,
     .io_recompile_replay_branch = mips_io_recompile_replay_branch,
+    .debug_check_watchpoint = mips_cpu_debug_check_watchpoint,
 #endif /* !CONFIG_USER_ONLY */
 };
 #endif /* CONFIG_TCG */

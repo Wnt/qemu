@@ -67,7 +67,7 @@
 #define cgrect(nsrect) (*(CGRect *)&(nsrect))
 
 #define UC_CTRL_KEY "\xe2\x8c\x83"
-#define UC_ALT_KEY "\xe2\x8c\xa5"
+#define UC_CMD_KEY "\xe2\x8c\x98"
 
 typedef struct {
     int width;
@@ -199,6 +199,7 @@ static void handleAnyDeviceErrors(Error * err)
 - (void) switchSurface:(pixman_image_t *)image;
 - (void) grabMouse;
 - (void) ungrabMouse;
+- (void) updateTitle;
 - (void) setFullGrab:(id)sender;
 - (void) handleMonitorInput:(NSEvent *)event;
 - (bool) handleEvent:(NSEvent *)event;
@@ -293,7 +294,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 - (void) selectConsoleLocked:(unsigned int)index
 {
     QemuConsole *con = qemu_console_lookup_by_index(index);
-    if (!con) {
+    if (!con || !kbd) {
         return;
     }
 
@@ -602,6 +603,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         screen.height = h;
         [self resizeWindow];
         [self updateBounds];
+        [self updateTitle];
     }
 
     // update screenBuffer
@@ -643,6 +645,9 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 }
 
 - (void) toggleKey: (unsigned int)keycode {
+    if (!kbd) {
+        return;
+    }
     qkbd_state_key_event(kbd, keycode, !qkbd_state_key_get(kbd, keycode));
 }
 
@@ -725,6 +730,11 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     InputButton button;
     unsigned int keycode;
     NSUInteger modifiers = [event modifierFlags];
+
+    /* The run loop keeps going after cocoa_display_cleanup() at exit */
+    if (!kbd) {
+        return false;
+    }
 
     /*
      * Check -[NSEvent modifierFlags] here.
@@ -843,10 +853,14 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
                     }
                     break;
 
-                /* Don't pass command key changes to guest unless mouse is grabbed */
+                /*
+                 * Don't pass command key changes to guest unless mouse is
+                 * grabbed. With Ctrl down, Command releases the grab instead.
+                 */
                 case kVK_Command:
                     if (isMouseGrabbed &&
                         !!(modifiers & NSEventModifierFlagCommand) &&
+                        !(modifiers & NSEventModifierFlagControl) &&
                         left_command_key_enabled) {
                         if (swap_opt_cmd) {
                             [self toggleKey:KEY_LEFTALT];
@@ -858,7 +872,8 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
                 case kVK_RightCommand:
                     if (isMouseGrabbed &&
-                        !!(modifiers & NSEventModifierFlagCommand)) {
+                        !!(modifiers & NSEventModifierFlagCommand) &&
+                        !(modifiers & NSEventModifierFlagControl)) {
                         if (swap_opt_cmd) {
                             [self toggleKey:KEY_RIGHTALT];
                         } else {
@@ -866,6 +881,18 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
                         }
                     }
                     break;
+            }
+
+            /*
+             * Ctrl + Command releases the mouse grab. If Command came first,
+             * the guest has seen it with Ctrl as a chord, so a Windows guest
+             * does not open its Start menu when the keys are lifted.
+             */
+            if (isMouseGrabbed &&
+                !!(modifiers & NSEventModifierFlagControl) &&
+                !!(modifiers & NSEventModifierFlagCommand)) {
+                [self ungrabMouse];
+                qkbd_state_lift_all_keys(kbd);
             }
             return true;
         case NSEventTypeKeyDown:
@@ -878,7 +905,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
             // default
 
-            // handle control + alt Key Combos (ctrl+alt+[1..9,g] is reserved for QEMU)
+            // handle control + alt Key Combos (ctrl+alt+[1..9] is reserved for QEMU)
             if (([event modifierFlags] & NSEventModifierFlagControl) && ([event modifierFlags] & NSEventModifierFlagOption)) {
                 NSString *keychar = [event charactersIgnoringModifiers];
                 if ([keychar length] == 1) {
@@ -888,11 +915,6 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
                         // enable graphic console
                         case '1' ... '9':
                             [self selectConsoleLocked:key - '0' - 1]; /* ascii math */
-                            return true;
-
-                        // release the mouse grab
-                        case 'g':
-                            [self ungrabMouse];
                             return true;
                     }
                 }
@@ -970,12 +992,19 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 
     with_bql(^{
         if (isAbsoluteEnabled) {
-            CGFloat d = (CGFloat)screen.height / [self frame].size.height;
-            NSPoint p = [event locationInWindow];
-
+            /*
+             * The view's bounds are the guest's screen (updateBounds), so
+             * this is a guest pixel however the window scales the picture,
+             * also when full screen stretches it more one way than the
+             * other.
+             */
+            NSPoint p = [self convertPoint:[event locationInWindow] fromView:nil];
+            int x = MIN(MAX(p.x, 0), screen.width - 1);
             /* Note that the origin for Cocoa mouse coords is bottom left, not top left. */
-            qemu_input_queue_abs(dcl.con, INPUT_AXIS_X, p.x * d, 0, screen.width);
-            qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y, screen.height - p.y * d, 0, screen.height);
+            int y = MIN(MAX(screen.height - p.y, 0), screen.height - 1);
+
+            qemu_input_queue_abs(dcl.con, INPUT_AXIS_X, x, 0, screen.width);
+            qemu_input_queue_abs(dcl.con, INPUT_AXIS_Y, y, 0, screen.height);
         } else {
             qemu_input_queue_rel(dcl.con, INPUT_AXIS_X, [event deltaX]);
             qemu_input_queue_rel(dcl.con, INPUT_AXIS_Y, [event deltaY]);
@@ -1057,27 +1086,37 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 {
     COCOA_DEBUG("QemuCocoaView: grabMouse\n");
 
-    if (qemu_name)
-        [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)", qemu_name]];
-    else
-        [[self window] setTitle:@"QEMU - (Press  " UC_CTRL_KEY " " UC_ALT_KEY " G  to release Mouse)"];
     [self hideCursor];
     CGAssociateMouseAndMouseCursorPosition(isAbsoluteEnabled);
     isMouseGrabbed = TRUE; // while isMouseGrabbed = TRUE, QemuCocoaApp sends all events to [cocoaView handleEvent:]
+    [self updateTitle];
 }
 
 - (void) ungrabMouse
 {
     COCOA_DEBUG("QemuCocoaView: ungrabMouse\n");
 
-    if (qemu_name)
-        [[self window] setTitle:[NSString stringWithFormat:@"QEMU %s", qemu_name]];
-    else
-        [[self window] setTitle:@"QEMU"];
     [self unhideCursor];
     CGAssociateMouseAndMouseCursorPosition(TRUE);
     isMouseGrabbed = FALSE;
+    [self updateTitle];
     [self raiseAllButtons];
+}
+
+/* "LEMU/Cocoa 1024x768 alpha (name)": the guest's screen size, not the window's */
+- (void) updateTitle
+{
+    char *prefix = qemu_display_title("Cocoa", screen.width, screen.height);
+    NSMutableString *title = [NSMutableString stringWithUTF8String:prefix];
+
+    g_free(prefix);
+    if (qemu_name) {
+        [title appendFormat:@" (%s)", qemu_name];
+    }
+    if (isMouseGrabbed) {
+        [title appendString:@" - (Press  " UC_CTRL_KEY " " UC_CMD_KEY "  to release Mouse)"];
+    }
+    [[self window] setTitle:title];
 }
 
 - (void) notifyMouseModeChange {
@@ -1110,7 +1149,9 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 - (void) raiseAllKeys
 {
     with_bql(^{
-        qkbd_state_lift_all_keys(kbd);
+        if (kbd) {
+            qkbd_state_lift_all_keys(kbd);
+        }
     });
 }
 
@@ -1180,8 +1221,8 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
         }
         [window setAcceptsMouseMovedEvents:YES];
         [window setCollectionBehavior:NSWindowCollectionBehaviorFullScreenPrimary];
-        [window setTitle:qemu_name ? [NSString stringWithFormat:@"QEMU %s", qemu_name] : @"QEMU"];
         [window setContentView:cocoaView];
+        [cocoaView updateTitle];
         [window makeKeyAndOrderFront:self];
         [window center];
         [window setDelegate: self];
@@ -1506,7 +1547,7 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
 {
     NSAlert *alert = [NSAlert new];
     [alert autorelease];
-    [alert setMessageText: @"Are you sure you want to quit QEMU?"];
+    [alert setMessageText: @"Are you sure you want to quit LEMU?"];
     [alert addButtonWithTitle: @"Cancel"];
     [alert addButtonWithTitle: @"Quit"];
     if([alert runModal] == NSAlertSecondButtonReturn) {
@@ -1524,18 +1565,20 @@ static CGEventRef handleTapEvent(CGEventTapProxy proxy, CGEventType type, CGEven
     NSString *icon_path = [NSString stringWithUTF8String:icon_path_c];
     g_free(icon_path_c);
     NSImage *icon = [[NSImage alloc] initWithContentsOfFile:icon_path];
-    NSString *version = @"QEMU emulator version " QEMU_FULL_VERSION;
+    NSString *version = @"LEMU emulator version " QEMU_FULL_VERSION;
     NSString *copyright = @QEMU_COPYRIGHT;
     NSDictionary *options;
     if (icon) {
         options = @{
             NSAboutPanelOptionApplicationIcon : icon,
+            NSAboutPanelOptionApplicationName : @"LEMU",
             NSAboutPanelOptionApplicationVersion : version,
             @"Copyright" : copyright,
         };
         [icon release];
     } else {
         options = @{
+            NSAboutPanelOptionApplicationName : @"LEMU",
             NSAboutPanelOptionApplicationVersion : version,
             @"Copyright" : copyright,
         };
@@ -1600,17 +1643,17 @@ static void create_initial_menus(void)
 
     // Application menu
     menu = [[NSMenu alloc] initWithTitle:@""];
-    [menu addItemWithTitle:@"About QEMU" action:@selector(do_about_menu_item:) keyEquivalent:@""]; // About QEMU
+    [menu addItemWithTitle:@"About LEMU" action:@selector(do_about_menu_item:) keyEquivalent:@""]; // About LEMU
     [menu addItem:[NSMenuItem separatorItem]]; //Separator
     menuItem = [menu addItemWithTitle:@"Services" action:nil keyEquivalent:@""];
     [menuItem setSubmenu:[NSApp servicesMenu]];
     [menu addItem:[NSMenuItem separatorItem]];
-    [menu addItemWithTitle:@"Hide QEMU" action:@selector(hide:) keyEquivalent:@"h"]; //Hide QEMU
+    [menu addItemWithTitle:@"Hide LEMU" action:@selector(hide:) keyEquivalent:@"h"]; //Hide LEMU
     menuItem = (NSMenuItem *)[menu addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"]; // Hide Others
     [menuItem setKeyEquivalentModifierMask:(NSEventModifierFlagOption|NSEventModifierFlagCommand)];
     [menu addItemWithTitle:@"Show All" action:@selector(unhideAllApplications:) keyEquivalent:@""]; // Show All
     [menu addItem:[NSMenuItem separatorItem]]; //Separator
-    [menu addItemWithTitle:@"Quit QEMU" action:@selector(terminate:) keyEquivalent:@"q"];
+    [menu addItemWithTitle:@"Quit LEMU" action:@selector(terminate:) keyEquivalent:@"q"];
     menuItem = [[NSMenuItem alloc] initWithTitle:@"Apple" action:nil keyEquivalent:@""];
     [menuItem setSubmenu:menu];
     [[NSApp mainMenu] addItem:menuItem];
@@ -1679,7 +1722,7 @@ static void create_initial_menus(void)
 
     // Help menu
     menu = [[NSMenu alloc] initWithTitle:@"Help"];
-    [menu addItem: [[[NSMenuItem alloc] initWithTitle:@"QEMU Documentation" action:@selector(showQEMUDoc:) keyEquivalent:@"?"] autorelease]]; // QEMU Help
+    [menu addItem: [[[NSMenuItem alloc] initWithTitle:@"LEMU Documentation" action:@selector(showQEMUDoc:) keyEquivalent:@"?"] autorelease]]; // LEMU Help
     menuItem = [[[NSMenuItem alloc] initWithTitle:@"Window" action:nil keyEquivalent:@""] autorelease];
     [menuItem setSubmenu:menu];
     [[NSApp mainMenu] addItem:menuItem];

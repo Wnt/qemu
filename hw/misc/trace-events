@@ -83,8 +83,8 @@ slavio_aux1_mem_writeb(uint32_t val) "Write aux1 0x%02x"
 slavio_aux1_mem_readb(uint32_t ret) "Read aux1 0x%02x"
 slavio_aux2_mem_writeb(uint32_t val) "Write aux2 0x%02x"
 slavio_aux2_mem_readb(uint32_t ret) "Read aux2 0x%02x"
-apc_mem_writeb(uint32_t val) "Write power management 0x%02x"
-apc_mem_readb(uint32_t ret) "Read power management 0x%02x"
+apc_mem_writeb(uint64_t addr, uint32_t val) "Write power management 0x%"PRIx64" = 0x%02x"
+apc_mem_readb(uint64_t addr, uint32_t ret) "Read power management 0x%"PRIx64" = 0x%02x"
 slavio_sysctrl_mem_writel(uint32_t val) "Write system control 0x%08x"
 slavio_sysctrl_mem_readl(uint32_t ret) "Read system control 0x%08x"
 slavio_led_mem_writew(uint32_t val) "Write diagnostic LED 0x%04x"
@@ -130,6 +130,10 @@ imx7_gpr_write(uint64_t offset, uint64_t value) "addr 0x%08" PRIx64 "value 0x%08
 # imx7_snvs.c
 imx7_snvs_read(uint64_t offset, uint64_t value, unsigned size) "i.MX SNVS read: offset 0x%08" PRIx64 " value 0x%08" PRIx64 " size %u"
 imx7_snvs_write(uint64_t offset, uint64_t value, unsigned size) "i.MX SNVS write: offset 0x%08" PRIx64 " value 0x%08" PRIx64 " size %u"
+
+# via6522.c
+via6522_read(const char *name, int reg, uint8_t val) "%s reg %d -> 0x%02x"
+via6522_write(const char *name, int reg, uint64_t val) "%s reg %d <- 0x%02" PRIx64
 
 # mos6522.c
 mos6522_set_counter(int index, unsigned int val) "T%d.counter=%d"
@@ -379,8 +383,8 @@ via1_rtc_cmd_seconds_read(int reg, int value) "reg=%d value=0x%02x"
 via1_rtc_cmd_seconds_write(int reg, int value) "reg=%d value=0x%02x"
 via1_rtc_cmd_test_write(int value) "value=0x%02x"
 via1_rtc_cmd_wprotect_write(int value) "value=0x%02x"
-via1_rtc_cmd_pram_read(int addr, int value) "addr=%u value=0x%02x"
-via1_rtc_cmd_pram_write(int addr, int value) "addr=%u value=0x%02x"
+via1_rtc_cmd_pram_read(int addr, int xaddr, int value) "addr=%u xpram=0x%02x value=0x%02x"
+via1_rtc_cmd_pram_write(int addr, int xaddr, int value) "addr=%u xpram=0x%02x value=0x%02x"
 via1_rtc_cmd_pram_sect_read(int sector, int offset, int addr, int value) "sector=%u offset=%u addr=0x%x value=0x%02x"
 via1_rtc_cmd_pram_sect_write(int sector, int offset, int addr, int value) "sector=%u offset=%u addr=0x%x value=0x%02x"
 via1_adb_send(const char *state, uint8_t data, const char *vadbint) "state %s data=0x%02x vADBInt=%s"
@@ -474,3 +478,8 @@ restore_host_x86_igvm(void) ""
 # tt_atlantis_prcm.c
 tt_atlantis_prcm_read(uint32_t domain, uint64_t offset, uint64_t data) "domain 0x%02x offset 0x%" PRIx64 " data 0x%" PRIx64
 tt_atlantis_prcm_write(uint32_t domain, uint64_t offset, uint64_t data) "domain 0x%02x offset 0x%" PRIx64 " data 0x%" PRIx64
+
+# sequent_slic.c
+sequent_slic_read(unsigned reg, uint8_t val) "reg %u -> 0x%02x"
+sequent_slic_write(unsigned reg, uint8_t val) "reg %u <- 0x%02x"
+sequent_slic_command(uint8_t cmd, uint8_t dest, uint8_t msg, uint8_t status, uint8_t sdr) "cmd 0x%02x node 0x%02x message 0x%02x: status 0x%02x, sdr 0x%02x"

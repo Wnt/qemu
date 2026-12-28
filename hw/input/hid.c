@@ -225,20 +225,46 @@ static void hid_keyboard_event(DeviceState *dev, QemuConsole *src,
                                QemuInputEvent *evt)
 {
     HIDState *hs = (HIDState *)dev;
-    int scancodes[3], i, count;
+    int scancodes[3], i, count, room;
     int slot;
 
     count = qemu_input_linux_to_scancode(evt->key.key, evt->key.down,
                                          scancodes);
-    if (hs->n + count > QUEUE_LENGTH) {
+    /*
+     * Drop a whole event only, never a part of one, and a press before a
+     * release: a lost release leaves the key held.
+     */
+    room = QUEUE_LENGTH + HID_KBD_PENDING - hs->n - hs->kbd.pending_n;
+    if (count > room ||
+        (evt->key.down && count + HID_KBD_RELEASE_ROOM > room)) {
         trace_hid_kbd_queue_full();
         return;
     }
     for (i = 0; i < count; i++) {
-        slot = (hs->head + hs->n) & QUEUE_MASK; hs->n++;
-        hs->kbd.keycodes[slot] = scancodes[i];
+        if (hs->kbd.pending_n == 0 && hs->n < QUEUE_LENGTH) {
+            slot = (hs->head + hs->n) & QUEUE_MASK; hs->n++;
+            hs->kbd.keycodes[slot] = scancodes[i];
+        } else {
+            slot = (hs->kbd.pending_head + hs->kbd.pending_n) %
+                   HID_KBD_PENDING;
+            hs->kbd.pending_n++;
+            hs->kbd.pending[slot] = scancodes[i];
+        }
     }
     hs->event(hs);
+}
+
+/* move waiting key events into the queue, in order */
+static void hid_keyboard_refill(HIDState *hs)
+{
+    int slot;
+
+    while (hs->kbd.pending_n && hs->n < QUEUE_LENGTH) {
+        slot = (hs->head + hs->n) & QUEUE_MASK; hs->n++;
+        hs->kbd.keycodes[slot] = hs->kbd.pending[hs->kbd.pending_head];
+        hs->kbd.pending_head = (hs->kbd.pending_head + 1) % HID_KBD_PENDING;
+        hs->kbd.pending_n--;
+    }
 }
 
 static void hid_keyboard_process_keycode(HIDState *hs)
@@ -251,6 +277,7 @@ static void hid_keyboard_process_keycode(HIDState *hs)
     }
     slot = hs->head & QUEUE_MASK; QUEUE_INCR(hs->head); hs->n--;
     keycode = hs->kbd.keycodes[slot];
+    hid_keyboard_refill(hs);
 
     if (!hs->n) {
         trace_hid_kbd_queue_empty();
@@ -327,6 +354,17 @@ static void hid_keyboard_process_keycode(HIDState *hs)
         } else {
             return;
         }
+    }
+}
+
+static void hid_keyboard_report(HIDState *hs, uint8_t report[8])
+{
+    report[0] = hs->kbd.modifiers & 0xff;
+    report[1] = 0;
+    if (hs->kbd.keys > 6) {
+        memset(report + 2, HID_USAGE_ERROR_ROLLOVER, 6);
+    } else {
+        memcpy(report + 2, hs->kbd.key, 6);
     }
 }
 
@@ -433,21 +471,22 @@ int hid_pointer_poll(HIDState *hs, uint8_t *buf, int len)
 
 int hid_keyboard_poll(HIDState *hs, uint8_t *buf, int len)
 {
+    uint8_t previous[8], report[8];
+
     hs->idle_pending = false;
 
     if (len < 2) {
         return 0;
     }
 
-    hid_keyboard_process_keycode(hs);
+    hid_keyboard_report(hs, previous);
+    do {
+        hid_keyboard_process_keycode(hs);
+        hid_keyboard_report(hs, report);
+    } while (hs->coalesce_reports && hs->n &&
+             !memcmp(previous, report, sizeof(report)));
 
-    buf[0] = hs->kbd.modifiers & 0xff;
-    buf[1] = 0;
-    if (hs->kbd.keys > 6) {
-        memset(buf + 2, HID_USAGE_ERROR_ROLLOVER, MIN(8, len) - 2);
-    } else {
-        memcpy(buf + 2, hs->kbd.key, MIN(8, len) - 2);
-    }
+    memcpy(buf, report, MIN(8, len));
 
     return MIN(8, len);
 }
@@ -485,6 +524,8 @@ void hid_reset(HIDState *hs)
         memset(hs->kbd.key, 0, sizeof(hs->kbd.key));
         hs->kbd.keys = 0;
         hs->kbd.modifiers = 0;
+        hs->kbd.pending_head = 0;
+        hs->kbd.pending_n = 0;
         break;
     case HID_MOUSE:
     case HID_TABLET:
@@ -601,11 +642,45 @@ const VMStateDescription vmstate_hid_ptr_device = {
     }
 };
 
+static bool hid_kbd_pending_needed(void *opaque)
+{
+    HIDState *s = opaque;
+
+    return s->kbd.pending_n > 0;
+}
+
+static bool hid_kbd_pending_valid(void *opaque, int version_id)
+{
+    HIDState *s = opaque;
+
+    return s->kbd.pending_head < HID_KBD_PENDING &&
+           s->kbd.pending_n <= HID_KBD_PENDING;
+}
+
+/* sent only while key events wait, so older snapshots still load */
+static const VMStateDescription vmstate_hid_kbd_pending = {
+    .name = "HIDKeyboardDevice/pending",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = hid_kbd_pending_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(kbd.pending, HIDState, HID_KBD_PENDING),
+        VMSTATE_UINT32(kbd.pending_head, HIDState),
+        VMSTATE_UINT32(kbd.pending_n, HIDState),
+        VMSTATE_VALIDATE("pending queue in range", hid_kbd_pending_valid),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_hid_keyboard_device = {
     .name = "HIDKeyboardDevice",
     .version_id = 1,
     .minimum_version_id = 1,
     .post_load = hid_post_load,
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_hid_kbd_pending,
+        NULL
+    },
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(kbd.keycodes, HIDState, QUEUE_LENGTH),
         VMSTATE_UINT32(head, HIDState),

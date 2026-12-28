@@ -2,6 +2,7 @@
  * QEMU SDL display driver
  *
  * Copyright (c) 2003 Fabrice Bellard
+ * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -26,9 +27,12 @@
 #include "qemu/osdep.h"
 #include "qemu/module.h"
 #include "qemu/cutils.h"
+#include "qemu/error-report.h"
+#include "qemu/main-loop.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include "ui/sdl2.h"
+#include "ui/sdl2-mouse.h"
 #include "system/runstate.h"
 #include "system/runstate-action.h"
 #include "system/system.h"
@@ -56,18 +60,26 @@ static int absolute_enabled;
 static bool guest_cursor;
 static int guest_x, guest_y;
 static SDL_Cursor *guest_sprite;
+static int guest_hot_x, guest_hot_y;
+static unsigned guest_sprite_gen;   /* counts the guest's cursor images */
 static Notifier mouse_mode_notifier;
+static QEMUBH *sdl_cursor_bh;
+static QEMUBH *sdl_mouse_mode_bh;
 
 #define SDL2_REFRESH_INTERVAL_BUSY 10
 #define SDL2_MAX_IDLE_COUNT (2 * GUI_REFRESH_INTERVAL_DEFAULT \
                              / SDL2_REFRESH_INTERVAL_BUSY + 1)
+/*
+ * While grabbed, read input every millisecond and not only at each refresh,
+ * so that each host mouse report reaches the guest on its own and on time.
+ */
+#define SDL2_INPUT_INTERVAL 1
+static QEMUTimer *sdl2_input_timer;
 
 /* introduced in SDL 2.0.10 */
 #ifndef SDL_HINT_RENDER_BATCHING
 #define SDL_HINT_RENDER_BATCHING "SDL_RENDER_BATCHING"
 #endif
-
-static void sdl_update_caption(struct sdl2_console *scon);
 
 static struct sdl2_console *get_scon_from_window(uint32_t window_id)
 {
@@ -78,6 +90,58 @@ static struct sdl2_console *get_scon_from_window(uint32_t window_id)
         }
     }
     return NULL;
+}
+
+/*
+ * Put the other graphic consoles, like a front panel or a second screen,
+ * left of the first one, again each time they change size: the first one
+ * grows to the right on a mode change, and SDL on macOS parks the host
+ * cursor in its middle. Without room on the left, the first one moves right
+ * if both fit side by side.
+ */
+static void sdl2_window_place(struct sdl2_console *scon)
+{
+    struct sdl2_console *head = &sdl2_console[0];
+    SDL_Rect usable;
+    int x, y, w, h, hx, hw, display;
+
+    if (scon == head || scon->hidden || !scon->real_window ||
+        !head->real_window || gui_fullscreen) {
+        return;
+    }
+    SDL_GetWindowPosition(head->real_window, &hx, &y);
+    SDL_GetWindowSize(head->real_window, &hw, NULL);
+    SDL_GetWindowSize(scon->real_window, &w, &h);
+    x = hx - w;
+    display = SDL_GetWindowDisplayIndex(head->real_window);
+    if (!SDL_GetDisplayUsableBounds(display, &usable)) {
+        if (x < usable.x) {
+            x = usable.x;
+            if (w + hw <= usable.w) {
+                SDL_SetWindowPosition(head->real_window, x + w, y);
+            }
+        }
+        if (y + h > usable.y + usable.h) {
+            y = MAX(usable.y, usable.y + usable.h - h);
+        }
+    }
+    SDL_SetWindowPosition(scon->real_window, x, y);
+}
+
+/*
+ * Can the user resize the window? Then the picture is scaled to it. By
+ * default only when the guest's display can follow the window size (its
+ * device takes ui_info, as virtio-gpu does). Other guests keep their
+ * size, and a window resized by hand only scaled their picture: blurred,
+ * and away from the place an absolute pointer was set up for. The window
+ * still follows the guest's mode changes, and full screen still scales.
+ */
+static bool sdl2_window_resizable(struct sdl2_console *scon)
+{
+    if (scon->opts && scon->opts->u.sdl.has_zoom_to_fit) {
+        return scon->opts->u.sdl.zoom_to_fit;
+    }
+    return qemu_console_ui_info_supported(scon->dcl.con);
 }
 
 void sdl2_window_create(struct sdl2_console *scon)
@@ -91,7 +155,7 @@ void sdl2_window_create(struct sdl2_console *scon)
 
     if (gui_fullscreen) {
         flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
-    } else {
+    } else if (sdl2_window_resizable(scon)) {
         flags |= SDL_WINDOW_RESIZABLE;
     }
     if (scon->hidden) {
@@ -131,6 +195,7 @@ void sdl2_window_create(struct sdl2_console *scon)
         scon->real_renderer = SDL_CreateRenderer(scon->real_window, -1, 0);
     }
 
+    sdl2_window_place(scon);
     sdl_update_caption(scon);
 }
 
@@ -145,6 +210,8 @@ void sdl2_window_destroy(struct sdl2_console *scon)
         scon->winctx = NULL;
     }
     if (scon->real_renderer) {
+        /* its textures go with it */
+        scon->cursor_texture = NULL;
         SDL_DestroyRenderer(scon->real_renderer);
         scon->real_renderer = NULL;
     }
@@ -161,6 +228,7 @@ void sdl2_window_resize(struct sdl2_console *scon)
     SDL_SetWindowSize(scon->real_window,
                       surface_width(scon->surface),
                       surface_height(scon->surface));
+    sdl2_window_place(scon);
 }
 
 static void sdl2_redraw(struct sdl2_console *scon)
@@ -174,11 +242,13 @@ static void sdl2_redraw(struct sdl2_console *scon)
     }
 }
 
-static void sdl_update_caption(struct sdl2_console *scon)
+void sdl_update_caption(struct sdl2_console *scon)
 {
     char win_title[1024];
     char icon_title[1024];
     const char *status = "";
+    char *prefix;
+    int width = 0, height = 0;
 
     if (!runstate_is_running()) {
         status = " [Stopped]";
@@ -193,25 +263,84 @@ static void sdl_update_caption(struct sdl2_console *scon)
             status = " - Press Right-Ctrl-G to exit grab";
         } else {
 #ifdef CONFIG_DARWIN
-            status = " - Press ⌃⌥G to exit grab";
+            status = " - Press ⌃⌘ to exit grab";
 #else
             status = " - Press Ctrl-Alt-G to exit grab";
 #endif
         }
     }
 
-    if (qemu_name) {
-        snprintf(win_title, sizeof(win_title), "QEMU (%s-%d)%s", qemu_name,
-                 scon->idx, status);
-        snprintf(icon_title, sizeof(icon_title), "QEMU (%s)", qemu_name);
-    } else {
-        snprintf(win_title, sizeof(win_title), "QEMU%s", status);
-        snprintf(icon_title, sizeof(icon_title), "QEMU");
+    /* the guest's screen size, not the window's, which may be scaled */
+#ifdef CONFIG_OPENGL
+    if (scon->opengl && scon->scanout_mode) {
+        width = scon->w;
+        height = scon->h;
+    } else
+#endif
+    if (scon->surface && !surface_is_placeholder(scon->surface)) {
+        width = surface_width(scon->surface);
+        height = surface_height(scon->surface);
     }
+    prefix = qemu_display_title("SDL", width, height);
+
+    if (qemu_name) {
+        snprintf(win_title, sizeof(win_title), "%s (%s-%d)%s", prefix,
+                 qemu_name, scon->idx, status);
+        snprintf(icon_title, sizeof(icon_title), "LEMU (%s)", qemu_name);
+    } else {
+        snprintf(win_title, sizeof(win_title), "%s%s", prefix, status);
+        snprintf(icon_title, sizeof(icon_title), "LEMU");
+    }
+    g_free(prefix);
 
     if (scon->real_window) {
         SDL_SetWindowTitle(scon->real_window, win_title);
     }
+}
+
+/*
+ * A relative mouse (PS/2) in a grabbed 2D window: SDL's relative mode
+ * sends the guest the mouse's own motion, and the guest's cursor is drawn
+ * in the window. Showing the guest's cursor as the host pointer instead
+ * gives the guest motion the host has already accelerated, which the guest
+ * accelerates again, and keeps it inside the window.
+ */
+static bool sdl_draws_cursor(struct sdl2_console *scon)
+{
+    return !scon->opengl &&
+           !qemu_input_is_absolute(scon->dcl.con) && !absolute_enabled &&
+           !(scon->opts->has_show_cursor && scon->opts->show_cursor);
+}
+
+/* draws the guest's cursor over the screen, before it is presented */
+void sdl2_draw_cursor(struct sdl2_console *scon)
+{
+    SDL_Rect dst;
+
+    if (!gui_grab || !guest_cursor || !guest_sprite_surface ||
+        !sdl_draws_cursor(scon)) {
+        return;
+    }
+    if (scon->cursor_texture && scon->cursor_gen != guest_sprite_gen) {
+        SDL_DestroyTexture(scon->cursor_texture);
+        scon->cursor_texture = NULL;
+    }
+    if (!scon->cursor_texture) {
+        scon->cursor_texture =
+            SDL_CreateTextureFromSurface(scon->real_renderer,
+                                         guest_sprite_surface);
+        if (!scon->cursor_texture) {
+            return;
+        }
+        SDL_SetTextureBlendMode(scon->cursor_texture, SDL_BLENDMODE_BLEND);
+        scon->cursor_gen = guest_sprite_gen;
+    }
+    /* the renderer's logical size is the guest's screen */
+    dst.x = guest_x - guest_hot_x;
+    dst.y = guest_y - guest_hot_y;
+    dst.w = guest_sprite_surface->w;
+    dst.h = guest_sprite_surface->h;
+    SDL_RenderCopy(scon->real_renderer, scon->cursor_texture, NULL, &dst);
 }
 
 static void sdl_hide_cursor(struct sdl2_console *scon)
@@ -224,6 +353,11 @@ static void sdl_hide_cursor(struct sdl2_console *scon)
     SDL_SetCursor(sdl_cursor_hidden);
 
     if (!qemu_input_is_absolute(scon->dcl.con)) {
+        /*
+         * SDL on macOS parks the host cursor in the middle of the window,
+         * and clicks go to whatever window is on top there
+         */
+        SDL_RaiseWindow(scon->real_window);
         SDL_SetRelativeMouseMode(SDL_TRUE);
     }
 }
@@ -263,7 +397,7 @@ static void sdl_grab_start(struct sdl2_console *scon)
     if (!(SDL_GetWindowFlags(scon->real_window) & SDL_WINDOW_INPUT_FOCUS)) {
         return;
     }
-    if (guest_cursor) {
+    if (guest_cursor && !sdl_draws_cursor(scon)) {
         SDL_SetCursor(guest_sprite);
         if (!qemu_input_is_absolute(scon->dcl.con) && !absolute_enabled) {
             SDL_WarpMouseInWindow(scon->real_window, guest_x, guest_y);
@@ -273,14 +407,29 @@ static void sdl_grab_start(struct sdl2_console *scon)
     }
     SDL_SetWindowGrab(scon->real_window, SDL_TRUE);
     gui_grab = 1;
+    scon->updates++;    /* show the guest's cursor */
+    timer_mod(sdl2_input_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME));
     sdl_update_caption(scon);
 }
 
 static void sdl_grab_end(struct sdl2_console *scon)
 {
+    bool drawn = guest_cursor && sdl_draws_cursor(scon);
+
     SDL_SetWindowGrab(scon->real_window, SDL_FALSE);
     gui_grab = 0;
+    timer_del(sdl2_input_timer);
     sdl_show_cursor(scon);
+    if (drawn && scon->surface) {
+        int w, h;
+
+        /* the host pointer comes back where the guest's cursor was */
+        SDL_GetWindowSize(scon->real_window, &w, &h);
+        SDL_WarpMouseInWindow(scon->real_window,
+                              guest_x * w / surface_width(scon->surface),
+                              guest_y * h / surface_height(scon->surface));
+        scon->updates++;
+    }
     sdl_update_caption(scon);
 }
 
@@ -296,7 +445,7 @@ static void absolute_mouse_grab(struct sdl2_console *scon)
     }
 }
 
-static void sdl_mouse_mode_change(Notifier *notify, void *data)
+static void sdl_mouse_mode_update(void *opaque)
 {
     if (qemu_input_is_absolute(sdl2_console[0].dcl.con)) {
         if (!absolute_enabled) {
@@ -310,6 +459,17 @@ static void sdl_mouse_mode_change(Notifier *notify, void *data)
         }
         absolute_enabled = 0;
     }
+}
+
+/*
+ * A device can add or remove its input handler from a vCPU thread, as the
+ * vmmouse does when the guest turns it on or off. On macOS, AppKit throws
+ * when SDL sets the grab or the window title there, and QEMU aborts. Do it
+ * in the main loop.
+ */
+static void sdl_mouse_mode_change(Notifier *notify, void *data)
+{
+    qemu_bh_schedule(sdl_mouse_mode_bh);
 }
 
 static void sdl_send_mouse_event(struct sdl2_console *scon, int dx, int dy,
@@ -335,7 +495,7 @@ static void sdl_send_mouse_event(struct sdl2_console *scon, int dx, int dy,
         qemu_input_queue_abs(scon->dcl.con, INPUT_AXIS_Y,
                              y, 0, surface_height(scon->surface));
     } else {
-        if (guest_cursor) {
+        if (guest_cursor && !sdl_draws_cursor(scon)) {
             x -= guest_x;
             y -= guest_y;
             guest_x += x;
@@ -380,6 +540,52 @@ static int get_mod_state(void)
     }
 }
 
+#ifdef CONFIG_DARWIN
+/*
+ * On a Mac, Ctrl and Command pressed together release the mouse grab, with
+ * no letter key, as in the Cocoa display. Returns true if this key did it.
+ */
+static bool sdl2_ctrl_cmd_ungrab(struct sdl2_console *scon,
+                                 SDL_KeyboardEvent *ev)
+{
+    SDL_Scancode sc = ev->keysym.scancode;
+    bool ctrl = sc == SDL_SCANCODE_LCTRL || sc == SDL_SCANCODE_RCTRL;
+    bool cmd = sc == SDL_SCANCODE_LGUI || sc == SDL_SCANCODE_RGUI;
+    SDL_Keymod mod = ev->keysym.mod | (ctrl ? KMOD_LCTRL : 0) |
+                     (cmd ? KMOD_LGUI : 0);
+
+    if (alt_grab || ctrl_grab || !gui_grab || gui_fullscreen ||
+        ev->repeat || !(ctrl || cmd) ||
+        !(mod & KMOD_CTRL) || !(mod & KMOD_GUI)) {
+        return false;
+    }
+    /*
+     * If Command came first, the guest has seen it. Give it Ctrl too, so
+     * it sees one chord and a Windows guest does not open its Start menu
+     * when the keys are lifted. Command after Ctrl stays with the host.
+     */
+    if (ctrl) {
+        sdl2_process_key(scon, ev);
+    }
+    sdl_grab_end(scon);
+    sdl2_release_modifiers(scon);
+    return true;
+}
+#endif
+
+/* Ctrl+Alt+S: save the screen as a PNG file on the desktop */
+static void sdl2_screenshot(struct sdl2_console *scon)
+{
+    Error *err = NULL;
+    g_autofree char *path = qemu_console_save_screenshot(scon->dcl.con, &err);
+
+    if (!path) {
+        error_reportf_err(err, "screenshot: ");
+        return;
+    }
+    info_report("screenshot saved to %s", path);
+}
+
 static void handle_keydown(SDL_Event *ev)
 {
     int win;
@@ -391,6 +597,13 @@ static void handle_keydown(SDL_Event *ev)
     }
 
     scon->gui_keysym = false;
+
+#ifdef CONFIG_DARWIN
+    if (sdl2_ctrl_cmd_ungrab(scon, &ev->key)) {
+        scon->gui_keysym = true;
+        return;
+    }
+#endif
 
     if (!scon->ignore_hotkeys && gui_key_modifier_pressed && !ev->key.repeat) {
         switch (ev->key.keysym.scancode) {
@@ -424,7 +637,18 @@ static void handle_keydown(SDL_Event *ev)
             toggle_full_screen(scon);
             scon->gui_keysym = true;
             break;
+        case SDL_SCANCODE_S:
+            sdl2_screenshot(scon);
+            sdl2_release_modifiers(scon);
+            scon->gui_keysym = true;
+            break;
         case SDL_SCANCODE_G:
+#ifdef CONFIG_DARWIN
+            /* On a Mac, Ctrl+Command releases the grab: G goes to the guest */
+            if (!alt_grab && !ctrl_grab) {
+                break;
+            }
+#endif
             scon->gui_keysym = true;
             if (!gui_grab) {
                 sdl_grab_start(scon);
@@ -497,6 +721,7 @@ static void handle_textinput(SDL_Event *ev)
 
 static void handle_mousemotion(SDL_Event *ev)
 {
+    static int64_t rem_x, rem_y;
     int max_x, max_y;
     struct sdl2_console *scon = get_scon_from_window(ev->motion.windowID);
     int scr_w, scr_h, surf_w, surf_h, x, y, dx, dy;
@@ -505,27 +730,43 @@ static void handle_mousemotion(SDL_Event *ev)
         return;
     }
 
-    SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
+    surf_w = surface_width(scon->surface);
+    surf_h = surface_height(scon->surface);
+    x = ev->motion.x;
+    y = ev->motion.y;
+    sdl2_mouse_to_guest(scon->real_window, scon->real_renderer,
+                        surf_w, surf_h, &x, &y);
+    if (sdl2_mouse_in_guest_pixels(scon->real_renderer)) {
+        /* SDL scaled the motion already */
+        dx = ev->motion.xrel;
+        dy = ev->motion.yrel;
+    } else {
+        SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
+        scr_w = MAX(scr_w, 1);
+        scr_h = MAX(scr_h, 1);
+        /* carry the remainder, so that a scaled window keeps slow motion */
+        rem_x += (int64_t)ev->motion.xrel * surf_w;
+        rem_y += (int64_t)ev->motion.yrel * surf_h;
+        dx = rem_x / scr_w;
+        dy = rem_y / scr_h;
+        rem_x -= (int64_t)dx * scr_w;
+        rem_y -= (int64_t)dy * scr_h;
+    }
     if (qemu_input_is_absolute(scon->dcl.con) || absolute_enabled) {
-        max_x = scr_w - 1;
-        max_y = scr_h - 1;
+        /* off the guest's screen: a window edge or the bars around it */
+        max_x = surf_w - 1;
+        max_y = surf_h - 1;
         if (gui_grab && !gui_fullscreen
-            && (ev->motion.x == 0 || ev->motion.y == 0 ||
-                ev->motion.x == max_x || ev->motion.y == max_y)) {
+            && (x <= 0 || y <= 0 || x >= max_x || y >= max_y)) {
             sdl_grab_end(scon);
         }
         if (!gui_grab &&
-            (ev->motion.x > 0 && ev->motion.x < max_x &&
-             ev->motion.y > 0 && ev->motion.y < max_y)) {
+            (x > 0 && x < max_x && y > 0 && y < max_y)) {
             sdl_grab_start(scon);
         }
     }
-    surf_w = surface_width(scon->surface);
-    surf_h = surface_height(scon->surface);
-    x = (int64_t)ev->motion.x * surf_w / scr_w;
-    y = (int64_t)ev->motion.y * surf_h / scr_h;
-    dx = (int64_t)ev->motion.xrel * surf_w / scr_w;
-    dy = (int64_t)ev->motion.yrel * surf_h / scr_h;
+    x = MIN(MAX(x, 0), surf_w - 1);
+    y = MIN(MAX(y, 0), surf_h - 1);
     if (gui_grab || qemu_input_is_absolute(scon->dcl.con) || absolute_enabled) {
         sdl_send_mouse_event(scon, dx, dy, x, y, ev->motion.state);
     }
@@ -536,16 +777,21 @@ static void handle_mousebutton(SDL_Event *ev)
     int buttonstate = SDL_GetMouseState(NULL, NULL);
     SDL_MouseButtonEvent *bev;
     struct sdl2_console *scon = get_scon_from_window(ev->button.windowID);
-    int scr_w, scr_h, x, y;
+    int surf_w, surf_h, x, y;
 
     if (!scon || !qemu_console_is_graphic(scon->dcl.con)) {
         return;
     }
 
     bev = &ev->button;
-    SDL_GetWindowSize(scon->real_window, &scr_w, &scr_h);
-    x = (int64_t)bev->x * surface_width(scon->surface) / scr_w;
-    y = (int64_t)bev->y * surface_height(scon->surface) / scr_h;
+    surf_w = surface_width(scon->surface);
+    surf_h = surface_height(scon->surface);
+    x = bev->x;
+    y = bev->y;
+    sdl2_mouse_to_guest(scon->real_window, scon->real_renderer,
+                        surf_w, surf_h, &x, &y);
+    x = MIN(MAX(x, 0), surf_w - 1);
+    y = MIN(MAX(y, 0), surf_h - 1);
 
     if (!gui_grab && !qemu_input_is_absolute(scon->dcl.con)) {
         if (ev->type == SDL_MOUSEBUTTONUP && bev->button == SDL_BUTTON_LEFT) {
@@ -662,16 +908,12 @@ static void handle_windowevent(SDL_Event *ev)
     }
 }
 
-void sdl2_poll_events(struct sdl2_console *scon)
+/* returns 1 if there was no keyboard or mouse input */
+static int sdl2_handle_events(struct sdl2_console *scon)
 {
     SDL_Event ev1, *ev = &ev1;
     bool allow_close = true;
     int idle = 1;
-
-    if (scon->last_vm_running != runstate_is_running()) {
-        scon->last_vm_running = runstate_is_running();
-        sdl_update_caption(scon);
-    }
 
     while (SDL_PollEvent(ev)) {
         switch (ev->type) {
@@ -716,7 +958,36 @@ void sdl2_poll_events(struct sdl2_console *scon)
             break;
         }
     }
+    return idle;
+}
 
+static void sdl2_input_poll(void *opaque)
+{
+    int i;
+
+    if (!sdl2_handle_events(sdl2_console)) {
+        for (i = 0; i < sdl2_num_outputs; i++) {
+            sdl2_console[i].idle_counter = 0;
+            qemu_console_listener_set_refresh(&sdl2_console[i].dcl,
+                                              SDL2_REFRESH_INTERVAL_BUSY);
+        }
+    }
+    if (gui_grab) {
+        timer_mod(sdl2_input_timer,
+                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + SDL2_INPUT_INTERVAL);
+    }
+}
+
+void sdl2_poll_events(struct sdl2_console *scon)
+{
+    int idle;
+
+    if (scon->last_vm_running != runstate_is_running()) {
+        scon->last_vm_running = runstate_is_running();
+        sdl_update_caption(scon);
+    }
+
+    idle = sdl2_handle_events(scon);
     if (idle) {
         if (scon->idle_counter < SDL2_MAX_IDLE_COUNT) {
             scon->idle_counter++;
@@ -730,16 +1001,15 @@ void sdl2_poll_events(struct sdl2_console *scon)
     }
 }
 
-static void sdl_mouse_warp(DisplayChangeListener *dcl,
-                           int x, int y, bool on)
+static void sdl_mouse_warp_now(struct sdl2_console *scon,
+                               int x, int y, bool on)
 {
-    struct sdl2_console *scon = container_of(dcl, struct sdl2_console, dcl);
-
-    if (!qemu_console_is_graphic(scon->dcl.con)) {
-        return;
-    }
-
-    if (on) {
+    if (gui_grab && sdl_draws_cursor(scon)) {
+        /* drawn in the window: the host pointer stays hidden and still */
+        if (guest_cursor != on || guest_x != x || guest_y != y) {
+            scon->updates++;
+        }
+    } else if (on) {
         if (!guest_cursor) {
             sdl_show_cursor(scon);
         }
@@ -756,10 +1026,8 @@ static void sdl_mouse_warp(DisplayChangeListener *dcl,
     guest_x = x, guest_y = y;
 }
 
-static void sdl_mouse_define(DisplayChangeListener *dcl,
-                             QEMUCursor *c)
+static void sdl_mouse_define_now(struct sdl2_console *scon, QEMUCursor *c)
 {
-
     if (guest_sprite) {
         SDL_FreeCursor(guest_sprite);
     }
@@ -768,24 +1036,90 @@ static void sdl_mouse_define(DisplayChangeListener *dcl,
         SDL_FreeSurface(guest_sprite_surface);
     }
 
+    /*
+     * A copy of the image: sdl2_draw_cursor() makes its texture later, and
+     * by then the guest may have set another cursor and freed this one.
+     */
     guest_sprite_surface =
-        SDL_CreateRGBSurfaceFrom(c->data, c->width, c->height, 32, c->width * 4,
-                                 0xff0000, 0x00ff00, 0xff, 0xff000000);
+        SDL_CreateRGBSurface(0, c->width, c->height, 32,
+                             0xff0000, 0x00ff00, 0xff, 0xff000000);
 
     if (!guest_sprite_surface) {
         fprintf(stderr, "Failed to make rgb surface from %p\n", c);
         return;
     }
+    for (int y = 0; y < c->height; y++) {
+        memcpy((uint8_t *)guest_sprite_surface->pixels +
+               y * guest_sprite_surface->pitch,
+               c->data + y * c->width, c->width * 4);
+    }
+    guest_hot_x = c->hot_x;
+    guest_hot_y = c->hot_y;
+    guest_sprite_gen++;
+    scon->updates++;
     guest_sprite = SDL_CreateColorCursor(guest_sprite_surface,
                                          c->hot_x, c->hot_y);
     if (!guest_sprite) {
         fprintf(stderr, "Failed to make color cursor from %p\n", c);
         return;
     }
-    if (guest_cursor &&
-        (gui_grab || qemu_input_is_absolute(dcl->con) || absolute_enabled)) {
+    if (guest_cursor && !(gui_grab && sdl_draws_cursor(scon)) &&
+        (gui_grab || qemu_input_is_absolute(scon->dcl.con) ||
+         absolute_enabled)) {
         SDL_SetCursor(guest_sprite);
     }
+}
+
+/*
+ * A device may set its cursor from a vCPU thread, with the BQL held. SDL
+ * must make cursor and window calls in the main thread (on macOS they go
+ * to AppKit), and that thread may be waiting for the BQL, so calling SDL
+ * from the callbacks below can hang QEMU. They only note the change, and
+ * this bottom half applies it in the main loop.
+ */
+static void sdl_cursor_update(void *opaque)
+{
+    for (int i = 0; i < sdl2_num_outputs; i++) {
+        struct sdl2_console *scon = &sdl2_console[i];
+
+        if (scon->cursor_define_pending) {
+            QEMUCursor *c = qemu_console_get_cursor(scon->dcl.con);
+
+            scon->cursor_define_pending = false;
+            if (c) {
+                sdl_mouse_define_now(scon, c);
+            }
+        }
+        if (scon->mouse_set_pending) {
+            scon->mouse_set_pending = false;
+            sdl_mouse_warp_now(scon, scon->mouse_set_x, scon->mouse_set_y,
+                               scon->mouse_set_on);
+        }
+    }
+}
+
+static void sdl_mouse_warp(DisplayChangeListener *dcl,
+                           int x, int y, bool on)
+{
+    struct sdl2_console *scon = container_of(dcl, struct sdl2_console, dcl);
+
+    if (!qemu_console_is_graphic(scon->dcl.con)) {
+        return;
+    }
+    scon->mouse_set_x = x;
+    scon->mouse_set_y = y;
+    scon->mouse_set_on = on;
+    scon->mouse_set_pending = true;
+    qemu_bh_schedule(sdl_cursor_bh);
+}
+
+static void sdl_mouse_define(DisplayChangeListener *dcl,
+                             QEMUCursor *c)
+{
+    struct sdl2_console *scon = container_of(dcl, struct sdl2_console, dcl);
+
+    scon->cursor_define_pending = true;
+    qemu_bh_schedule(sdl_cursor_bh);
 }
 
 static void sdl_cleanup(void)
@@ -797,6 +1131,8 @@ static void sdl_cleanup(void)
     }
 
     qemu_remove_mouse_mode_change_notifier(&mouse_mode_notifier);
+    g_clear_pointer(&sdl_cursor_bh, qemu_bh_delete);
+    g_clear_pointer(&sdl_mouse_mode_bh, qemu_bh_delete);
 
     for (i = 0; i < sdl2_num_outputs; i++) {
         qemu_console_unregister_listener(&sdl2_console[i].dcl);
@@ -812,6 +1148,37 @@ static void sdl_cleanup(void)
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
 }
 
+static bool sdl2_window(DisplayChangeListener *dcl, bool raise,
+                        QemuConsoleWindow *win)
+{
+    struct sdl2_console *scon = container_of(dcl, struct sdl2_console, dcl);
+    const char *driver = SDL_GetCurrentVideoDriver();
+    Uint32 flags;
+
+    /* these two draw their windows nowhere */
+    if (!scon->real_window || !g_strcmp0(driver, "offscreen") ||
+        !g_strcmp0(driver, "dummy")) {
+        return false;
+    }
+    if (raise) {
+        scon->hidden = false;
+        SDL_ShowWindow(scon->real_window);
+        if (SDL_GetWindowFlags(scon->real_window) & SDL_WINDOW_MINIMIZED) {
+            SDL_RestoreWindow(scon->real_window);
+        }
+        SDL_RaiseWindow(scon->real_window);
+    }
+
+    flags = SDL_GetWindowFlags(scon->real_window);
+    win->title = SDL_GetWindowTitle(scon->real_window);
+    SDL_GetWindowPosition(scon->real_window, &win->x, &win->y);
+    SDL_GetWindowSize(scon->real_window, &win->w, &win->h);
+    win->hidden = flags & SDL_WINDOW_HIDDEN;
+    win->minimized = flags & SDL_WINDOW_MINIMIZED;
+    win->focused = flags & SDL_WINDOW_INPUT_FOCUS;
+    return true;
+}
+
 static const DisplayChangeListenerOps dcl_2d_ops = {
     .dpy_name             = "sdl2-2d",
     .dpy_gfx_update       = sdl2_2d_update,
@@ -820,6 +1187,7 @@ static const DisplayChangeListenerOps dcl_2d_ops = {
     .dpy_refresh          = sdl2_2d_refresh,
     .dpy_mouse_set        = sdl_mouse_warp,
     .dpy_cursor_define    = sdl_mouse_define,
+    .dpy_window           = sdl2_window,
 };
 
 #ifdef CONFIG_OPENGL
@@ -831,6 +1199,7 @@ static const DisplayChangeListenerOps dcl_gl_ops = {
     .dpy_refresh             = sdl2_gl_refresh,
     .dpy_mouse_set           = sdl_mouse_warp,
     .dpy_cursor_define       = sdl_mouse_define,
+    .dpy_window              = sdl2_window,
 
     .dpy_gl_scanout_disable  = sdl2_gl_scanout_disable,
     .dpy_gl_scanout_texture  = sdl2_gl_scanout_texture,
@@ -951,6 +1320,9 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
         return;
     }
     sdl2_console = g_new0(struct sdl2_console, sdl2_num_outputs);
+    sdl_cursor_bh = qemu_bh_new(sdl_cursor_update, NULL);
+    sdl_mouse_mode_bh = qemu_bh_new(sdl_mouse_mode_update, NULL);
+    sdl2_input_timer = timer_new_ms(QEMU_CLOCK_REALTIME, sdl2_input_poll, NULL);
     for (i = 0; i < sdl2_num_outputs; i++) {
         QemuConsole *con = qemu_console_lookup_by_index(i);
         const DisplayChangeListenerOps *ops = &dcl_2d_ops;

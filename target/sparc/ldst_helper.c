@@ -19,7 +19,10 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "qemu/range.h"
+#include "qemu/main-loop.h"
+#include "hw/core/irq.h"
 #include "cpu.h"
 #include "tcg/tcg.h"
 #include "exec/helper-proto.h"
@@ -32,6 +35,7 @@
 #include "user/page-protection.h"
 #endif
 #include "asi.h"
+#include "trace.h"
 
 //#define DEBUG_MMU
 //#define DEBUG_MXCC
@@ -128,20 +132,23 @@ static void replace_tlb_entry(SparcTLBEntry *tlb,
                               uint64_t tlb_tag, uint64_t tlb_tte,
                               CPUSPARCState *env)
 {
-    target_ulong mask, size, va, offset;
+    target_ulong mask, size, va;
 
-    /* flush page range if translation is valid */
+    /*
+     * Flush the page range if the translation is valid. One range flush,
+     * not a flush per 8K page: Solaris replaces a locked 4M entry (its
+     * TSB) at each context switch, and 512 page flushes there took a
+     * third of the CPU's time while Solaris 10 booted.
+     */
     if (TTE_IS_VALID(tlb->tte)) {
-        CPUState *cs = env_cpu(env);
-
         size = 8192ULL << 3 * TTE_PGSIZE(tlb->tte);
         mask = 1ULL + ~size;
 
         va = tlb->tag & mask;
 
-        for (offset = 0; offset < size; offset += TARGET_PAGE_SIZE) {
-            tlb_flush_page(cs, va + offset);
-        }
+        tlb_flush_range_by_mmuidx(env_cpu(env), va, size,
+                                  MAKE_64BIT_MASK(0, MMU_PHYS_IDX + 1),
+                                  TARGET_LONG_BITS);
     }
 
     tlb->tag = tlb_tag;
@@ -419,12 +426,56 @@ static void dump_asi(const char *txt, target_ulong addr, int asi, int size,
 
 #ifndef CONFIG_USER_ONLY
 #ifndef TARGET_SPARC64
+/* SFSR: the access ended in a bus error (an error acknowledge) */
+#define SFSR_BE (1 << 10)
+
+/*
+ * A failed physical access (a bus error: nothing at the address, or an error
+ * acknowledge). is_asi is set for an access through an ASI the CPU doesn't
+ * implement, is_bypass for a physical access that doesn't go through the
+ * MMU: the MMU bypass ASIs 0x20-0x2f and the MXCC stream registers.
+ */
 static void sparc_raise_mmu_fault(CPUState *cs, hwaddr addr,
                                   bool is_write, bool is_exec, int is_asi,
-                                  unsigned size, uintptr_t retaddr)
+                                  bool is_bypass, unsigned size,
+                                  uintptr_t retaddr)
 {
     CPUSPARCState *env = cpu_env(cs);
+    SPARCCPU *cpu = SPARC_CPU(cs);
     int fault_type;
+    /*
+     * buserr-trap (set by the SPARCserver 600MP machine): a load that
+     * nothing answers comes back to the SuperSPARC as an error acknowledge.
+     * It traps as a data access exception whether the MMU is on or off,
+     * also through the MMU bypass ASIs, with the bus error bit (BE, bit 10
+     * in SunOS's mmu.h) in the SFSR. The board's boot PROM checks this on
+     * the offsets of a device's page that the device doesn't decode.
+     */
+    bool buserr_trap = env->def.features & CPU_FEATURE_BUSERR_TRAP;
+    bool load_trap = buserr_trap && !is_write && !is_exec && !is_asi;
+
+    if (buserr_trap && is_write && !is_asi && cpu->store_error) {
+        /*
+         * A store goes through the store buffer and its error is
+         * asynchronous: the board reports it where it can (on the SS-600MP
+         * a store to the SBus is an M-to-S write error with a level 15
+         * interrupt), and nothing is recorded here.
+         */
+        BQL_LOCK_GUARD();
+
+        if (cpu->store_error(cpu->store_error_opaque, addr, size,
+                             (env->mxccregs[7] >> 24) & 0xf, env->psrs)) {
+            return;
+        }
+    }
+    if (buserr_trap && !load_trap && !(env->mmuregs[0] & MMU_E)) {
+        /*
+         * It doesn't trap (a store or a fetch with the MMU off): leave the
+         * SFSR and SFAR alone. Status left there would set the overwrite
+         * bit of the next fault, which the boot PROM checks.
+         */
+        return;
+    }
 
 #ifdef DEBUG_UNASSIGNED
     if (is_asi) {
@@ -456,6 +507,9 @@ static void sparc_raise_mmu_fault(CPUState *cs, hwaddr addr,
             env->mmuregs[3] |= 1 << 7;
         }
         env->mmuregs[3] |= (5 << 2) | 2;
+        if (load_trap) {
+            env->mmuregs[3] |= SFSR_BE;
+        }
         /* SuperSPARC will never place instruction fault addresses in the FAR */
         if (!is_exec) {
             env->mmuregs[4] = addr; /* Fault address register */
@@ -466,8 +520,29 @@ static void sparc_raise_mmu_fault(CPUState *cs, hwaddr addr,
         env->mmuregs[3] |= 1;
     }
 
-    if ((env->mmuregs[0] & MMU_E) && !(env->mmuregs[0] & MMU_NF)) {
+    if ((env->mmuregs[0] & MMU_E || load_trap) &&
+        !(env->mmuregs[0] & MMU_NF)) {
         int tt = is_exec ? TT_CODE_ACCESS : TT_DATA_ACCESS;
+
+        /*
+         * The SuperSPARC takes a bus error (a timeout or an error
+         * acknowledge) on a load or an instruction fetch as a data or
+         * instruction access exception (trap 0x09 or 0x01), with the cause
+         * in the SFSR (FT=5) as above. SunOS 4.1.3's trap() sends only
+         * trap 0x09 to its nofault handler: with trap 0x29 its generic
+         * sun4m kernel panics ("BAD TRAP") when it probes for the VME
+         * controllers an SS-10 doesn't have. Stores and physical accesses
+         * that bypass the MMU keep trap 0x29.
+         */
+        if ((env->def.features & CPU_FEATURE_BUSERR_ACCESS_EXC) &&
+            !is_write && !is_asi && !is_bypass) {
+            tt = is_exec ? TT_TFAULT : TT_DFAULT;
+            trace_sparc_bus_error_access_exc(addr, tt);
+        }
+        if (load_trap) {
+            tt = TT_DFAULT;
+            trace_sparc_bus_error_load_trap(addr, size, env->mmuregs[3]);
+        }
         cpu_raise_exception_ra(env, tt, retaddr);
     }
 
@@ -490,6 +565,31 @@ static void sparc_raise_mmu_fault(CPUState *cs, hwaddr addr,
     printf("Unassigned mem access to " HWADDR_FMT_plx " from " TARGET_FMT_lx
            "\n", addr, env->pc);
 #endif
+
+    if (env->hv_native) {
+        /*
+         * Guest-only CPU mode: there is no hypervisor to take a real
+         * translation miss; the guest gets {data,instruction}_access_exception
+         * and the fault status area says why: an unimplemented ASI/register
+         * (is_asi) is "invalid ASI" (10), anything else a real address that
+         * cannot be accessed, "invalid RA" (4).  With no fault area the
+         * trap becomes a guest watchdog_reset (sparc_hv_native_do_interrupt).
+         */
+        SparcHvFault f = {
+            .tt = is_exec ? TT_TFAULT : TT_DFAULT,
+            .ft = is_asi ? 10 : 4,
+            .insn = is_exec,
+            .addr = addr,
+        };
+
+        sparc_hv_mmu_fault(env, &f);
+        cpu_raise_exception_ra(env, f.tt, retaddr);
+    }
+
+    qemu_log_mask(LOG_GUEST_ERROR, "sparc64: %s access error at physical "
+                  HWADDR_FMT_plx ", %u bytes, pc " TARGET_FMT_lx "\n",
+                  is_exec ? "instruction" : is_write ? "data write" :
+                  "data read", addr, size, env->pc);
 
     if (is_exec) { /* XXX has_hypervisor */
         if (env->lsu & (IMMU_E)) {
@@ -580,6 +680,167 @@ static uint64_t leon3_cache_control_ld(CPUSPARCState *env, target_ulong addr,
     return ret;
 }
 
+/*
+ * SuperSPARC store buffer diagnostic registers: eight doubleword tags
+ * (ASI 0x30) and data entries (ASI 0x31) at addresses 0x00-0x38, and the
+ * control register (ASI 0x32). The masks are the bits Sun's boot PROMs
+ * write and read back in their store buffer tests.
+ */
+#define SBUF_TAG_MASK   0x000007ffffffffffULL
+#define SBUF_CTRL_MASK  0x3f
+
+static uint64_t sbuf_diag_ld(CPUSPARCState *env, int asi, target_ulong addr,
+                             int size)
+{
+    uint64_t val;
+
+    switch (asi) {
+    case 0x30:
+        val = env->sbuf_tag[(addr >> 3) & 7];
+        break;
+    case 0x31:
+        val = env->sbuf_data[(addr >> 3) & 7];
+        break;
+    default:
+        return env->sbuf_ctrl;
+    }
+    if (size < 8) { /* a word of the doubleword: the high one first */
+        val = (addr & 4) ? (uint32_t)val : val >> 32;
+    }
+    return val;
+}
+
+static void sbuf_diag_st(CPUSPARCState *env, int asi, target_ulong addr,
+                         int size, uint64_t val)
+{
+    uint64_t *reg;
+
+    switch (asi) {
+    case 0x30:
+        reg = &env->sbuf_tag[(addr >> 3) & 7];
+        break;
+    case 0x31:
+        reg = &env->sbuf_data[(addr >> 3) & 7];
+        break;
+    default:
+        env->sbuf_ctrl = val & SBUF_CTRL_MASK;
+        return;
+    }
+    if (size < 8) {
+        if (addr & 4) {
+            val = deposit64(*reg, 0, 32, val);
+        } else {
+            val = deposit64(*reg, 32, 32, val);
+        }
+    }
+    *reg = asi == 0x30 ? val & SBUF_TAG_MASK : val;
+}
+
+/*
+ * SuperSPARC cache tag and data RAMs through the diagnostic ASIs (as in
+ * Linux's asm/viking.h and SunOS's Viking module code): the way in bits
+ * 28-26, the set in bits 11-6 (I-cache) or 11-5 (D-cache), the doubleword
+ * of the line in the bits below it (data); bit 31 selects the physical
+ * tag and bit 30 the set tag. The masks are the bits Sun's boot PROMs
+ * write and read back in their cache RAM tests. Returns NULL for an
+ * address that selects no entry.
+ */
+#define ICACHE_STAG_MASK    0x0000000000001f1eULL
+#define ICACHE_PTAG_MASK    0x0300000000ffffffULL
+#define DCACHE_STAG_MASK    0x0000000000000f0eULL
+#define DCACHE_PTAG_MASK    0x0101010000ffffffULL
+
+static uint64_t *cache_diag_entry(CPUSPARCState *env, int asi,
+                                  target_ulong addr, uint64_t *mask)
+{
+    unsigned int way = extract32(addr, 26, 3);
+    unsigned int iline = way * SPARC_ICACHE_SETS + extract32(addr, 6, 6);
+    unsigned int dline = way * SPARC_DCACHE_SETS + extract32(addr, 5, 7);
+
+    *mask = ~0ULL;
+    switch (asi) {
+    case ASI_M_TXTC_TAG:
+        if (way >= SPARC_ICACHE_WAYS) {
+            return NULL;
+        } else if (addr & 0x80000000) {
+            *mask = ICACHE_PTAG_MASK;
+            return &env->icache_ptag[iline];
+        } else if (addr & 0x40000000) {
+            *mask = ICACHE_STAG_MASK;
+            return &env->icache_stag[iline];
+        }
+        return NULL;
+    case ASI_M_TXTC_DATA:
+        if (way >= SPARC_ICACHE_WAYS) {
+            return NULL;
+        }
+        return &env->icache_data[iline * SPARC_ICACHE_DWORDS +
+                                 extract32(addr, 3, 3)];
+    case ASI_M_DATAC_TAG:
+        if (way >= SPARC_DCACHE_WAYS) {
+            return NULL;
+        } else if (addr & 0x80000000) {
+            *mask = DCACHE_PTAG_MASK;
+            return &env->dcache_ptag[dline];
+        } else if (addr & 0x40000000) {
+            *mask = DCACHE_STAG_MASK;
+            return &env->dcache_stag[dline];
+        }
+        return NULL;
+    default: /* ASI_M_DATAC_DATA */
+        if (way >= SPARC_DCACHE_WAYS) {
+            return NULL;
+        }
+        return &env->dcache_data[dline * SPARC_DCACHE_DWORDS +
+                                 extract32(addr, 3, 2)];
+    }
+}
+
+static uint64_t cache_diag_ld(CPUSPARCState *env, int asi, target_ulong addr,
+                              int size)
+{
+    uint64_t mask;
+    uint64_t *entry = cache_diag_entry(env, asi, addr, &mask);
+    uint64_t val = entry ? *entry : 0;
+
+    if (size < 8) { /* a word of the doubleword: the high one first */
+        val = (addr & 4) ? (uint32_t)val : val >> 32;
+    }
+    return val;
+}
+
+static void cache_diag_st(CPUSPARCState *env, int asi, target_ulong addr,
+                          int size, uint64_t val)
+{
+    uint64_t mask;
+    uint64_t *entry = cache_diag_entry(env, asi, addr, &mask);
+
+    if (!entry) {
+        return;
+    }
+    if (size < 8) {
+        val = deposit64(*entry, (addr & 4) ? 0 : 32, 32, val);
+    }
+    *entry = val & mask;
+}
+
+/*
+ * A stream operation that gets no answer from the bus does not trap; the
+ * MXCC records it in its error register (ME, ASE and EIV, plus the high
+ * physical address bits), which is how firmware finds out that a memory
+ * bank is not there.
+ */
+static void mxcc_stream_error(CPUSPARCState *env, hwaddr addr)
+{
+    uint64_t err = env->mxccregs[6];
+
+    if (err & (1ULL << 25)) {
+        err |= 1ULL << 31; /* multiple errors */
+    }
+    err |= (1ULL << 26) | (1ULL << 25) | ((addr >> 32) & 0xf);
+    env->mxccregs[6] = err;
+}
+
 uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
                        int asi, uint32_t memop)
 {
@@ -604,6 +865,48 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
             } else {
                 qemu_log_mask(LOG_UNIMP, "0x" TARGET_FMT_lx ": unimplemented"
                                          " address, size: %d\n", addr, size);
+            }
+            break;
+        case 0x01c00000: /* MXCC stream data registers 0-3, and again */
+        case 0x01c00008: /* at 0x01c00020-0x01c00038 */
+        case 0x01c00010:
+        case 0x01c00018:
+        case 0x01c00020:
+        case 0x01c00028:
+        case 0x01c00030:
+        case 0x01c00038:
+            if (size == 8 && env->def.mxcc_version) {
+                ret = env->mxccdata[(addr >> 3) & 3];
+            } else {
+                qemu_log_mask(LOG_UNIMP,
+                              "%08x: unimplemented access size: %d\n", addr,
+                              size);
+            }
+            break;
+        case 0x01c00100: /* MXCC stream source */
+        case 0x01c00200: /* MXCC stream destination */
+            if (size == 8) {
+                /*
+                 * Stream operations complete as soon as the register is
+                 * written, so report completion (bit 63) for guests that
+                 * poll it. The source is mxccregs[0], the destination
+                 * mxccregs[1].
+                 */
+                ret = env->mxccregs[addr == 0x01c00100 ? 0 : 1] |
+                      (1ULL << 63);
+            } else {
+                qemu_log_mask(LOG_UNIMP,
+                              "%08x: unimplemented access size: %d\n", addr,
+                              size);
+            }
+            break;
+        case 0x01c00e00: /* MXCC error register */
+            if (size == 8) {
+                ret = env->mxccregs[6];
+            } else {
+                qemu_log_mask(LOG_UNIMP,
+                              "%08x: unimplemented access size: %d\n", addr,
+                              size);
             }
             break;
         case 0x01c00a00: /* MXCC control register */
@@ -695,6 +998,9 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
     case ASI_M_TXTC_DATA:  /* SparcStation 5 I-cache data */
     case ASI_M_DATAC_TAG:  /* SparcStation 5 D-cache tag */
     case ASI_M_DATAC_DATA: /* SparcStation 5 D-cache data */
+        if (env->def.features & CPU_FEATURE_CACHE_DIAG) {
+            ret = cache_diag_ld(env, asi, addr, size);
+        }
         break;
     case 0x21 ... 0x2f: /* MMU passthrough, 0x100000000 to 0xfffffffff */
     {
@@ -723,13 +1029,21 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
 
         if (result != MEMTX_OK) {
             sparc_raise_mmu_fault(cs, access_addr, false, false, false,
-                                  size, GETPC());
+                                  true, size, GETPC());
         }
         break;
     }
-    case 0x30: /* Turbosparc secondary cache diagnostic */
-    case 0x31: /* Turbosparc RAM snoop */
-    case 0x32: /* Turbosparc page table descriptor diagnostic */
+    case 0x30: /* SuperSPARC store buffer tags, or Turbosparc secondary
+                  cache diagnostic */
+    case 0x31: /* SuperSPARC store buffer data, or Turbosparc RAM snoop */
+    case 0x32: /* SuperSPARC store buffer control, or Turbosparc page table
+                  descriptor diagnostic */
+        if (env->def.features & CPU_FEATURE_SBUF_DIAG) {
+            ret = sbuf_diag_ld(env, asi, addr, size);
+        } else {
+            ret = 0;
+        }
+        break;
     case 0x39: /* data cache diagnostic register */
         ret = 0;
         break;
@@ -769,7 +1083,8 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
         ret = env->mmubpaction;
         break;
     default:
-        sparc_raise_mmu_fault(cs, addr, false, false, asi, size, GETPC());
+        sparc_raise_mmu_fault(cs, addr, false, false, asi, false, size,
+                              GETPC());
         ret = 0;
         break;
 
@@ -826,36 +1141,16 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, uint64_t val,
             }
             break;
 
-        case 0x01c00000: /* MXCC stream data register 0 */
+        case 0x01c00000: /* MXCC stream data registers 0-3, and again */
+        case 0x01c00008: /* at 0x01c00020-0x01c00038 */
+        case 0x01c00010:
+        case 0x01c00018:
+        case 0x01c00020:
+        case 0x01c00028:
+        case 0x01c00030:
+        case 0x01c00038:
             if (size == 8) {
-                env->mxccdata[0] = val;
-            } else {
-                qemu_log_mask(LOG_UNIMP,
-                              "%08x: unimplemented access size: %d\n", addr,
-                              size);
-            }
-            break;
-        case 0x01c00008: /* MXCC stream data register 1 */
-            if (size == 8) {
-                env->mxccdata[1] = val;
-            } else {
-                qemu_log_mask(LOG_UNIMP,
-                              "%08x: unimplemented access size: %d\n", addr,
-                              size);
-            }
-            break;
-        case 0x01c00010: /* MXCC stream data register 2 */
-            if (size == 8) {
-                env->mxccdata[2] = val;
-            } else {
-                qemu_log_mask(LOG_UNIMP,
-                              "%08x: unimplemented access size: %d\n", addr,
-                              size);
-            }
-            break;
-        case 0x01c00018: /* MXCC stream data register 3 */
-            if (size == 8) {
-                env->mxccdata[3] = val;
+                env->mxccdata[(addr >> 3) & 3] = val;
             } else {
                 qemu_log_mask(LOG_UNIMP,
                               "%08x: unimplemented access size: %d\n", addr,
@@ -883,9 +1178,7 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, uint64_t val,
                                                         MEMTXATTRS_UNSPECIFIED,
                                                         &result);
                 if (result != MEMTX_OK) {
-                    /* TODO: investigate whether this is the right behaviour */
-                    sparc_raise_mmu_fault(cs, access_addr, false, false,
-                                          false, size, GETPC());
+                    mxcc_stream_error(env, access_addr);
                 }
             }
             break;
@@ -910,9 +1203,7 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, uint64_t val,
                                      MEMTXATTRS_UNSPECIFIED, &result);
 
                 if (result != MEMTX_OK) {
-                    /* TODO: investigate whether this is the right behaviour */
-                    sparc_raise_mmu_fault(cs, access_addr, true, false,
-                                          false, size, GETPC());
+                    mxcc_stream_error(env, access_addr);
                 }
             }
             break;
@@ -996,24 +1287,40 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, uint64_t val,
     case ASI_LEON_MMUREGS: /* LEON3 write MMU regs */
         {
             int reg = (addr >> 8) & 0x1f;
-            uint32_t oldreg;
+            uint32_t oldreg, changed;
 
             oldreg = env->mmuregs[reg];
             switch (reg) {
             case 0: /* Control Register */
                 env->mmuregs[reg] = (env->mmuregs[reg] & 0xff000000) |
                     (val & 0x00ffffff);
-                /* Mappings generated during no-fault mode
-                   are invalid in normal mode.  */
-                if ((oldreg ^ env->mmuregs[reg])
-                    & (MMU_NF | env->def.mmu_bm)) {
+                changed = oldreg ^ env->mmuregs[reg];
+                /*
+                 * Of the bits here only boot mode changes a translation
+                 * (instruction fetches with the MMU off). MMU_E selects
+                 * another mmu_idx; caches, PSO and parity aren't modelled.
+                 * MMU_NF only decides whether a failed translation traps:
+                 * the one kind of entry that depends on it is the one that
+                 * sparc_cpu_tlb_fill makes for such a failure with
+                 * overridden permissions, which is invalid in normal mode.
+                 * Flush on a change of NF only when there is one: Solaris
+                 * sets and clears NF around each user window spill and fill
+                 * on the microSPARC, and nearly always nothing faults.
+                 */
+                if ((changed & env->def.mmu_bm) ||
+                    ((changed & MMU_NF) && env->mmu_nf_entries)) {
+                    trace_sparc_mmu_ctrl_flush(oldreg, env->mmuregs[reg]);
                     tlb_flush(cs);
+                    env->mmu_nf_entries = false;
                 }
                 break;
             case 1: /* Context Table Pointer Register */
                 env->mmuregs[reg] = val & env->def.mmu_ctpr_mask;
                 break;
             case 2: /* Context Register */
+                if ((val & env->def.mmu_cxr_mask) != oldreg) {
+                    sparc_hold_ifetch_page(env);
+                }
                 env->mmuregs[reg] = val & env->def.mmu_cxr_mask;
                 if (oldreg != env->mmuregs[reg]) {
                     /* we flush when the MMU context changes because
@@ -1055,6 +1362,10 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, uint64_t val,
     case ASI_M_TXTC_DATA:  /* I-cache data */
     case ASI_M_DATAC_TAG:  /* D-cache tag */
     case ASI_M_DATAC_DATA: /* D-cache data */
+        if (env->def.features & CPU_FEATURE_CACHE_DIAG) {
+            cache_diag_st(env, asi, addr, size, val);
+        }
+        break;
     case ASI_M_FLUSH_PAGE:   /* I/D-cache flush page */
     case ASI_M_FLUSH_SEG:    /* I/D-cache flush segment */
     case ASI_M_FLUSH_REGION: /* I/D-cache flush region */
@@ -1087,7 +1398,7 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, uint64_t val,
             }
             if (result != MEMTX_OK) {
                 sparc_raise_mmu_fault(cs, access_addr, true, false, false,
-                                      size, GETPC());
+                                      true, size, GETPC());
             }
         }
         break;
@@ -1096,6 +1407,10 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, uint64_t val,
                   Turbosparc snoop RAM */
     case 0x32: /* store buffer control or Turbosparc page table
                   descriptor diagnostic */
+        if (env->def.features & CPU_FEATURE_SBUF_DIAG) {
+            sbuf_diag_st(env, asi, addr, size, val);
+        }
+        break;
     case 0x36: /* I-cache flash clear */
     case 0x37: /* D-cache flash clear */
         break;
@@ -1136,7 +1451,8 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, uint64_t val,
     case ASI_USERTXT: /* User code access, XXX */
     case ASI_KERNELTXT: /* Supervisor code access, XXX */
     default:
-        sparc_raise_mmu_fault(cs, addr, true, false, asi, size, GETPC());
+        sparc_raise_mmu_fault(cs, addr, true, false, asi, false, size,
+                              GETPC());
         break;
 
     case ASI_USERDATA: /* User data access */
@@ -1312,6 +1628,17 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, target_ulong val,
 
 #else /* CONFIG_USER_ONLY */
 
+/*
+ * An atomic on an ASI that cannot serve it (translate.c gen_atomic_bad_asi),
+ * on the native hypervisor machine: data_access_exception, fault type
+ * "invalid ASI", with the access address in the fault status area.
+ */
+void HELPER(atomic_bad_asi)(CPUSPARCState *env, target_ulong addr)
+{
+    sparc_hv_note_invalid_asi(env, addr);
+    cpu_raise_exception_ra(env, TT_DFAULT, GETPC());
+}
+
 uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
                        int asi, uint32_t memop)
 {
@@ -1340,6 +1667,20 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
                        ? (asi & 1 ? MMU_KERNEL_SECONDARY_IDX : MMU_KERNEL_IDX)
                        : (asi & 1 ? MMU_USER_SECONDARY_IDX : MMU_USER_IDX));
 
+            if (env->hv_native) {
+                /* the native MMU: NFO pages, side-effect pages, own traps */
+                SparcHvFault f;
+
+                /* MO_BSWAP means "reverse of the HOST": a big endian SPARC
+                   access has it set on a little endian host */
+                if (!sparc_hv_mmu_nofault_load(env, addr, size, asi & 1,
+                                               (memop & MO_BSWAP) != MO_BE,
+                                               &ret, &f)) {
+                    sparc_hv_mmu_fault(env, &f);
+                    cpu_raise_exception_ra(env, f.tt, GETPC());
+                }
+                break;
+            }
             if (cpu_get_phys_page_nofault(env, addr, idx) == -1ULL) {
 #ifdef DEBUG_ASI
                 dump_asi("read ", last_addr, asi, size, ret);
@@ -1404,7 +1745,8 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
         g_assert_not_reached();
 
     case ASI_UPA_CONFIG: /* UPA config */
-        /* XXX */
+        /* reads back as written: OpenBoot sets ELIM and checks it */
+        ret = env->upa_config;
         break;
     case ASI_LSU_CONTROL: /* LSU */
         ret = env->lsu;
@@ -1533,16 +1875,35 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
         ret = env->ivec_status;
         break;
     case ASI_INTR_R: /* Incoming interrupt vector, RO */
-        {
-            int reg = (addr >> 4) & 0x3;
-            if (reg < 3) {
-                ret = env->ivec_data[reg];
+        switch (addr & 0x7f) {
+        case 0x00: /* SDBH error */
+        case 0x18: /* SDBL error */
+            ret = 0;
+            break;
+        case 0x20: /* SDBH control */
+            ret = env->sdb_control[0];
+            break;
+        case 0x38: /* SDBL control */
+            ret = env->sdb_control[1];
+            break;
+        default:
+            {
+                int reg = (addr >> 4) & 0x3;
+                if (reg < 3) {
+                    ret = env->ivec_data[reg];
+                }
             }
             break;
         }
+        break;
     case ASI_SCRATCHPAD: /* UA2005 privileged scratchpad */
-        if (unlikely((addr >= 0x20) && (addr < 0x30))) {
-            /* Hyperprivileged access only */
+        if (unlikely(((addr >> 3) & 6) == 4)) {
+            /*
+             * Hyperprivileged access only: registers 4 and 5.  The hardware
+             * indexes the array with VA{5:3} and ignores the higher bits
+             * (T1 tlu_hyperv.v hscpd_va_rw_m, T2 mmu_asi_ctl.v), so their
+             * aliases at 0x60, 0xa0 ... are refused too.
+             */
             sparc_raise_mmu_fault(cs, addr, false, false, 1, size, GETPC());
         }
         /* fall through */
@@ -1564,6 +1925,20 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
           sparc_raise_mmu_fault(cs, addr, true, false, 1, size, GETPC());
         }
         break;
+    case ASI_QUEUE: /* UA2005 interrupt queue registers (native hypervisor) */
+        {
+            bool ok = false;
+
+            if (env->hv_native && size == 8) {
+                ret = sparc_hv_queue_reg_read(env, addr, &ok);
+            }
+            if (!ok) {
+                sparc_raise_mmu_fault(cs, addr, false, false, 1, size,
+                                      GETPC());
+                ret = 0;
+            }
+            break;
+        }
     case ASI_DCACHE_DATA:     /* D-cache data */
     case ASI_DCACHE_TAG:      /* D-cache tag access */
     case ASI_ESTATE_ERROR_EN: /* E-cache error enable */
@@ -1574,8 +1949,12 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
     case ASI_IC_TAG:          /* I-cache tag access */
     case ASI_IC_PRE_DECODE:   /* I-cache predecode */
     case ASI_IC_NEXT_FIELD:   /* I-cache LRU etc. */
+        break;
     case ASI_EC_W:            /* E-cache tag */
     case ASI_EC_R:            /* E-cache tag */
+        if (addr & (1ULL << 39)) {
+            ret = env->ecache_tag[(addr & (SPARC64_ECACHE_SIZE - 1)) >> 6];
+        }
         break;
     case ASI_DMMU_TSB_DIRECT_PTR: /* D-MMU data pointer */
     case ASI_ITLB_DATA_IN:        /* I-MMU data in, WO */
@@ -1721,7 +2100,7 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, target_ulong val,
         }
         break;
     case ASI_UPA_CONFIG: /* UPA config */
-        /* XXX */
+        env->upa_config = val;
         return;
     case ASI_LSU_CONTROL: /* LSU */
         env->lsu = val & (DMMU_E | IMMU_E);
@@ -1881,11 +2260,41 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, target_ulong val,
         demap_tlb(env->dtlb, addr, "dmmu", env);
         return;
     case ASI_INTR_RECEIVE: /* Interrupt data receive */
-        env->ivec_status = val & 0x20;
+        {
+            BQL_LOCK_GUARD();
+            bool taken = (env->ivec_status & 0x20) && !(val & 0x20);
+
+            env->ivec_status = val & 0x20;
+            if (taken && env->ivec_taken) {
+                qemu_irq_pulse(env->ivec_taken);
+            }
+        }
+        return;
+    case ASI_INTR_W: /* SDB registers, interrupt vector dispatch */
+        switch (addr & 0x7f) {
+        case 0x20: /* SDBH control */
+            env->sdb_control[0] = val;
+            break;
+        case 0x38: /* SDBL control */
+            env->sdb_control[1] = val;
+            break;
+        default:
+            /*
+             * The SDB error registers (0x00, 0x18), cleared by writing
+             * their bits, never have an error here; the dispatch data and
+             * command (0x40-0x70) have no other CPU to go to.
+             */
+            break;
+        }
         return;
     case ASI_SCRATCHPAD: /* UA2005 privileged scratchpad */
-        if (unlikely((addr >= 0x20) && (addr < 0x30))) {
-            /* Hyperprivileged access only */
+        if (unlikely(((addr >> 3) & 6) == 4)) {
+            /*
+             * Hyperprivileged access only: registers 4 and 5.  The hardware
+             * indexes the array with VA{5:3} and ignores the higher bits
+             * (T1 tlu_hyperv.v hscpd_va_rw_m, T2 mmu_asi_ctl.v), so their
+             * aliases at 0x60, 0xa0 ... are refused too.
+             */
             sparc_raise_mmu_fault(cs, addr, true, false, 1, size, GETPC());
         }
         /* fall through */
@@ -1916,7 +2325,22 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, target_ulong val,
           }
         }
         return;
-    case ASI_QUEUE: /* UA2005 CPU mondo queue */
+    case ASI_QUEUE: /* UA2005 interrupt queue registers */
+        if (env->hv_native) {
+            /* only the head registers are writable; a tail write faults */
+            if (size != 8 || !sparc_hv_queue_reg_write(env, addr, val)) {
+                sparc_raise_mmu_fault(cs, addr, true, false, 1, size,
+                                      GETPC());
+                return;
+            }
+            bql_lock();
+            sparc_hv_queue_head_written(env, addr);
+            if (cpu_interrupts_enabled(env)) {
+                cpu_check_irqs(env);
+            }
+            bql_unlock();
+        }
+        return;
     case ASI_DCACHE_DATA: /* D-cache data */
     case ASI_DCACHE_TAG: /* D-cache tag access */
     case ASI_ESTATE_ERROR_EN: /* E-cache error enable */
@@ -1927,8 +2351,12 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, target_ulong val,
     case ASI_IC_TAG: /* I-cache tag access */
     case ASI_IC_PRE_DECODE: /* I-cache predecode */
     case ASI_IC_NEXT_FIELD: /* I-cache LRU etc. */
+        return;
     case ASI_EC_W: /* E-cache tag */
     case ASI_EC_R: /* E-cache tag */
+        if (addr & (1ULL << 39)) {
+            env->ecache_tag[(addr & (SPARC64_ECACHE_SIZE - 1)) >> 6] = val;
+        }
         return;
     case ASI_IMMU_TSB_8KB_PTR: /* I-MMU 8k TSB pointer, RO */
     case ASI_IMMU_TSB_64KB_PTR: /* I-MMU 64k TSB pointer, RO */
@@ -1965,7 +2393,80 @@ void sparc_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr,
     bool is_exec = access_type == MMU_INST_FETCH;
     bool is_asi = false;
 
+    qemu_log_mask(LOG_GUEST_ERROR, "sparc: bus error, %s %u byte(s) at physical "
+                  "0x%" HWADDR_PRIx "\n", is_write ? "write" : "read", size,
+                  physaddr);
+#ifndef TARGET_SPARC64
+    /* ASI 0x20 loads and stores are made inline in the physical MMU index */
+    sparc_raise_mmu_fault(cs, physaddr, is_write, is_exec, is_asi,
+                          mmu_idx == MMU_PHYS_IDX, size, retaddr);
+#else
     sparc_raise_mmu_fault(cs, physaddr, is_write, is_exec,
                           is_asi, size, retaddr);
+#endif
+}
+#endif
+
+#if !defined(CONFIG_USER_ONLY) && !defined(TARGET_SPARC64)
+/*
+ * The MXCC registers can also be reached with ordinary loads and stores in a
+ * window of physical address space (0xff8c00000 on the SS-20); the boot PROM
+ * identifies the module and its cache that way. The offsets match the ASI 2
+ * addresses minus 0x01c00000.
+ */
+static uint64_t *mxcc_window_reg(CPUSPARCState *env, hwaddr off)
+{
+    switch (off & ~7) {
+    case 0xa00:
+        return &env->mxccregs[3];
+    case 0xc00:
+        return &env->mxccregs[5];
+    case 0xe00:
+        return &env->mxccregs[6];
+    case 0xf00:
+        return &env->mxccregs[7];
+    default:
+        return NULL;
+    }
+}
+
+uint64_t cpu_sparc_mxcc_read(CPUSPARCState *env, hwaddr off, unsigned size)
+{
+    uint64_t *reg = mxcc_window_reg(env, off);
+
+    if (!reg) {
+        return 0;
+    }
+    if (size == 4) {
+        return (off & 4) ? (uint32_t)*reg : (uint32_t)(*reg >> 32);
+    }
+    return *reg;
+}
+
+void cpu_sparc_mxcc_write(CPUSPARCState *env, hwaddr off, uint64_t val,
+                          unsigned size)
+{
+    uint64_t *reg = mxcc_window_reg(env, off);
+
+    if (!reg) {
+        return;
+    }
+    if ((off & ~7) == 0xe00) {
+        /* writing a 1 bit clears the error */
+        if (size == 4) {
+            val = (off & 4) ? (uint32_t)val : (uint64_t)(uint32_t)val << 32;
+        }
+        *reg &= ~val;
+        return;
+    }
+    if (size == 4) {
+        if (off & 4) {
+            *reg = (*reg & 0xffffffff00000000ULL) | (uint32_t)val;
+        } else {
+            *reg = (*reg & 0xffffffffULL) | ((uint64_t)(uint32_t)val << 32);
+        }
+    } else {
+        *reg = val;
+    }
 }
 #endif

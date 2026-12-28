@@ -38,11 +38,13 @@
 #include "hw/scsi/esp.h"
 #include "hw/core/loader.h"
 #include "hw/rtc/mc146818rtc.h"
+#include "hw/rtc/mc146818rtc_regs.h"
 #include "hw/timer/i8254.h"
 #include "hw/display/vga.h"
 #include "hw/display/bochs-vbe.h"
 #include "hw/audio/pcspk.h"
 #include "hw/input/i8042.h"
+#include "hw/input/vmmouse-mmio.h"
 #include "hw/core/sysbus.h"
 #include "system/qtest.h"
 #include "system/reset.h"
@@ -57,6 +59,14 @@
 enum jazz_model_e {
     JAZZ_MAGNUM,
     JAZZ_PICA61,
+};
+
+#define TYPE_MIPS_JAZZ_MACHINE MACHINE_TYPE_NAME("mips-jazz")
+OBJECT_DECLARE_SIMPLE_TYPE(MipsJazzMachineState, MIPS_JAZZ_MACHINE)
+
+struct MipsJazzMachineState {
+    MachineState parent_obj;
+    bool nt_idle;
 };
 
 static void main_cpu_reset(void *opaque)
@@ -211,6 +221,7 @@ static void mips_jazz_init(MachineState *machine,
     cpu = mips_cpu_create_with_clock(machine->cpu_type, cpuclk,
                                      TARGET_BIG_ENDIAN);
     env = &cpu->env;
+    cpu->nt_idle = MIPS_JAZZ_MACHINE(machine)->nt_idle;
     qemu_register_reset(main_cpu_reset, cpu);
 
     /*
@@ -278,7 +289,8 @@ static void mips_jazz_init(MachineState *machine,
     memory_region_add_subregion(address_space, 0x8000b000, dp8393x_prom);
 
     /* ISA bus: IO space at 0x90000000, mem space at 0x91000000 */
-    memory_region_init(isa_io, NULL, "isa-io", 0x00010000);
+    memory_region_init_io(isa_io, NULL, &unassigned_io_ops, NULL, "isa-io",
+                          0x00010000);
     memory_region_init(isa_mem, NULL, "isa-mem", 0x01000000);
     memory_region_add_subregion(address_space, 0x90000000, isa_io);
     memory_region_add_subregion(address_space, 0x91000000, isa_mem);
@@ -287,8 +299,13 @@ static void mips_jazz_init(MachineState *machine,
     /* ISA devices */
     i8259 = i8259_init(isa_bus, env->irq[4]);
     isa_bus_register_input_irqs(isa_bus, i8259);
-    i8257_dma_init(OBJECT(rc4030), isa_bus, 0);
-    pit = i8254_pit_init(isa_bus, 0x40, 0, NULL);
+    i8257_dma_init(OBJECT(rc4030), isa_bus, true);
+    /* firmware POST treats a free-running PIT IRQ0 as a spurious interrupt */
+    pit = isa_new(TYPE_I8254);
+    qdev_prop_set_uint32(DEVICE(pit), "iobase", 0x40);
+    qdev_prop_set_bit(DEVICE(pit), "idle-at-reset", true);
+    isa_realize_and_unref(pit, isa_bus, &error_fatal);
+    qdev_connect_gpio_out(DEVICE(pit), 0, isa_bus_get_irq(isa_bus, 0));
     pcspk = isa_new(TYPE_PC_SPEAKER);
     object_property_set_link(OBJECT(pcspk), "pit", OBJECT(pit), &error_fatal);
     isa_realize_and_unref(pcspk, isa_bus, &error_fatal);
@@ -350,11 +367,13 @@ static void mips_jazz_init(MachineState *machine,
     for (n = 0; n < MAX_FD; n++) {
         fds[n] = drive_get(IF_FLOPPY, 0, n);
     }
-    /* FIXME: we should enable DMA with a custom IsaDma device */
-    fdctrl_init_sysbus(qdev_get_gpio_in(rc4030, 1), 0x80003000, fds);
+    fdctrl_init_sysbus(qdev_get_gpio_in(rc4030, 1), 0x80003000, fds,
+                       OBJECT(rc4030), 1);
 
     /* Real time clock */
-    mc146818_rtc_init(isa_bus, 1980, NULL);
+    /* battery backed on real hardware; firmware and HAL expect binary mode */
+    mc146818rtc_set_cmos_data(mc146818_rtc_init(isa_bus, 1980, NULL),
+                              RTC_REG_B, REG_B_24H | REG_B_DM);
     memory_region_init_io(rtc, NULL, &rtc_ops, NULL, "rtc", 0x1000);
     memory_region_add_subregion(address_space, 0x80004000, rtc);
 
@@ -372,6 +391,18 @@ static void mips_jazz_init(MachineState *machine,
     memory_region_add_subregion(address_space, 0x80005000,
                                 sysbus_mmio_get_region(SYS_BUS_DEVICE(i8042),
                                                        0));
+
+    /*
+     * VMMouse backdoor: absolute ("seamless") mouse for the NT vmmouse.sys
+     * driver. A memory-mapped register window; it rings the i8042 mouse port
+     * as a doorbell, exactly like the x86 vmmouse does over the PS/2 line.
+     */
+    dev = qdev_new(TYPE_VMMOUSE_MMIO);
+    object_property_set_link(OBJECT(dev), "i8042", OBJECT(i8042),
+                             &error_abort);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    memory_region_add_subregion(address_space, 0x8000e000,
+                                sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0));
 
     /* Serial ports */
     serial_mm_init(address_space, 0x80006000, 0,
@@ -395,7 +426,11 @@ static void mips_jazz_init(MachineState *machine,
     sysbus_mmio_map(sysbus, 0, 0x80009000);
 
     /* LED indicator */
-    sysbus_create_simple("jazz-led", 0x8000f000, NULL);
+    dev = qdev_new("jazz-led");
+    qdev_prop_set_bit(dev, "decoder", jazz_model == JAZZ_MAGNUM);
+    sysbus = SYS_BUS_DEVICE(dev);
+    sysbus_realize_and_unref(sysbus, &error_fatal);
+    sysbus_mmio_map(sysbus, 0, 0x8000f000);
 
     g_free(dmas);
 }
@@ -412,6 +447,38 @@ void mips_pica61_init(MachineState *machine)
     mips_jazz_init(machine, JAZZ_PICA61);
 }
 
+static bool mips_jazz_get_nt_idle(Object *obj, Error **errp)
+{
+    return MIPS_JAZZ_MACHINE(obj)->nt_idle;
+}
+
+static void mips_jazz_set_nt_idle(Object *obj, bool value, Error **errp)
+{
+    MIPS_JAZZ_MACHINE(obj)->nt_idle = value;
+}
+
+static void mips_jazz_class_init(ObjectClass *oc, const void *data)
+{
+    object_class_property_add_bool(oc, "nt-idle", mips_jazz_get_nt_idle,
+                                   mips_jazz_set_nt_idle);
+    object_class_property_set_description(oc, "nt-idle",
+        "Halt the CPU in the Windows NT idle loop instead of spinning");
+}
+
+static void mips_jazz_instance_init(Object *obj)
+{
+    MIPS_JAZZ_MACHINE(obj)->nt_idle = true;
+}
+
+static const TypeInfo mips_jazz_type = {
+    .name = TYPE_MIPS_JAZZ_MACHINE,
+    .parent = TYPE_MACHINE,
+    .abstract = true,
+    .instance_size = sizeof(MipsJazzMachineState),
+    .instance_init = mips_jazz_instance_init,
+    .class_init = mips_jazz_class_init,
+};
+
 static void mips_magnum_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -425,7 +492,7 @@ static void mips_magnum_class_init(ObjectClass *oc, const void *data)
 
 static const TypeInfo mips_magnum_type = {
     .name = MACHINE_TYPE_NAME("magnum"),
-    .parent = TYPE_MACHINE,
+    .parent = TYPE_MIPS_JAZZ_MACHINE,
     .class_init = mips_magnum_class_init,
 };
 
@@ -442,12 +509,13 @@ static void mips_pica61_class_init(ObjectClass *oc, const void *data)
 
 static const TypeInfo mips_pica61_type = {
     .name = MACHINE_TYPE_NAME("pica61"),
-    .parent = TYPE_MACHINE,
+    .parent = TYPE_MIPS_JAZZ_MACHINE,
     .class_init = mips_pica61_class_init,
 };
 
 static void mips_jazz_machine_init(void)
 {
+    type_register_static(&mips_jazz_type);
     type_register_static(&mips_magnum_type);
     type_register_static(&mips_pica61_type);
 }

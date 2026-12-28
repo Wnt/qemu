@@ -24,7 +24,9 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/core/sysbus.h"
 #include "hw/input/ps2.h"
 #include "migration/vmstate.h"
@@ -47,8 +49,18 @@
 #define KBD_CMD_RESET_DISABLE   0xF5    /* reset and disable scanning */
 #define KBD_CMD_RESET_ENABLE    0xF6    /* reset and enable scanning */
 #define KBD_CMD_RESET           0xFF    /* Reset */
-#define KBD_CMD_SET_MAKE_BREAK  0xFC    /* Set Make and Break mode */
+#define KBD_CMD_SET_ALL_TYPEMATIC 0xF7  /* Set All Keys Typematic */
+#define KBD_CMD_SET_ALL_KEYS    0xF8    /* Set All Keys Make/Break */
+#define KBD_CMD_SET_ALL_MAKE    0xF9    /* Set All Keys Make */
 #define KBD_CMD_SET_TYPEMATIC   0xFA    /* Set Typematic Make and Break mode */
+#define KBD_CMD_SET_KEY_TYPEMATIC 0xFB  /* Set Key Type Typematic */
+#define KBD_CMD_SET_MAKE_BREAK  0xFC    /* Set Make and Break mode */
+#define KBD_CMD_SET_KEY_MAKE    0xFD    /* Set Key Type Make */
+
+/* set3-key-types: the type of a set 3 key */
+#define KBD_KEY_BREAK           BIT(0)  /* sends a break code */
+#define KBD_KEY_TYPEMATIC       BIT(1)  /* repeats while held down */
+#define KBD_KEY_TYPE_MASK       (KBD_KEY_BREAK | KBD_KEY_TYPEMATIC)
 
 /* Keyboard Replies */
 #define KBD_REPLY_POR       0xAA    /* Power on reset */
@@ -160,6 +172,15 @@ int ps2_queue_empty(PS2State *s)
     return s->queue.count == 0;
 }
 
+static void ps2_queue_byte(PS2Queue *q, int b)
+{
+    q->data[q->wptr] = b;
+    if (++q->wptr == PS2_BUFFER_SIZE) {
+        q->wptr = 0;
+    }
+    q->count++;
+}
+
 void ps2_queue_noirq(PS2State *s, int b)
 {
     PS2Queue *q = &s->queue;
@@ -168,11 +189,7 @@ void ps2_queue_noirq(PS2State *s, int b)
         return;
     }
 
-    q->data[q->wptr] = b;
-    if (++q->wptr == PS2_BUFFER_SIZE) {
-        q->wptr = 0;
-    }
-    q->count++;
+    ps2_queue_byte(q, b);
 }
 
 static void ps2_raise_irq(PS2State *s)
@@ -309,6 +326,28 @@ static void ps2_put_keycode(void *opaque, int keycode)
     } else {
         ps2_queue(ps, keycode);
     }
+}
+
+/*
+ * set3-key-types: true if the type of this set 3 key says to send nothing:
+ * no break code unless it is make/break, no repeat unless it is typematic.
+ */
+static bool ps2_set3_key_filtered(PS2KbdState *s, unsigned int keycode,
+                                  bool down)
+{
+    bool was_down;
+    uint8_t type;
+
+    if (keycode >= ARRAY_SIZE(s->key_type)) {
+        return false;
+    }
+    was_down = s->key_down[keycode];
+    type = s->key_type[keycode];
+    s->key_down[keycode] = down;
+    if (down) {
+        return was_down && !(type & KBD_KEY_TYPEMATIC);
+    }
+    return !(type & KBD_KEY_BREAK);
 }
 
 static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
@@ -524,7 +563,11 @@ static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
             keycode = qemu_input_map_linux_to_atset3[evt->key.key];
         }
         if (keycode) {
-            /* FIXME: break code should be configured on a key by key basis */
+            if (s->set3_key_types &&
+                ps2_set3_key_filtered(s, keycode, evt->key.down)) {
+                return;
+            }
+            /* Without set3-key-types, every key sends a break code. */
             if (!evt->key.down) {
                 ps2_put_keycode(s, 0xf0);
             }
@@ -535,6 +578,8 @@ static void ps2_keyboard_event(DeviceState *dev, QemuConsole *src,
         }
     }
 }
+
+static void ps2_mouse_flush(PS2MouseState *s);
 
 uint32_t ps2_read_data(PS2State *s)
 {
@@ -570,6 +615,9 @@ uint32_t ps2_read_data(PS2State *s)
         if (q->count) {
             ps2_raise_irq(s);
         }
+        if (object_dynamic_cast(OBJECT(s), TYPE_PS2_MOUSE_DEVICE)) {
+            ps2_mouse_flush(PS2_MOUSE_DEVICE(s));
+        }
     }
     return val;
 }
@@ -581,6 +629,80 @@ static void ps2_set_ledstate(PS2KbdState *s, int ledstate)
     qemu_input_handler_set_leds_mask(PS2_DEVICE(s)->hs, ledstate);
 }
 
+static int ps2_set3_default_key_type(unsigned keycode)
+{
+    /* IBM PC/XT 286 Technical Reference, set 3 tables, pages 4-24--4-26. */
+    static const uint8_t typematic[] = {
+        0x0d, 0x0e, 0x13, 0x15, 0x16, 0x1a, 0x1b, 0x1c,
+        0x1d, 0x1e, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
+        0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x31, 0x32,
+        0x33, 0x34, 0x35, 0x36, 0x3a, 0x3b, 0x3c, 0x3d,
+        0x3e, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x49,
+        0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x52, 0x53, 0x54,
+        0x55, 0x5a, 0x5b, 0x5c, 0x60, 0x61, 0x63, 0x64,
+        0x66, 0x6a, 0x7c,
+    };
+    static const uint8_t make_break[] = {
+        0x11, 0x12, 0x14, 0x19, 0x59,
+    };
+    static const uint8_t make_only[] = {
+        0x07, 0x08, 0x0f, 0x17, 0x1f, 0x27, 0x2f, 0x37,
+        0x39, 0x3f, 0x47, 0x4f, 0x56, 0x57, 0x58, 0x5e,
+        0x5f, 0x62, 0x65, 0x67, 0x69, 0x6b, 0x6c, 0x6d,
+        0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75,
+        0x76, 0x77, 0x79, 0x7a, 0x7d, 0x7e, 0x84,
+    };
+
+    if (!keycode || keycode > UINT8_MAX) {
+        return -1;
+    }
+    if (memchr(typematic, keycode, sizeof(typematic))) {
+        return KBD_KEY_TYPEMATIC;
+    }
+    if (memchr(make_break, keycode, sizeof(make_break))) {
+        return KBD_KEY_BREAK;
+    }
+    if (memchr(make_only, keycode, sizeof(make_only))) {
+        return 0;
+    }
+    /* Preserve the defaults for additional keys in QEMU's set 3 map. */
+    for (unsigned i = 0; i < qemu_input_map_linux_to_atset3_len; i++) {
+        if (qemu_input_map_linux_to_atset3[i] == keycode) {
+            return KBD_KEY_TYPE_MASK;
+        }
+    }
+    return -1;
+}
+
+static void ps2_reset_key_types(PS2KbdState *s)
+{
+    if (!s->set3_key_types) {
+        return;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(s->key_type); i++) {
+        int type = ps2_set3_default_key_type(i);
+
+        s->key_type[i] = type < 0 ? 0 : type;
+    }
+    memset(s->key_down, 0, sizeof(s->key_down));
+}
+
+static uint8_t ps2_key_type(int command)
+{
+    switch (command) {
+    case KBD_CMD_SET_ALL_TYPEMATIC:
+    case KBD_CMD_SET_KEY_TYPEMATIC:
+        return KBD_KEY_TYPEMATIC;
+    case KBD_CMD_SET_ALL_KEYS:
+    case KBD_CMD_SET_MAKE_BREAK:
+        return KBD_KEY_BREAK;
+    case KBD_CMD_SET_TYPEMATIC:
+        return KBD_KEY_TYPE_MASK;
+    default:
+        return 0;
+    }
+}
+
 static void ps2_reset_keyboard(PS2KbdState *s)
 {
     PS2State *ps2 = PS2_DEVICE(s);
@@ -588,8 +710,61 @@ static void ps2_reset_keyboard(PS2KbdState *s)
     trace_ps2_reset_keyboard(s);
     s->scan_enabled = 1;
     s->scancode_set = 2;
+    ps2_reset_key_types(s);
     ps2_reset_queue(ps2);
     ps2_set_ledstate(s, 0);
+}
+
+/*
+ * set3-key-types: F7, F8, F9 and FA set the type of all keys.  FB, FC and
+ * FD set it for a list of keys, which a command byte ends; a byte that is
+ * no set 3 key draws a resend.  True when the byte was handled here.
+ */
+static bool ps2_write_key_types(PS2KbdState *s, int val)
+{
+    PS2State *ps2 = PS2_DEVICE(s);
+
+    switch (ps2->write_cmd) {
+    case KBD_CMD_SET_KEY_TYPEMATIC:
+    case KBD_CMD_SET_MAKE_BREAK:
+    case KBD_CMD_SET_KEY_MAKE:
+        /* EF and F1 are reserved: they do not end the list. */
+        if (val >= KBD_CMD_SET_LEDS && val != 0xef && val != 0xf1) {
+            ps2->write_cmd = -1;
+            break;
+        }
+        if (ps2_set3_default_key_type(val) < 0) {
+            ps2_cqueue_1(ps2, KBD_REPLY_RESEND);
+        } else {
+            s->key_type[(uint8_t)val] = ps2_key_type(ps2->write_cmd);
+            ps2_cqueue_1(ps2, KBD_REPLY_ACK);
+        }
+        return true;
+    case -1:
+        break;
+    default:
+        return false;
+    }
+
+    switch (val) {
+    case KBD_CMD_SET_ALL_TYPEMATIC:
+    case KBD_CMD_SET_ALL_KEYS:
+    case KBD_CMD_SET_ALL_MAKE:
+    case KBD_CMD_SET_TYPEMATIC:
+        memset(s->key_type, ps2_key_type(val), sizeof(s->key_type));
+        ps2_reset_queue(ps2);
+        ps2_cqueue_1(ps2, KBD_REPLY_ACK);
+        return true;
+    case KBD_CMD_SET_KEY_TYPEMATIC:
+    case KBD_CMD_SET_MAKE_BREAK:
+    case KBD_CMD_SET_KEY_MAKE:
+        ps2_reset_queue(ps2);
+        ps2->write_cmd = val;
+        ps2_cqueue_1(ps2, KBD_REPLY_ACK);
+        return true;
+    default:
+        return false;
+    }
 }
 
 void ps2_write_keyboard(PS2KbdState *s, int val)
@@ -598,6 +773,9 @@ void ps2_write_keyboard(PS2KbdState *s, int val)
 
     trace_ps2_write_keyboard(s, val);
     ps2_cqueue_reset(ps2);
+    if (s->set3_key_types && ps2_write_key_types(s, val)) {
+        return;
+    }
     switch (ps2->write_cmd) {
     default:
     case -1:
@@ -623,26 +801,37 @@ void ps2_write_keyboard(PS2KbdState *s, int val)
         case KBD_CMD_SCANCODE:
         case KBD_CMD_SET_LEDS:
         case KBD_CMD_SET_RATE:
+        case KBD_CMD_SET_KEY_TYPEMATIC:
         case KBD_CMD_SET_MAKE_BREAK:
+        case KBD_CMD_SET_KEY_MAKE:
+        case KBD_CMD_SET_ALL_KEYS:
             ps2->write_cmd = val;
             ps2_cqueue_1(ps2, KBD_REPLY_ACK);
             break;
         case KBD_CMD_RESET_DISABLE:
+        case KBD_CMD_RESET_ENABLE: {
+            /*
+             * Default Disable and Set Default load the default key types
+             * and typematic rate, but keep the scancode set: the key types
+             * matter only in set 3.  The DEC OSF/1 X server selects set 3,
+             * then sends Set Default.
+             */
+            int set = s->scancode_set;
+
             ps2_reset_keyboard(s);
-            s->scan_enabled = 0;
+            s->scancode_set = set;
+            s->scan_enabled = val == KBD_CMD_RESET_ENABLE;
             ps2_cqueue_1(ps2, KBD_REPLY_ACK);
             break;
-        case KBD_CMD_RESET_ENABLE:
-            ps2_reset_keyboard(s);
-            s->scan_enabled = 1;
-            ps2_cqueue_1(ps2, KBD_REPLY_ACK);
-            break;
+        }
         case KBD_CMD_RESET:
             ps2_reset_keyboard(s);
             ps2_cqueue_2(ps2,
                          KBD_REPLY_ACK,
                          KBD_REPLY_POR);
             break;
+        case KBD_CMD_SET_ALL_TYPEMATIC:
+        case KBD_CMD_SET_ALL_MAKE:
         case KBD_CMD_SET_TYPEMATIC:
             ps2_cqueue_1(ps2, KBD_REPLY_ACK);
             break;
@@ -655,7 +844,24 @@ void ps2_write_keyboard(PS2KbdState *s, int val)
             break;
         }
         break;
+    case KBD_CMD_SET_KEY_TYPEMATIC:
     case KBD_CMD_SET_MAKE_BREAK:
+    case KBD_CMD_SET_KEY_MAKE:
+        /* Each set 3 scancode is acknowledged until the next command. */
+        if (val >= KBD_CMD_SET_LEDS) {
+            ps2->write_cmd = -1;
+            ps2_write_keyboard(s, val);
+            return;
+        }
+        ps2_cqueue_1(ps2, KBD_REPLY_ACK);
+        break;
+    case KBD_CMD_SET_ALL_KEYS:
+        /* F8 has no argument; a command sent after it is a command */
+        if (val >= KBD_CMD_SET_LEDS) {
+            ps2->write_cmd = -1;
+            ps2_write_keyboard(s, val);
+            return;
+        }
         ps2_cqueue_1(ps2, KBD_REPLY_ACK);
         ps2->write_cmd = -1;
         break;
@@ -665,6 +871,7 @@ void ps2_write_keyboard(PS2KbdState *s, int val)
                 translate_table[s->scancode_set] : s->scancode_set);
         } else if (val >= 1 && val <= 3) {
             s->scancode_set = val;
+            memset(s->key_down, 0, sizeof(s->key_down));
             ps2_cqueue_1(ps2, KBD_REPLY_ACK);
         } else {
             ps2_cqueue_1(ps2, KBD_REPLY_RESEND);
@@ -698,12 +905,16 @@ void ps2_keyboard_set_translation(PS2KbdState *s, int mode)
 static int ps2_mouse_send_packet(PS2MouseState *s)
 {
     PS2State *ps2 = PS2_DEVICE(s);
+    PS2Queue *q = &ps2->queue;
     /* IMPS/2 and IMEX send 4 bytes, PS2 sends 3 bytes */
     const int needed = s->mouse_type ? 4 : 3;
+    /* a button change may overfill the queue, so that no click is lost */
+    const int size = s->mouse_buttons != s->mouse_sent_buttons ?
+                     PS2_BUFFER_SIZE : PS2_QUEUE_SIZE;
     unsigned int b;
     int dx1, dy1, dz1, dw1;
 
-    if (PS2_QUEUE_SIZE - ps2->queue.count < needed) {
+    if (size - q->count < needed) {
         return 0;
     }
 
@@ -723,9 +934,9 @@ static int ps2_mouse_send_packet(PS2MouseState *s)
         dy1 = -127;
     }
     b = 0x08 | ((dx1 < 0) << 4) | ((dy1 < 0) << 5) | (s->mouse_buttons & 0x07);
-    ps2_queue_noirq(ps2, b);
-    ps2_queue_noirq(ps2, dx1 & 0xff);
-    ps2_queue_noirq(ps2, dy1 & 0xff);
+    ps2_queue_byte(q, b);
+    ps2_queue_byte(q, dx1 & 0xff);
+    ps2_queue_byte(q, dy1 & 0xff);
     /* extra byte for IMPS/2 or IMEX */
     switch (s->mouse_type) {
     default:
@@ -739,7 +950,7 @@ static int ps2_mouse_send_packet(PS2MouseState *s)
         } else if (dz1 < -127) {
             dz1 = -127;
         }
-        ps2_queue_noirq(ps2, dz1 & 0xff);
+        ps2_queue_byte(q, dz1 & 0xff);
         s->mouse_dz -= dz1;
         s->mouse_dw = 0;
         break;
@@ -775,18 +986,60 @@ static int ps2_mouse_send_packet(PS2MouseState *s)
             b = (dz1 & 0x0f) | ((s->mouse_buttons & 0x18) << 1);
             s->mouse_dz -= dz1;
         }
-        ps2_queue_noirq(ps2, b);
+        ps2_queue_byte(q, b);
         break;
     }
 
-    ps2_raise_irq(ps2);
-
     trace_ps2_mouse_send_packet(s, dx1, dy1, dz1, b);
-    /* update deltas */
+    /*
+     * update deltas before the interrupt: a port that reads the queue at
+     * once (the 7006) gets here again through ps2_read_data()
+     */
     s->mouse_dx -= dx1;
     s->mouse_dy -= dy1;
+    s->mouse_sent_buttons = s->mouse_buttons;
+
+    ps2_raise_irq(ps2);
 
     return 1;
+}
+
+static bool ps2_mouse_moved(PS2MouseState *s)
+{
+    return s->mouse_dx || s->mouse_dy || s->mouse_dz || s->mouse_dw;
+}
+
+/*
+ * Send button changes at once. With rate-limit, send motion no faster than
+ * the guest's sample rate, like a real mouse. A full queue holds the rest
+ * until the guest drains it.
+ */
+static void ps2_mouse_flush(PS2MouseState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int rate = s->mouse_sample_rate ? s->mouse_sample_rate : 100;
+
+    if ((s->mouse_status & (MOUSE_STATUS_ENABLED | MOUSE_STATUS_REMOTE)) !=
+        MOUSE_STATUS_ENABLED) {
+        return;
+    }
+    while (s->mouse_buttons != s->mouse_sent_buttons ||
+           (ps2_mouse_moved(s) && now >= s->mouse_next)) {
+        if (!ps2_mouse_send_packet(s)) {
+            return;
+        }
+        if (s->rate_limit) {
+            s->mouse_next = now + NANOSECONDS_PER_SECOND / rate;
+        }
+    }
+    if (ps2_mouse_moved(s)) {
+        timer_mod(s->mouse_timer, s->mouse_next);
+    }
+}
+
+static void ps2_mouse_timer(void *opaque)
+{
+    ps2_mouse_flush(opaque);
 }
 
 static void ps2_mouse_event(DeviceState *dev, QemuConsole *src,
@@ -852,17 +1105,15 @@ static void ps2_mouse_sync(DeviceState *dev)
     if (s->mouse_buttons) {
         qemu_system_wakeup_request(QEMU_WAKEUP_REASON_OTHER, NULL);
     }
-    if (!(s->mouse_status & MOUSE_STATUS_REMOTE)) {
-        /*
-         * if not remote, send event. Multiple events are sent if
-         * too big deltas
-         */
-        while (ps2_mouse_send_packet(s)) {
-            if (s->mouse_dx == 0 && s->mouse_dy == 0
-                    && s->mouse_dz == 0 && s->mouse_dw == 0) {
-                break;
-            }
-        }
+    ps2_mouse_flush(s);
+}
+
+/* send any motion that piled up while the queue was full */
+void ps2_mouse_flush_motion(PS2MouseState *s)
+{
+    /* ps2_mouse_sync() sends a packet even without motion: only on demand */
+    if (s->mouse_dx || s->mouse_dy || s->mouse_dz || s->mouse_dw) {
+        ps2_mouse_sync(DEVICE(s));
     }
 }
 
@@ -892,6 +1143,9 @@ void ps2_write_mouse(PS2MouseState *s, int val)
                 return;
             }
         }
+        /* a command aborts the stream, so the reply comes first */
+        ps2_reset_queue(ps2);
+        ps2_lower_irq(ps2);
         switch (val) {
         case AUX_SET_SCALE11:
             s->mouse_status &= ~MOUSE_STATUS_SCALE21;
@@ -953,6 +1207,8 @@ void ps2_write_mouse(PS2MouseState *s, int val)
             s->mouse_resolution = 2;
             s->mouse_status = 0;
             s->mouse_type = 0;
+            /* Reset ends wrap mode: DG/UX checks for a mouse with it */
+            s->mouse_wrap = 0;
             ps2_reset_queue(ps2);
             ps2_queue_3(ps2,
                 AUX_ACK,
@@ -988,13 +1244,13 @@ void ps2_write_mouse(PS2MouseState *s, int val)
             }
             break;
         case 2:
-            if (val == 80) {
+            if (val == 80 && s->wheel) {
                 s->mouse_type = 3; /* IMPS/2 */
             }
             s->mouse_detect_state = 0;
             break;
         case 3:
-            if (val == 80) {
+            if (val == 80 && s->wheel) {
                 s->mouse_type = 4; /* IMEX */
             }
             s->mouse_detect_state = 0;
@@ -1067,6 +1323,7 @@ static void ps2_kbd_reset_hold(Object *obj, ResetType type)
     s->translate = 0;
     s->scancode_set = 2;
     s->modifiers = 0;
+    ps2_reset_key_types(s);
 }
 
 static void ps2_mouse_reset_hold(Object *obj, ResetType type)
@@ -1091,6 +1348,9 @@ static void ps2_mouse_reset_hold(Object *obj, ResetType type)
     s->mouse_dz = 0;
     s->mouse_dw = 0;
     s->mouse_buttons = 0;
+    s->mouse_sent_buttons = 0;
+    s->mouse_next = 0;
+    timer_del(s->mouse_timer);
 }
 
 static const VMStateDescription vmstate_ps2_common = {
@@ -1168,6 +1428,38 @@ static const VMStateDescription vmstate_ps2_keyboard_cqueue = {
     }
 };
 
+static bool ps2_keyboard_key_types_needed(void *opaque)
+{
+    PS2KbdState *s = opaque;
+
+    return s->set3_key_types;
+}
+
+static int ps2_kbd_key_types_post_load(void *opaque, int version_id)
+{
+    PS2KbdState *s = opaque;
+
+    for (unsigned i = 0; i < ARRAY_SIZE(s->key_type); i++) {
+        if (s->key_type[i] & ~KBD_KEY_TYPE_MASK) {
+            return -EINVAL;
+        }
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_ps2_keyboard_key_types = {
+    .name = "ps2kbd/key_types",
+    .version_id = 0,
+    .minimum_version_id = 0,
+    .needed = ps2_keyboard_key_types_needed,
+    .post_load = ps2_kbd_key_types_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(key_type, PS2KbdState, 256),
+        VMSTATE_BOOL_ARRAY(key_down, PS2KbdState, 256),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static int ps2_kbd_post_load(void *opaque, int version_id)
 {
     PS2KbdState *s = (PS2KbdState *)opaque;
@@ -1199,6 +1491,7 @@ static const VMStateDescription vmstate_ps2_keyboard = {
         &vmstate_ps2_keyboard_ledstate,
         &vmstate_ps2_keyboard_need_high_bit,
         &vmstate_ps2_keyboard_cqueue,
+        &vmstate_ps2_keyboard_key_types,
         NULL
     }
 };
@@ -1209,6 +1502,7 @@ static int ps2_mouse_post_load(void *opaque, int version_id)
     PS2State *ps2 = PS2_DEVICE(s);
 
     ps2_common_post_load(ps2);
+    s->mouse_next = 0;
 
     return 0;
 }
@@ -1265,16 +1559,29 @@ static const QemuInputHandler ps2_mouse_handler = {
 static void ps2_mouse_realize(DeviceState *dev, Error **errp)
 {
     PS2State *s = PS2_DEVICE(dev);
+    PS2MouseState *m = PS2_MOUSE_DEVICE(dev);
 
     s->hs = qemu_input_handler_register(dev, &ps2_mouse_handler);
+    m->mouse_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ps2_mouse_timer, m);
 }
 
 static void ps2_mouse_unrealize(DeviceState *dev)
 {
     PS2State *s = PS2_DEVICE(dev);
+    PS2MouseState *m = PS2_MOUSE_DEVICE(dev);
 
     g_clear_pointer(&s->hs, qemu_input_handler_unregister);
+    g_clear_pointer(&m->mouse_timer, timer_free);
 }
+
+static const Property ps2_kbd_properties[] = {
+    /*
+     * Keep a set 3 key type (typematic, make/break, make only) for each
+     * key, set by the F7-FD commands, as an IBM keyboard does.  Off: every
+     * key repeats and sends a break code, and these commands get an ACK.
+     */
+    DEFINE_PROP_BOOL("set3-key-types", PS2KbdState, set3_key_types, false),
+};
 
 static void ps2_kbd_class_init(ObjectClass *klass, const void *data)
 {
@@ -1282,6 +1589,7 @@ static void ps2_kbd_class_init(ObjectClass *klass, const void *data)
     ResettableClass *rc = RESETTABLE_CLASS(klass);
     PS2DeviceClass *ps2dc = PS2_DEVICE_CLASS(klass);
 
+    device_class_set_props(dc, ps2_kbd_properties);
     dc->realize = ps2_kbd_realize;
     dc->unrealize = ps2_kbd_unrealize;
     resettable_class_set_parent_phases(rc, NULL, ps2_kbd_reset_hold, NULL,
@@ -1297,12 +1605,18 @@ static const TypeInfo ps2_kbd_info = {
     .secure        = true,
 };
 
+static const Property ps2_mouse_properties[] = {
+    DEFINE_PROP_BOOL("rate-limit", PS2MouseState, rate_limit, false),
+    DEFINE_PROP_BOOL("wheel", PS2MouseState, wheel, true),
+};
+
 static void ps2_mouse_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     ResettableClass *rc = RESETTABLE_CLASS(klass);
     PS2DeviceClass *ps2dc = PS2_DEVICE_CLASS(klass);
 
+    device_class_set_props(dc, ps2_mouse_properties);
     dc->realize = ps2_mouse_realize;
     dc->unrealize = ps2_mouse_unrealize;
     resettable_class_set_parent_phases(rc, NULL, ps2_mouse_reset_hold, NULL,

@@ -6,14 +6,23 @@ scsi_ss.add(files(
   'emulation.c',
   'scsi-bus.c',
   'scsi-disk.c',
+  'scsi-md.c',
   'scsi-generic.c',
 ))
+scsi_ss.add(when: 'CONFIG_AHA154X', if_true: files('aha154x.c'))
+scsi_ss.add(when: 'CONFIG_SCSI_TAPE', if_true: files('scsi-tape.c'))
 scsi_ss.add(when: 'CONFIG_ESP', if_true: files('esp.c'))
+scsi_ss.add(when: 'CONFIG_WD33C93', if_true: files('wd33c93.c'))
 scsi_ss.add(when: 'CONFIG_ESP_PCI', if_true: files('esp-pci.c'))
 scsi_ss.add(when: 'CONFIG_LSI_SCSI_PCI', if_true: files('lsi53c895a.c'))
 scsi_ss.add(when: 'CONFIG_NCR710_SCSI', if_true: files('ncr53c710.c', 'lasi_ncr710.c'))
 scsi_ss.add(when: 'CONFIG_MEGASAS_SCSI_PCI', if_true: files('megasas.c'))
-scsi_ss.add(when: 'CONFIG_MPTSAS_SCSI_PCI', if_true: files('mptsas.c', 'mptconfig.c', 'mptendian.c'))
+scsi_ss.add(when: 'CONFIG_MPT_FUSION', if_true: files('mptsas.c', 'mptconfig.c', 'mptendian.c'))
+scsi_ss.add(when: 'CONFIG_MPTSAS_SCSI_PCI', if_true: files('mptsas1068.c'))
+scsi_ss.add(when: 'CONFIG_MPTSPI_SCSI_PCI', if_true: files('lsi53c1030.c'))
+scsi_ss.add(when: 'CONFIG_ISP12160',
+            if_true: files('isp12160.c', 'isp12160_activation.c',
+                           'isp12160_iocb.c'))
 scsi_ss.add(when: 'CONFIG_VMW_PVSCSI_SCSI_PCI', if_true: files('vmw_pvscsi.c'))
 
 virtio_scsi_ss.add(files('virtio-scsi-dataplane.c'))

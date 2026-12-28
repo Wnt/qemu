@@ -34,6 +34,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/module.h"
+#include "qemu/cutils.h"
 #include "hw/scsi/scsi.h"
 #include "migration/vmstate.h"
 #include "scsi/constants.h"
@@ -86,7 +87,8 @@ typedef struct vscsi_req {
     uint16_t                total_desc;
     uint16_t                cdb_offset;
     uint16_t                cur_desc_num;
-    uint16_t                cur_desc_offset;
+    /* A direct descriptor can span multiple 128 KiB SCSI DMA chunks. */
+    uint32_t                cur_desc_offset;
 } vscsi_req;
 
 #define TYPE_VIO_SPAPR_VSCSI_DEVICE "spapr-vscsi"
@@ -387,6 +389,9 @@ static int vscsi_srp_direct_data(VSCSIState *s, vscsi_req *req,
     if (rc) {
         return -1;
     }
+    trace_spapr_vscsi_direct_data(req->qtag, req->cur_desc_offset,
+                                  md.va, llen,
+                                  llen >= 4 ? ldl_be_p(buf) : 0);
     req->cur_desc_offset += llen;
 
     return llen;
@@ -540,6 +545,30 @@ static int vscsi_preprocess_desc(vscsi_req *req)
     return 0;
 }
 
+/*
+ * A VIOS puts an ID of the backing device in the vendor specific part of
+ * the standard INQUIRY data (bytes 96-254). AIX builds the disk's unique_id
+ * from it, and when it comes out empty, drops the path to the disk at the
+ * next boot (the boot then stops at LED 554). Fill it in for disks that
+ * leave it empty, from the stable device_id (serial or drive name).
+ */
+static void vscsi_inquiry_add_id(SCSIRequest *sreq, uint8_t *buf,
+                                 uint32_t len)
+{
+    char *id;
+
+    if (sreq->cmd.buf[0] != INQUIRY || (sreq->cmd.buf[1] & 0x01) ||
+        sreq->dev->type != TYPE_DISK || len <= 96 ||
+        !buffer_is_zero(buf + 96, len - 96)) {
+        return;
+    }
+    id = object_property_get_str(OBJECT(sreq->dev), "device_id", NULL);
+    if (id && *id) {
+        snprintf((char *)buf + 96, len - 96, "QEMU-%s", id);
+    }
+    g_free(id);
+}
+
 /* Callback to indicate that the SCSI layer has completed a transfer.  */
 static void vscsi_transfer_data(SCSIRequest *sreq, uint32_t len)
 {
@@ -556,6 +585,9 @@ static void vscsi_transfer_data(SCSIRequest *sreq, uint32_t len)
 
     if (len) {
         buf = scsi_req_get_buf(sreq);
+        if (!req->writing) {
+            vscsi_inquiry_add_id(sreq, buf, len);
+        }
         rc = vscsi_srp_transfer_data(s, req, req->writing, buf, len);
     }
     if (rc < 0) {
@@ -641,7 +673,7 @@ static const VMStateDescription vmstate_spapr_vscsi_req = {
         VMSTATE_UINT16(cdb_offset, vscsi_req),
       /*Restart SCSI request from the beginning for now */
       /*VMSTATE_UINT16(cur_desc_num, vscsi_req),
-        VMSTATE_UINT16(cur_desc_offset, vscsi_req),*/
+        VMSTATE_UINT32(cur_desc_offset, vscsi_req),*/
         VMSTATE_END_OF_LIST()
     },
 };
@@ -789,9 +821,11 @@ static void vscsi_report_luns(VSCSIState *s, vscsi_req *req)
         DeviceState *qdev = kid->child;
         SCSIDevice *dev = SCSI_DEVICE(qdev);
 
-        if (dev->id == 0 && dev->channel == 0) {
+        if (dev->id == 0 && dev->channel == 0 &&
+            !SPAPR_MACHINE(qdev_get_machine())->aix_papr) {
             resp_data[i] = 0;         /* Use simple LUN for 0 (SAM5 4.7.7.1) */
         } else {
+            /* AIX's native vSCSI discovery treats an all-zero LUN as empty. */
             resp_data[i] = (2 << 6);  /* Otherwise LUN addressing (4.7.7.4)  */
         }
         resp_data[i] |= dev->id;

@@ -105,4 +105,34 @@ void adb_register_autopoll_callback(ADBBusState *s, void (*cb)(void *opaque),
 #define TYPE_ADB_KEYBOARD "adb-keyboard"
 #define TYPE_ADB_MOUSE "adb-mouse"
 
+/*
+ * The guest ran a RESET instruction: an adb-mouse with macos-abs=on writes
+ * no Mac OS globals until the guest has set up the bus again
+ */
+void adb_mouse_guest_reset(DeviceState *dev);
+
+/*
+ * How an adb-mouse with macos-abs=on reads and writes Mac OS's memory at
+ * @addr, as Mac OS sees it: true when it worked. Without it, the device
+ * takes the view of the first CPU at the time.
+ */
+typedef bool (*ADBMouseMacMemFn)(void *opaque, uint32_t addr, void *buf,
+                                 int len, bool is_write);
+
+/*
+ * What the board finds now, asked before each look at low memory (and it
+ * may choose the view ADBMouseMacMemFn takes then): Mac OS, whose cursor
+ * task (JCrsrTask) moves the cursor; A/UX's Toolbox, whose kernel moves it
+ * and which has no cursor task; or nothing to write to.
+ */
+typedef enum {
+    ADB_MAC_NONE,
+    ADB_MAC_MACOS,
+    ADB_MAC_TOOLBOX,
+} ADBMouseMacKind;
+typedef ADBMouseMacKind (*ADBMouseMacLookFn)(void *opaque);
+
+void adb_mouse_set_macos_mem(DeviceState *dev, ADBMouseMacMemFn fn,
+                             ADBMouseMacLookFn look, void *opaque);
+
 #endif /* ADB_H */

@@ -4,6 +4,7 @@
 #include "hw/scsi/scsi.h"
 #include "hw/core/sysbus.h"
 #include "qemu/fifo8.h"
+#include "qemu/timer.h"
 #include "qom/object.h"
 
 /* esp.c */
@@ -30,8 +31,15 @@ struct ESPState {
     uint8_t wregs[ESP_REGS];
     qemu_irq irq;
     qemu_irq drq_irq;
+    QEMUTimer *irq_timer;
+    int64_t irq_latency_ns;
+    bool irq_pending;
     bool drq_state;
     uint8_t chip_id;
+    uint8_t cfg2_mask;      /* the bits configuration register 2 keeps */
+    bool target_test;       /* target data commands in chip test mode */
+    bool cdb_lun;           /* no IDENTIFY: the LUN from the CDB */
+    bool lun_from_cdb;      /* this selection had no IDENTIFY */
     bool tchi_written;
     int32_t ti_size;
     uint32_t status;
@@ -54,6 +62,11 @@ struct ESPState {
 
     ESPDMAMemoryReadWriteFunc dma_memory_read;
     ESPDMAMemoryReadWriteFunc dma_memory_write;
+    /*
+     * Optional: how many bytes dma_memory_read can give now. A DMA write
+     * to the drive waits while it is 0, until the DMA is enabled again.
+     */
+    uint32_t (*dma_read_avail)(void *opaque);
     void *dma_opaque;
     void (*dma_cb)(ESPState *s);
 
@@ -82,6 +95,10 @@ struct SysBusESPState {
     MemoryRegion iomem;
     MemoryRegion pdma;
     uint32_t it_shift;
+    uint32_t irq_latency_us;
+    uint8_t cfg2_mask;
+    bool target_test;
+    bool cdb_lun;
     ESPState esp;
 };
 
@@ -159,7 +176,12 @@ struct SysBusESPState {
 #define SEQ_MO 0x1
 #define SEQ_CD 0x4
 
+#define CMD_SNDDATA 0x22
+
+#define CFG1_CHTEST 0x08
 #define CFG1_RESREPT 0x40
+
+#define TEST_TARGET 0x01
 
 #define TCHI_FAS100A 0x4
 #define TCHI_AM53C974 0x12

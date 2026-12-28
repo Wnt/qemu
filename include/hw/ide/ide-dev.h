@@ -2,6 +2,7 @@
  * ide device definitions
  *
  * Copyright (c) 2009 Gerd Hoffmann <kraxel@redhat.com>
+ * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  *
  * This code is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
@@ -66,6 +67,13 @@ struct IDEState {
     char drive_serial_str[21];
     char drive_model_str[41];
     bool win2k_install_hack;
+    bool cmd_during_drq;        /* a write while DRQ ends a PIO transfer */
+    uint32_t cmd_delay_us;      /* non-data commands end this long after */
+    bool dma_busy;              /* BSY, not DRQ, while a DMA command runs */
+    bool ua_reported;           /* the pending unit attention was reported */
+    bool no_udma;               /* a drive from before Ultra DMA */
+    uint32_t *track_starts;     /* CD tracks, from the tracks property */
+    int ntracks;
     uint64_t wwn;
     /* ide regs */
     uint8_t feature;
@@ -103,7 +111,21 @@ struct IDEState {
     int32_t io_buffer_index;
     int64_t lba;
     int cd_sector_size;
+    /* READ CD served from the raw sectors of a CD image with tracks */
+    bool cd_raw;
+    uint8_t cd_raw_fields;     /* byte 9 of READ CD */
+    uint8_t cd_raw_sub;        /* subchannel selection of READ CD */
+    bool cd_raw_nosub;         /* the image has no subchannel: Q made up */
+    struct BlockCdToc *cd_toc; /* tracks of the image, NULL if none */
+    uint8_t *cd_raw_buf;       /* raw sectors read, cd_raw_buf_sectors */
+    uint8_t *cd_raw_sub_buf;
+    int cd_raw_buf_sectors;
+    int64_t cd_last_lba;       /* last sector read, for READ SUB-CHANNEL */
     int atapi_dma; /* true if dma is requested for the packet cmd */
+    QEMUTimer *atapi_complete_timer;
+    QEMUTimer *cmd_delay_timer; /* ends a non-data command, cmd-delay-us */
+    int64_t cmd_delay_expire;   /* its expiry, for migration */
+    uint8_t delayed_cmd;        /* the command it ends */
     BlockAcctCookie acct;
     BlockAIOCB *pio_aiocb;
     QEMUIOVector qiov;
@@ -118,6 +140,10 @@ struct IDEState {
     uint8_t *data_ptr;
     uint8_t *data_end;
     uint8_t *io_buffer;
+    /* sync-pio (IDEBus.sync_pio): the sectors read ahead */
+    uint8_t *ra_buf;
+    int64_t ra_sector;
+    int ra_count;
     /* PIO save/restore */
     int32_t io_buffer_total_len;
     int32_t cur_io_buffer_offset;
@@ -165,6 +191,11 @@ struct IDEDevice {
      */
     uint16_t rotation_rate;
     bool win2k_install_hack;
+    bool cmd_during_drq;
+    uint32_t cmd_delay_us;
+    bool dma_busy;
+    char *tracks;
+    bool udma;
 };
 
 typedef struct IDEDrive {

@@ -2,6 +2,7 @@
  * QEMU System Emulator
  *
  * Copyright (c) 2003-2008 Fabrice Bellard
+ * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -47,6 +48,12 @@
 static bool icount_sleep = true;
 /* Arbitrarily pick 1MIPS as the minimum allowable speed.  */
 #define MAX_ICOUNT_SHIFT 10
+/*
+ * A fixed shift may go one lower: 2^11 ns per instruction, about 0.5 MIPS,
+ * as fast as a 5 MHz 68000 such as the Apple Lisa's, whose ROMs time the
+ * hardware with loops of instructions.  shift=auto keeps to 1 MIPS.
+ */
+#define MAX_ICOUNT_FIXED_SHIFT 11
 
 bool icount_align_option;
 
@@ -153,6 +160,30 @@ int64_t icount_get(void)
     return icount;
 }
 
+static bool icount_wait_states;
+
+void icount_enable_wait_states(void)
+{
+    icount_wait_states = true;
+}
+
+void icount_add_wait(int64_t ns)
+{
+    if (!icount_wait_states || !icount_enabled() || ns <= 0) {
+        return;
+    }
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
+    qatomic_set(&timers_state.qemu_icount_bias,
+                timers_state.qemu_icount_bias + ns);
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
+    /* the budget was worked out for the time before the wait */
+    if (current_cpu) {
+        cpu_exit(current_cpu);
+    }
+}
+
 int64_t icount_to_ns(int64_t icount)
 {
     return icount << qatomic_read(&timers_state.icount_time_shift);
@@ -166,11 +197,29 @@ int64_t icount_to_ns(int64_t icount)
  */
 #define ICOUNT_WOBBLE (NANOSECONDS_PER_SECOND / 10)
 
-static void icount_adjust(void)
+/*
+ * 125MIPS seems a reasonable initial guess at the guest speed.
+ * It will be corrected fairly quickly anyway.
+ */
+#define ICOUNT_INITIAL_SHIFT 3
+
+/*
+ * While all vCPUs sleep, icount_sleep_warp() keeps the virtual clock with
+ * real time. So do not raise the shift for being behind then: the warp
+ * catches up instead, also after the host stopped QEMU for a while. And
+ * with sink, move the shift one step towards the initial guess: nothing
+ * measures it while the vCPUs sleep, so it keeps whatever the last busy
+ * time left. A guest that gets busy with too high a shift runs its clock
+ * far ahead of real time, takes many more timer interrupts and slows down
+ * until the shift has come down. Too low a shift makes every short busy
+ * wait of a mostly idle guest take that much longer.
+ */
+static void icount_adjust(bool sink)
 {
     int64_t cur_time;
     int64_t cur_icount;
     int64_t delta;
+    bool asleep = replay_mode == REPLAY_MODE_NONE && all_cpu_threads_idle();
 
     /* If the VM is not running, then do nothing.  */
     if (!runstate_is_running()) {
@@ -191,13 +240,18 @@ static void icount_adjust(void)
         /* The guest is getting too far ahead.  Slow time down.  */
         qatomic_set(&timers_state.icount_time_shift,
                     timers_state.icount_time_shift - 1);
-    }
-    if (delta < 0
+    } else if (delta < 0
         && timers_state.last_delta - ICOUNT_WOBBLE > delta * 2
-        && timers_state.icount_time_shift < MAX_ICOUNT_SHIFT) {
+        && timers_state.icount_time_shift < MAX_ICOUNT_SHIFT && !asleep) {
         /* The guest is getting too far behind.  Speed time up.  */
         qatomic_set(&timers_state.icount_time_shift,
                     timers_state.icount_time_shift + 1);
+    } else if (sink && asleep
+        && timers_state.icount_time_shift != ICOUNT_INITIAL_SHIFT) {
+        qatomic_set(&timers_state.icount_time_shift,
+                    timers_state.icount_time_shift +
+                    (timers_state.icount_time_shift < ICOUNT_INITIAL_SHIFT ?
+                     1 : -1));
     }
     timers_state.last_delta = delta;
     qatomic_set(&timers_state.qemu_icount_bias,
@@ -211,7 +265,7 @@ static void icount_adjust_rt(void *opaque)
 {
     timer_mod(timers_state.icount_rt_timer,
               qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL_RT) + 1000);
-    icount_adjust();
+    icount_adjust(true);
 }
 
 static void icount_adjust_vm(void *opaque)
@@ -219,7 +273,7 @@ static void icount_adjust_vm(void *opaque)
     timer_mod(timers_state.icount_vm_timer,
                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                    NANOSECONDS_PER_SECOND / 10);
-    icount_adjust();
+    icount_adjust(false);
 }
 
 int64_t icount_round(int64_t count)
@@ -289,6 +343,73 @@ static void icount_timer_cb(void *opaque)
     icount_warp_rt();
 }
 
+/* With align=on, jump to a timer this close instead of waiting for it... */
+#define ICOUNT_ALIGN_JUMP   SCALE_MS
+/* ...unless that puts QEMU_CLOCK_VIRTUAL this far ahead of real time */
+#define ICOUNT_ALIGN_AHEAD  (10 * SCALE_MS)
+
+/*
+ * With align=on or shift=auto, keep QEMU_CLOCK_VIRTUAL with real time while
+ * all vCPUs sleep. The plain warp starts only when the main loop notices
+ * that the vCPUs sleep, and a woken vCPU runs a little later still, so
+ * every sleep loses that time. A guest that sleeps between its timer ticks
+ * falls behind real time for good: align=on catches up only while a vCPU
+ * runs, and shift=auto makes up for it with a larger shift, which then
+ * runs the guest clock far too fast once the guest gets busy. Also without
+ * ppoll() (macOS) the main loop sleeps whole milliseconds, so with
+ * align=on every short wait would take at least one.
+ */
+static void icount_sleep_warp(void)
+{
+    int64_t clock, deadline, lag;
+
+    /*
+     * Account the time slept so far. Keep the warp timer: the warp below
+     * then ends at the same time, and re-arming it would wake the main
+     * loop, which calls this again.
+     */
+    icount_warp_rt();
+
+    deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
+                                          ~QEMU_TIMER_ATTR_EXTERNAL);
+    if (deadline <= 0) {
+        if (deadline == 0) {
+            qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
+        }
+        return;
+    }
+    clock = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL_RT);
+    lag = clock - icount_get();
+
+    if (deadline <= lag ||
+        (icount_align_option && deadline <= ICOUNT_ALIGN_JUMP &&
+         deadline - lag <= ICOUNT_ALIGN_AHEAD)) {
+        /*
+         * Go to the deadline now, as sleep=off does. Behind real time this
+         * catches up one deadline at a time, so no timer tick is lost. If
+         * it gets the guest ahead, align_clocks() lets the vCPU sleep.
+         * shift=auto has no such sleep, so it only catches up.
+         */
+        seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                           &timers_state.vm_clock_lock);
+        qatomic_set(&timers_state.qemu_icount_bias,
+                    timers_state.qemu_icount_bias + deadline);
+        seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                             &timers_state.vm_clock_lock);
+        qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
+        return;
+    }
+
+    /* Start the warp where the virtual clock fell behind real time */
+    clock -= MAX(lag, 0);
+    seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                       &timers_state.vm_clock_lock);
+    timers_state.vm_clock_warp_start = clock;
+    seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                         &timers_state.vm_clock_lock);
+    timer_mod_anticipate(timers_state.icount_warp_timer, clock + deadline);
+}
+
 void icount_start_warp_timer(void)
 {
     int64_t clock;
@@ -329,6 +450,12 @@ void icount_start_warp_timer(void)
             }
             return;
         }
+    }
+
+    if ((icount_align_option || icount_enabled() == ICOUNT_ADAPTATIVE) &&
+        replay_mode == REPLAY_MODE_NONE) {
+        icount_sleep_warp();
+        return;
     }
 
     /* We want to use the earliest deadline from ALL vm_clocks */
@@ -437,7 +564,7 @@ bool icount_configure(QemuOpts *opts, Error **errp)
 
     if (strcmp(option, "auto") != 0) {
         if (qemu_strtol(option, NULL, 0, &time_shift) < 0
-            || time_shift < 0 || time_shift > MAX_ICOUNT_SHIFT) {
+            || time_shift < 0 || time_shift > MAX_ICOUNT_FIXED_SHIFT) {
             error_setg(errp, "icount: Invalid shift value");
             return false;
         }
@@ -465,11 +592,7 @@ bool icount_configure(QemuOpts *opts, Error **errp)
 
     icount_enable_adaptive();
 
-    /*
-     * 125MIPS seems a reasonable initial guess at the guest speed.
-     * It will be corrected fairly quickly anyway.
-     */
-    timers_state.icount_time_shift = 3;
+    timers_state.icount_time_shift = ICOUNT_INITIAL_SHIFT;
 
     /*
      * Have both realtime and virtual time triggers for speed adjustment.

@@ -260,6 +260,8 @@ option('png', type : 'feature', value : 'auto',
        description: 'PNG support with libpng')
 option('vnc', type : 'feature', value : 'auto',
        description: 'VNC server')
+option('rdp', type : 'feature', value : 'auto',
+       description: 'RDP server')
 option('vnc_jpeg', type : 'feature', value : 'auto',
        description: 'JPEG lossy compression for VNC server')
 option('vnc_sasl', type : 'feature', value : 'auto',
@@ -339,6 +341,8 @@ option('cloop', type: 'feature', value: 'auto',
        description: 'cloop image format support')
 option('dmg', type: 'feature', value: 'auto',
        description: 'dmg image format support')
+option('aaruformat', type: 'feature', value: 'auto',
+       description: 'AaruFormat image support (libaaruformat)')
 option('qcow1', type: 'feature', value: 'auto',
        description: 'qcow1 image format support')
 option('vdi', type: 'feature', value: 'auto',

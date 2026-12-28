@@ -187,37 +187,39 @@ static void i82596_update_statistics(I82596State *s, bool is_tx,
                                       uint16_t error_flags,
                                       uint16_t collision_count);
 
-static uint8_t get_byte(uint32_t addr)
+static uint8_t get_byte(I82596State *s, uint32_t addr)
 {
-    return ldub_phys(&address_space_memory, addr);
+    return ldub_phys(s->dma_as, addr);
 }
 
-static void set_byte(uint32_t addr, uint8_t c)
+static uint16_t get_uint16(I82596State *s, uint32_t addr)
 {
-    return stb_phys(&address_space_memory, addr, c);
+    if (s->little_endian) {
+        return lduw_le_phys(s->dma_as, addr);
+    }
+    return lduw_be_phys(s->dma_as, addr);
 }
 
-static uint16_t get_uint16(uint32_t addr)
+static void set_uint16(I82596State *s, uint32_t addr, uint16_t w)
 {
-    return lduw_be_phys(&address_space_memory, addr);
+    if (s->little_endian) {
+        stw_le_phys(s->dma_as, addr, w);
+        return;
+    }
+    stw_be_phys(s->dma_as, addr, w);
 }
 
-static void set_uint16(uint32_t addr, uint16_t w)
+static uint32_t get_uint32(I82596State *s, uint32_t addr)
 {
-    return stw_be_phys(&address_space_memory, addr, w);
-}
-
-static uint32_t get_uint32(uint32_t addr)
-{
-    uint32_t lo = lduw_be_phys(&address_space_memory, addr);
-    uint32_t hi = lduw_be_phys(&address_space_memory, addr + 2);
+    uint32_t lo = get_uint16(s, addr);
+    uint32_t hi = get_uint16(s, addr + 2);
     return (hi << 16) | lo;
 }
 
-static void set_uint32(uint32_t addr, uint32_t val)
+static void set_uint32(I82596State *s, uint32_t addr, uint32_t val)
 {
-    set_uint16(addr, (uint16_t) val);
-    set_uint16(addr + 2, val >> 16);
+    set_uint16(s, addr, (uint16_t) val);
+    set_uint16(s, addr + 2, val >> 16);
 }
 
 /*
@@ -225,23 +227,28 @@ static void set_uint32(uint32_t addr, uint32_t val)
  * big-endian mode (SYSBUS BE, 82596CA) the chip reads them as 32-bit
  * big-endian words; otherwise as two 16-bit halves, low half first.  The
  * ISCP and SCB addresses and the SCB counters are always two halves.
+ * Big-endian mode puts the high half first and leaves each half in the
+ * board's byte order, which on a big-endian board is a 32-bit BE word.
  */
 #define I596_SYSBUS_BE  0x80
 
 static uint32_t get_addr(I82596State *s, uint32_t addr)
 {
     if (s->sysbus & I596_SYSBUS_BE) {
-        return ldl_be_phys(&address_space_memory, addr);
+        uint32_t hi = get_uint16(s, addr);
+        uint32_t lo = get_uint16(s, addr + 2);
+        return (hi << 16) | lo;
     }
-    return get_uint32(addr);
+    return get_uint32(s, addr);
 }
 
 static void set_addr(I82596State *s, uint32_t addr, uint32_t val)
 {
     if (s->sysbus & I596_SYSBUS_BE) {
-        stl_be_phys(&address_space_memory, addr, val);
+        set_uint16(s, addr, val >> 16);
+        set_uint16(s, addr + 2, (uint16_t) val);
     } else {
-        set_uint32(addr, val);
+        set_uint32(s, addr, val);
     }
 }
 
@@ -256,7 +263,7 @@ static void set_addr(I82596State *s, uint32_t addr, uint32_t val)
 static void i82596_count_error(I82596State *s, int offset)
 {
     if (s->scb) {
-        set_uint32(s->scb + offset, get_uint32(s->scb + offset) + 1);
+        set_uint32(s, s->scb + offset, get_uint32(s, s->scb + offset) + 1);
     }
 }
 
@@ -482,33 +489,33 @@ struct i82596_rx_buffer_desc {
 static void i82596_tx_tfd_read(I82596State *s, hwaddr addr,
                                 struct i82596_tx_descriptor *desc)
 {
-    desc->status_bits = get_uint16(addr + 0);
-    desc->command = get_uint16(addr + 2);
+    desc->status_bits = get_uint16(s, addr + 0);
+    desc->command = get_uint16(s, addr + 2);
     desc->link_addr = get_addr(s, addr + 4);
     desc->tbd_addr = get_addr(s, addr + 8);
-    desc->tcb_count = get_uint16(addr + 12);
-    address_space_read(&address_space_memory, addr + 14,
+    desc->tcb_count = get_uint16(s, addr + 12);
+    address_space_read(s->dma_as, addr + 14,
                       MEMTXATTRS_UNSPECIFIED, desc->dest_addr, 6);
-    desc->length_field = get_uint16(addr + 20);
+    desc->length_field = get_uint16(s, addr + 20);
 }
 
 static void i82596_tx_tfd_write(I82596State *s, hwaddr addr,
                                  struct i82596_tx_descriptor *desc)
 {
-    set_uint16(addr + 0, desc->status_bits);
-    set_uint16(addr + 2, desc->command);
+    set_uint16(s, addr + 0, desc->status_bits);
+    set_uint16(s, addr + 2, desc->command);
     set_addr(s, addr + 4, desc->link_addr);
     set_addr(s, addr + 8, desc->tbd_addr);
-    set_uint16(addr + 12, desc->tcb_count);
-    address_space_write(&address_space_memory, addr + 14,
+    set_uint16(s, addr + 12, desc->tcb_count);
+    address_space_write(s->dma_as, addr + 14,
                        MEMTXATTRS_UNSPECIFIED, desc->dest_addr, 6);
-    set_uint16(addr + 20, desc->length_field);
+    set_uint16(s, addr + 20, desc->length_field);
 }
 
 static void i82596_tbd_read(I82596State *s, hwaddr addr,
                             struct i82596_tx_buffer_desc *tbd)
 {
-    tbd->size = get_uint16(addr + 0);
+    tbd->size = get_uint16(s, addr + 0);
     tbd->link = get_addr(s, addr + 4);
     tbd->buffer = get_addr(s, addr + 8);
 }
@@ -516,57 +523,65 @@ static void i82596_tbd_read(I82596State *s, hwaddr addr,
 static void i82596_rx_rfd_read(I82596State *s, hwaddr addr,
                                 struct i82596_rx_descriptor *desc)
 {
-    desc->status_bits = get_uint16(addr + 0x0);
-    desc->command = get_uint16(addr + 0x2);
+    desc->status_bits = get_uint16(s, addr + 0x0);
+    desc->command = get_uint16(s, addr + 0x2);
     desc->link = get_addr(s, addr + 0x4);
     desc->rbd_addr = get_addr(s, addr + 0x8);
-    desc->actual_count = get_uint16(addr + 0xC);
-    desc->size = get_uint16(addr + 0xE);
+    desc->actual_count = get_uint16(s, addr + 0xC);
+    desc->size = get_uint16(s, addr + 0xE);
 
-    address_space_read(&address_space_memory, addr + 0x10,
+    address_space_read(s->dma_as, addr + 0x10,
                       MEMTXATTRS_UNSPECIFIED, desc->dest_addr, 6);
-    address_space_read(&address_space_memory, addr + 0x16,
+    address_space_read(s->dma_as, addr + 0x16,
                       MEMTXATTRS_UNSPECIFIED, desc->src_addr, 6);
-    desc->length_field = get_uint16(addr + 28);
+    desc->length_field = get_uint16(s, addr + 28);
 }
 
 static void i82596_rx_desc_write(I82596State *s, hwaddr addr,
                                   struct i82596_rx_descriptor *desc,
                                   bool write_full)
 {
-    set_uint16(addr + 0x0, desc->status_bits);
-    set_uint16(addr + 0xC, desc->actual_count);
+    set_uint16(s, addr + 0x0, desc->status_bits);
+    set_uint16(s, addr + 0xC, desc->actual_count);
 
     if (write_full) {
-        set_uint16(addr + 0x2, desc->command);
+        set_uint16(s, addr + 0x2, desc->command);
         set_addr(s, addr + 0x4, desc->link);
         set_addr(s, addr + 0x8, desc->rbd_addr);
-        set_uint16(addr + 0xE, desc->size);
+        set_uint16(s, addr + 0xE, desc->size);
 
-        address_space_write(&address_space_memory, addr + 0x10,
+        address_space_write(s->dma_as, addr + 0x10,
                           MEMTXATTRS_UNSPECIFIED, desc->dest_addr, 6);
-        address_space_write(&address_space_memory, addr + 0x16,
+        address_space_write(s->dma_as, addr + 0x16,
                           MEMTXATTRS_UNSPECIFIED, desc->src_addr, 6);
-        set_uint16(addr + 0x1C, desc->length_field);
+        set_uint16(s, addr + 0x1C, desc->length_field);
     }
 }
 
 static void i82596_rbd_read(I82596State *s, hwaddr addr,
                             struct i82596_rx_buffer_desc *rbd)
 {
-    rbd->actual_count = get_uint16(addr + 0x0);
+    rbd->actual_count = get_uint16(s, addr + 0x0);
     rbd->next_rbd_addr = get_addr(s, addr + 0x4);
     rbd->buffer_addr = get_addr(s, addr + 0x8);
-    rbd->size = get_uint16(addr + 0xC);
+    rbd->size = get_uint16(s, addr + 0xC);
 }
 
 static void i82596_rbd_write(I82596State *s, hwaddr addr,
                              struct i82596_rx_buffer_desc *rbd)
 {
-    set_uint16(addr + 0x0, rbd->actual_count);
+    set_uint16(s, addr + 0x0, rbd->actual_count);
     set_addr(s, addr + 0x4, rbd->next_rbd_addr);
     set_addr(s, addr + 0x8, rbd->buffer_addr);
-    set_uint16(addr + 0xC, rbd->size);
+    set_uint16(s, addr + 0xC, rbd->size);
+}
+
+/* The RFD the RU holds for the next frame reads busy */
+static void i82596_hold_rfd(I82596State *s, hwaddr rfd)
+{
+    if (!(get_uint16(s, rfd) & STAT_C)) {
+        set_uint16(s, rfd, STAT_B);
+    }
 }
 
 static int i82596_tx_copy_buffers(I82596State *s, hwaddr tfd_addr,
@@ -584,7 +599,7 @@ static int i82596_tx_copy_buffers(I82596State *s, hwaddr tfd_addr,
         if (frame_len == 0 || frame_len > sizeof(s->tx_buffer)) {
             return -1;
         }
-        address_space_read(&address_space_memory, tfd_addr + 16,
+        address_space_read(s->dma_as, tfd_addr + 16,
                           MEMTXATTRS_UNSPECIFIED, s->tx_buffer, frame_len);
         total_len = frame_len;
 
@@ -595,7 +610,7 @@ static int i82596_tx_copy_buffers(I82596State *s, hwaddr tfd_addr,
             return -1;
         }
         if (tcb_len) {
-            address_space_read(&address_space_memory, tfd_addr + 16,
+            address_space_read(s->dma_as, tfd_addr + 16,
                               MEMTXATTRS_UNSPECIFIED, s->tx_buffer, tcb_len);
             total_len = tcb_len;
         }
@@ -618,7 +633,7 @@ static int i82596_tx_copy_buffers(I82596State *s, hwaddr tfd_addr,
             }
 
             if (buf_size > 0 && buf_addr != 0 && buf_addr != I596_NULL) {
-                address_space_read(&address_space_memory, buf_addr,
+                address_space_read(s->dma_as, buf_addr,
                                   MEMTXATTRS_UNSPECIFIED,
                                   s->tx_buffer + total_len, buf_size);
                 total_len += buf_size;
@@ -781,7 +796,7 @@ static uint32_t i82596_next_rbd(I82596State *s)
     if (rbd == I596_NULL || rbd == 0) {
         return I596_NULL;
     }
-    if (!s->rx_take_el && (get_uint16(rbd + 0xC) & CMD_EOL)) {
+    if (!s->rx_take_el && (get_uint16(s, rbd + 0xC) & CMD_EOL)) {
         return I596_NULL;
     }
     return rbd;
@@ -795,11 +810,15 @@ static bool i82596_rx_ring_free(I82596State *s)
     if (s->rfd_p == I596_NULL || s->rfd_p == 0) {
         return false;
     }
-    if (get_uint16(s->rfd_p) & (STAT_C | STAT_B)) {
-        return false;           /* the driver has not handed it back yet */
+    /*
+     * The driver has not handed it back yet.  B alone is the mark of
+     * i82596_hold_rfd(): the RU holds this RFD for the next frame.
+     */
+    if (get_uint16(s, s->rfd_p) & STAT_C) {
+        return false;
     }
-    if (!(get_uint16(s->rfd_p + 2) & CMD_FLEX) ||
-        (get_uint16(s->rfd_p + 0xE) & SIZE_MASK) >= PKT_BUF_SZ) {
+    if (!(get_uint16(s, s->rfd_p + 2) & CMD_FLEX) ||
+        (get_uint16(s, s->rfd_p + 0xE) & SIZE_MASK) >= PKT_BUF_SZ) {
         return true;
     }
     rbd = i82596_next_rbd(s);
@@ -1059,7 +1078,7 @@ static size_t i82596_rx_copy_to_rfd(I82596State *s, hwaddr rfd_addr,
     size_t data_offset = 0x1E; /* Bypassing the header */
 
     if (to_copy > 0) {
-        address_space_write(&address_space_memory, rfd_addr + data_offset,
+        address_space_write(s->dma_as, rfd_addr + data_offset,
                            MEMTXATTRS_UNSPECIFIED, buf, to_copy);
     }
     return to_copy;
@@ -1100,7 +1119,7 @@ static size_t i82596_rx_copy_to_rbds(I82596State *s, hwaddr rbd_addr,
         size_t remaining = size - bytes_copied;
         size_t to_copy = MIN(remaining, buf_size);
         if (to_copy > 0) {
-            address_space_write(&address_space_memory, buf_addr,
+            address_space_write(s->dma_as, buf_addr,
                                MEMTXATTRS_UNSPECIFIED,
                                buf + bytes_copied, to_copy);
             bytes_copied += to_copy;
@@ -1165,7 +1184,7 @@ static ssize_t i82596_receive_packet(I82596State *s, const uint8_t *buf,
     if (rfd_addr == 0 || rfd_addr == I596_NULL) {
         i82596_update_rx_state(s, RX_NO_RESOURCES);
         s->resource_err++;
-        set_uint16(s->scb, get_uint16(s->scb) | SCB_STATUS_RNR);
+        set_uint16(s, s->scb, get_uint16(s, s->scb) | SCB_STATUS_RNR);
         i82596_update_scb_irq(s, true);
         return -1;
     }
@@ -1183,7 +1202,7 @@ static ssize_t i82596_receive_packet(I82596State *s, const uint8_t *buf,
     /* 0: Simplified Mode 1: Flexible Mode */
     simplified_mode = !(rfd.command & CMD_FLEX);
 
-    set_uint16(rfd_addr, STAT_B);
+    set_uint16(s, rfd_addr, STAT_B);
 
     if (frame_size < 14) {
         trace_i82596_rx_short_frame(frame_size);
@@ -1228,7 +1247,7 @@ static ssize_t i82596_receive_packet(I82596State *s, const uint8_t *buf,
                 size_t data_offset = 0x10;
 
                 rfd_frame_size = MIN(remaining_to_copy, rfd_size);
-                address_space_write(&address_space_memory,
+                address_space_write(s->dma_as,
                                     rfd_addr + data_offset,
                                     MEMTXATTRS_UNSPECIFIED,
                                     packet_data + bytes_copied,
@@ -1300,7 +1319,7 @@ rx_complete:
         }
 
         if (simplified_mode) {
-            address_space_write(&address_space_memory,
+            address_space_write(s->dma_as,
                                 rfd_addr + 0x1E + bytes_copied,
                                 MEMTXATTRS_UNSPECIFIED, crc_data, crc_len);
         }
@@ -1329,18 +1348,34 @@ rx_complete:
         }
     }
 
-    i82596_rx_desc_write(s, rfd_addr, &rfd, (simplified_mode || I596_LOOPBACK));
+    /*
+     * A flexible RFD holds the frame's own header in its data area. Writing
+     * the descriptor's header fields back, as loopback did, put there what
+     * the RFD held before, and HP-UX failed its loopback test on that.
+     */
+    i82596_rx_desc_write(s, rfd_addr, &rfd, simplified_mode);
 
     if (packet_completed) {
         s->rfd_p = i82596_translate_address(s, rfd.link, false);
         s->scb_status |= SCB_STATUS_FR;
+        if (!(rfd.command & (CMD_SUSP | CMD_EOL)) &&
+            s->rx_status == RX_READY &&
+            s->rfd_p != 0 && s->rfd_p != I596_NULL) {
+            i82596_hold_rfd(s, s->rfd_p);
+        }
     }
     if (rfd.command & (CMD_SUSP | CMD_EOL)) {
         i82596_update_rx_state(s, RX_SUSPENDED);
     } else if (rbds_exhausted) {
         i82596_update_rx_state(s, RX_NO_RESOURCES);
     }
-    if (packet_completed || rbds_exhausted) {
+    /*
+     * An RU that stops after an RFD with EL or S says so with RNR and an
+     * interrupt, also for a frame it did not complete: without it the
+     * driver never learnt that the RU had stopped.
+     */
+    if (packet_completed || rbds_exhausted ||
+        (rfd.command & (CMD_SUSP | CMD_EOL))) {
         i82596_update_scb_irq(s, true);
     }
     trace_i82596_rx_complete(s->crc_err, s->align_err, s->resource_err);
@@ -1421,7 +1456,7 @@ static void set_individual_address(I82596State *s, uint32_t addr)
 
     nc = qemu_get_queue(s->nic);
     m = s->conf.macaddr.a;
-    address_space_read(&address_space_memory, addr + 8,
+    address_space_read(s->dma_as, addr + 8,
                        MEMTXATTRS_UNSPECIFIED, m, ETH_ALEN);
     qemu_format_nic_info_str(nc, m);
     trace_i82596_new_mac(nc->info_str);
@@ -1432,14 +1467,14 @@ static void set_multicast_list(I82596State *s, uint32_t addr)
     uint16_t mc_count, i;
 
     memset(&s->mult[0], 0, sizeof(s->mult));
-    mc_count = get_uint16(addr + 8) / ETH_ALEN;
+    mc_count = get_uint16(s, addr + 8) / ETH_ALEN;
     addr += 10;
     if (mc_count > MAX_MC_CNT) {
         mc_count = MAX_MC_CNT;
     }
     for (i = 0; i < mc_count; i++) {
         uint8_t multicast_addr[ETH_ALEN];
-        address_space_read(&address_space_memory, addr + i * ETH_ALEN,
+        address_space_read(s->dma_as, addr + i * ETH_ALEN,
                            MEMTXATTRS_UNSPECIFIED, multicast_addr, ETH_ALEN);
         unsigned mcast_idx = (net_crc32(multicast_addr, ETH_ALEN) &
                               BITS(7, 2)) >> 2;
@@ -1558,8 +1593,8 @@ static void i82596_load_throttle_timers(I82596State *s, bool start_now)
 {
     uint16_t previous_t_on = s->t_on;
     uint16_t previous_t_off = s->t_off;
-    s->t_on = get_uint16(s->scb + 36);
-    s->t_off = get_uint16(s->scb + 38);
+    s->t_on = get_uint16(s, s->scb + 36);
+    s->t_off = get_uint16(s, s->scb + 38);
 
     bool values_changed = (s->t_on != previous_t_on ||
                            s->t_off != previous_t_off);
@@ -1668,10 +1703,10 @@ static void i82596_port_dump(I82596State *s, uint32_t dump_addr)
 
     i82596_init_dump_area(s, dump_buffer);
 
-    address_space_write(&address_space_memory, dump_addr,
+    address_space_write(s->dma_as, dump_addr,
                       MEMTXATTRS_UNSPECIFIED, dump_buffer, sizeof(dump_buffer));
 
-    set_uint32(dump_addr, 0xFFFF0000);
+    set_uint32(s, dump_addr, 0xFFFF0000);
     s->scb_status |= SCB_STATUS_CX;
     s->send_irq = 1;
 }
@@ -1680,16 +1715,16 @@ static void i82596_command_dump(I82596State *s, uint32_t cmd_addr)
 {
     uint32_t dump_addr;
     uint8_t dump_buffer[DUMP_BUF_SZ];
-    uint16_t cmd = get_uint16(cmd_addr + 2);
+    uint16_t cmd = get_uint16(s, cmd_addr + 2);
     uint16_t status;
 
     dump_addr = get_addr(s, cmd_addr + 8);
 
     i82596_init_dump_area(s, dump_buffer);
-    address_space_write(&address_space_memory, dump_addr,
+    address_space_write(s->dma_as, dump_addr,
                       MEMTXATTRS_UNSPECIFIED, dump_buffer, sizeof(dump_buffer));
     status = STAT_C | STAT_OK;
-    set_uint16(cmd_addr, status);
+    set_uint16(s, cmd_addr, status);
     if (cmd & CMD_INTR) {
         s->scb_status |= SCB_STATUS_CX;
         s->send_irq = 1;
@@ -1703,14 +1738,14 @@ static void i82596_command_dump(I82596State *s, uint32_t cmd_addr)
 static void i82596_configure(I82596State *s, uint32_t addr)
 {
     uint8_t byte_cnt;
-    byte_cnt = get_byte(addr + 8) & 0x0f;
+    byte_cnt = get_byte(s, addr + 8) & 0x0f;
     byte_cnt = MAX(byte_cnt, 4);
     byte_cnt = MIN(byte_cnt, sizeof(s->config));
     s->config[2] &= 0x82; /* mask valid bits */
     s->config[2] |= 0x40;
     s->config[7]  &= 0xf7; /* clear zero bit */
 
-    address_space_read(&address_space_memory, addr + 8,
+    address_space_read(s->dma_as, addr + 8,
                        MEMTXATTRS_UNSPECIFIED, s->config, byte_cnt);
 
     if (byte_cnt > 12) {
@@ -1775,14 +1810,14 @@ static void update_scb_status(I82596State *s)
 {
     s->scb_status = (s->scb_status & 0xf000)
         | (s->cu_status << 8) | (s->rx_status << 4);
-    set_uint16(s->scb, s->scb_status);
+    set_uint16(s, s->scb, s->scb_status);
 }
 
 static void command_loop(I82596State *s)
 {
     while (s->cu_status == CU_ACTIVE && s->cmd_p != I596_NULL &&
            s->cmd_p != 0) {
-        uint16_t status = get_uint16(s->cmd_p);
+        uint16_t status = get_uint16(s, s->cmd_p);
         if (status & (STAT_C | STAT_B)) {
             uint32_t next = get_addr(s, s->cmd_p + 4);
             if (next == 0 || next == s->cmd_p) {
@@ -1795,8 +1830,8 @@ static void command_loop(I82596State *s)
             s->cmd_p = i82596_translate_address(s, next, false);
             continue;
         }
-        set_uint16(s->cmd_p, STAT_B);
-        uint16_t cmd = get_uint16(s->cmd_p + 2);
+        set_uint16(s, s->cmd_p, STAT_B);
+        uint16_t cmd = get_uint16(s, s->cmd_p + 2);
         uint32_t next_addr = get_addr(s, s->cmd_p + 4);
         next_addr = (next_addr == 0) ? I596_NULL :
                     i82596_translate_address(s, next_addr, false);
@@ -1810,7 +1845,7 @@ static void command_loop(I82596State *s)
             i82596_configure(s, s->cmd_p);
             break;
         case CmdTDR:
-            set_uint32(s->cmd_p + 8, s->lnkst);
+            set_uint32(s, s->cmd_p + 8, s->lnkst);
             break;
         case CmdTx:
             i82596_transmit(s, s->cmd_p);
@@ -1828,9 +1863,9 @@ static void command_loop(I82596State *s)
             break;
         }
 
-        status = get_uint16(s->cmd_p);
+        status = get_uint16(s, s->cmd_p);
         if (!(status & STAT_C)) {
-            set_uint16(s->cmd_p, STAT_C | STAT_OK);
+            set_uint16(s, s->cmd_p, STAT_C | STAT_OK);
         }
 
 skip_status_update:
@@ -1884,13 +1919,13 @@ skip_status_update:
 
 static void examine_scb(I82596State *s)
 {
-    uint16_t command = get_uint16(s->scb + 2);
+    uint16_t command = get_uint16(s, s->scb + 2);
     uint8_t cuc = (command >> 8) & 0x7;
     uint8_t ruc = (command >> 4) & 0x7;
 
     trace_i82596_scb_command(cuc, ruc);
 
-    set_uint16(s->scb + 2, 0);
+    set_uint16(s, s->scb + 2, 0);
     s->scb_status &= ~(command & SCB_ACK_MASK);
 
     if (command & SCB_STATUS_RNR) {
@@ -1985,6 +2020,7 @@ static void examine_scb(I82596State *s)
             s->rx_take_el = false;
             s->rfd_p = first_usable_rfd;
             i82596_update_rx_state(s, RX_READY);
+            i82596_hold_rfd(s, first_usable_rfd);
 
             if (s->queue_count > 0) {
                 trace_i82596_flush_queue(s->queue_count);
@@ -2040,14 +2076,14 @@ static void signal_ca(I82596State *s)
 {
     if (s->scp) {
         /* CA after reset -> initialize with new SCP */
-        s->sysbus = get_byte(s->scp + 3);
+        s->sysbus = get_uint32(s, s->scp) >> 16;
         s->mode = (s->sysbus >> 1) & 0x03;  /* Extract mode bits (m0, m1) */
-        s->iscp = get_uint32(s->scp + 8);
+        s->iscp = get_uint32(s, s->scp + 8);
 
-        s->scb = get_uint32(s->iscp + 4);
+        s->scb = get_uint32(s, s->iscp + 4);
 
         s->scb_base = (s->mode == I82596_MODE_LINEAR) ? 0 :
-                      get_uint32(s->iscp + 8);
+                      get_uint32(s, s->iscp + 8);
         s->scb = i82596_translate_address(s, s->scb, false);
         trace_i82596_ca_init(s->scb, s->mode, s->scb_base);
 
@@ -2058,10 +2094,10 @@ static void signal_ca(I82596State *s)
          * - Clear SCB command word
          * - Signal interrupt
          */
-        set_byte(s->iscp + 1, 0);
+        set_uint16(s, s->iscp, get_uint16(s, s->iscp) & 0xff00);
         s->scb_status |= SCB_STATUS_CX | SCB_STATUS_CNA;
         update_scb_status(s);
-        set_uint16(s->scb + 2, 0);
+        set_uint16(s, s->scb + 2, 0);
         s->scp = 0;
         qemu_set_irq(s->irq, 1);
         return;
@@ -2084,6 +2120,9 @@ static void signal_ca(I82596State *s)
     if (s->send_irq) {
         s->send_irq = 0;
         qemu_set_irq(s->irq, 1);
+    } else if (!(s->scb_status & SCB_ACK_MASK)) {
+        /* The driver acknowledged every interrupt status bit: INT goes low */
+        qemu_set_irq(s->irq, 0);
     }
 }
 
@@ -2093,8 +2132,8 @@ static void i82596_self_test(I82596State *s, uint32_t val)
      * The documentation for the self test is a bit unclear,
      * we are currently doing this and it seems to work.
      */
-    set_uint32(val, 0xFFC00000);
-    set_uint32(val + 4, 0);
+    set_uint32(s, val, 0xFFC00000);
+    set_uint32(s, val + 4, 0);
 
     s->scb_status &= ~SCB_STATUS_CNA;
     s->scb_status |= SCB_STATUS_CNA;
@@ -2166,10 +2205,75 @@ void i82596_poll(NetClientState *nc, bool enable)
     qemu_set_irq(s->irq, 0);
 }
 
-const VMStateDescription vmstate_i82596 = {
-    .name = "i82596",
+/*
+ * Version 1 had no RFD pointer: the RU kept it in the RFA field of the SCB,
+ * where the snapshot still has it.
+ */
+static int i82596_init_state_post_load(void *opaque, int version_id)
+{
+    I82596State *s = opaque;
+
+    if (version_id < 2 && s->scb) {
+        s->rfd_p = i82596_translate_address(s, get_addr(s, s->scb + 8),
+                                            false);
+    }
+    return 0;
+}
+
+/*
+ * State that the first version of this description left out.  Without SCP
+ * the next channel attention after a load sees the reset default, runs the
+ * chip initialisation on garbage and loses the SCB address.  A subsection
+ * keeps older snapshots loadable.  Version 1 saved the RBD pointer as a
+ * 64-bit next_rbd; rbd_p is its low half, after four bytes that were zero.
+ */
+static const VMStateDescription vmstate_i82596_init_state = {
+    .name = "i82596/init_state",
     .version_id = 2,
     .minimum_version_id = 1,
+    .post_load = i82596_init_state_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64(scp, I82596State),
+        VMSTATE_UNUSED(4),
+        VMSTATE_UINT32(rbd_p, I82596State),
+        VMSTATE_UINT32_V(rfd_p, I82596State, 2),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static int i82596_post_load(void *opaque, int version_id)
+{
+    I82596State *s = opaque;
+
+    /* The packets that were queued for a not yet ready RU are not saved */
+    s->queue_head = 0;
+    s->queue_tail = 0;
+    s->queue_count = 0;
+    s->flushing_queue = false;
+
+    /*
+     * Nor is a frame hold.  A start time left from before the load can lie
+     * ahead of the restored clock and keep the 20 ms timeout from firing.
+     */
+    s->rx_hold_start = 0;
+    s->rx_take_el = false;
+
+    if (s->nic) {
+        qemu_flush_queued_packets(qemu_get_queue(s->nic));
+    }
+    return 0;
+}
+
+/*
+ * This stays at version 1: lasi_82596 embeds it with VMSTATE_STRUCT, which
+ * loads it with its current version, so a field added here would break the
+ * snapshots already saved.  New state goes into the subsection.
+ */
+const VMStateDescription vmstate_i82596 = {
+    .name = "i82596",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = i82596_post_load,
     .fields = (VMStateField[]) {
         VMSTATE_UINT8(mode, I82596State),
         VMSTATE_UINT16(t_on, I82596State),
@@ -2208,8 +2312,6 @@ const VMStateDescription vmstate_i82596 = {
         VMSTATE_UINT32(total_good_frames, I82596State),
         VMSTATE_BUFFER(rx_buffer, I82596State),
         VMSTATE_UINT16(tx_frame_len, I82596State),
-        VMSTATE_UINT32_V(rbd_p, I82596State, 2),
-        VMSTATE_UINT32_V(rfd_p, I82596State, 2),
         VMSTATE_UINT16(rx_frame_len, I82596State),
         VMSTATE_UINT64(current_tx_desc, I82596State),
         VMSTATE_UINT64(current_rx_desc, I82596State),
@@ -2220,6 +2322,10 @@ const VMStateDescription vmstate_i82596 = {
         VMSTATE_BOOL(rnr_signaled, I82596State),
         VMSTATE_BOOL(flushing_queue, I82596State),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_i82596_init_state,
+        NULL
     }
 };
 
@@ -2283,6 +2389,9 @@ static void i82596_flush_queue_timer(void *opaque)
 
 void i82596_common_init(DeviceState *dev, I82596State *s, NetClientInfo *info)
 {
+    if (!s->dma_as) {
+        s->dma_as = &address_space_memory;
+    }
     if (s->conf.macaddr.a[0] == 0) {
         qemu_macaddr_default_if_unset(&s->conf.macaddr);
     }

@@ -28,6 +28,8 @@
 #include "qemu/host-utils.h"
 #include "exec/helper-proto.h"
 #include "exec/cputlb.h"
+#include "exec/tb-flush.h"
+#include "exec/translation-block.h"
 #include "exec/target_page.h"
 
 
@@ -207,7 +209,9 @@ uint32_t cpu_mips_get_random(const CPUMIPSState *env)
     static uint32_t seed = 1;
     static uint32_t prev_idx;
     uint32_t idx;
-    uint32_t nb_rand_tlb = env->tlb->nb_tlb - env->CP0_Wired;
+    /* R3000: Random counts down from 63 to 8 */
+    uint32_t wired = env->insn_flags & INSN_R3000 ? 8 : env->CP0_Wired;
+    uint32_t nb_rand_tlb = env->tlb->nb_tlb - wired;
 
     if (nb_rand_tlb == 1) {
         return env->tlb->nb_tlb - 1;
@@ -220,7 +224,7 @@ uint32_t cpu_mips_get_random(const CPUMIPSState *env)
          * from ISO/IEC 9899 standard.
          */
         seed = 1103515245 * seed + 12345;
-        idx = (seed >> 16) % nb_rand_tlb + env->CP0_Wired;
+        idx = (seed >> 16) % nb_rand_tlb + wired;
     } while (idx == prev_idx);
     prev_idx = idx;
     return idx;
@@ -245,9 +249,27 @@ target_ulong HELPER(mfc0_mvpconf1)(CPUMIPSState *env)
     return cpu->mvp->CP0_MVPConf1;
 }
 
+/*
+ * R2000/R3000: Random goes from 63 down to 8, once per cycle. Power-on
+ * tests read it twice a few instructions apart and check the difference.
+ */
+target_ulong HELPER(r3k_mfc0_random)(CPUMIPSState *env, uint32_t insn)
+{
+    return (63 - (env->r3000_random + insn) % 56) << 8;
+}
+
 target_ulong HELPER(mfc0_random)(CPUMIPSState *env)
 {
+    if (env->insn_flags & INSN_R3000) {
+        return cpu_mips_get_random(env) << 8;
+    }
     return (int32_t)cpu_mips_get_random(env);
+}
+
+target_ulong HELPER(mfc0_random_r3000)(CPUMIPSState *env)
+{
+    /* MIPS-I places the random TLB index in bits 13:8. */
+    return (int32_t)((cpu_mips_get_random(env) & 0x3f) << 8);
 }
 
 target_ulong HELPER(mfc0_tcstatus)(CPUMIPSState *env)
@@ -507,12 +529,24 @@ void HELPER(mtc0_index)(CPUMIPSState *env, target_ulong arg1)
 {
     uint32_t index_p = env->CP0_Index & 0x80000000;
     uint32_t tlb_index = arg1 & 0x7fffffff;
+
+    if (env->insn_flags & INSN_R3000) {
+        /* the entry number is in bits 13:8 */
+        env->CP0_Index = index_p | (arg1 & 0x3f00);
+        return;
+    }
     if (tlb_index < env->tlb->nb_tlb) {
         if (env->insn_flags & ISA_MIPS_R6) {
             index_p |= arg1 & 0x80000000;
         }
         env->CP0_Index = index_p | tlb_index;
     }
+}
+
+void HELPER(mtc0_index_r3000)(CPUMIPSState *env, target_ulong arg1)
+{
+    /* MIPS-I Index.P is bit 31 and the index itself lives in bits 13:8. */
+    env->CP0_Index = arg1 & (0x80000000 | 0x3f00);
 }
 
 void HELPER(mtc0_mvpcontrol)(CPUMIPSState *env, target_ulong arg1)
@@ -654,8 +688,25 @@ void HELPER(mtc0_entrylo0)(CPUMIPSState *env, target_ulong arg1)
 {
     /* 1k pages not implemented */
     target_ulong rxi = arg1 & (env->CP0_PageGrain & (3u << CP0PG_XIE));
+
+    if (env->insn_flags & INSN_R3000) {
+        /* PFN 31:12, N, D, V, G 11:8 */
+        env->CP0_EntryLo0 = (uint32_t)arg1 & 0xffffff00;
+        return;
+    }
     env->CP0_EntryLo0 = (arg1 & MTC0_ENTRYLO_MASK(env))
                         | (rxi << (CP0EnLo_XI - 30));
+}
+
+void HELPER(mtc0_entrylo_r3000)(CPUMIPSState *env, target_ulong arg1)
+{
+    /*
+     * MIPS-I EntryLo has its PFN in bits 31:12 and N/D/V/G in bits 11:8.
+     * There is no EntryLo1 or PageMask to interpret.
+     */
+    env->CP0_EntryLo0 = arg1 & 0xffffff00;
+    env->CP0_EntryLo1 = 0;
+    env->CP0_PageMask = 0;
 }
 
 #if defined(TARGET_MIPS64)
@@ -858,7 +909,19 @@ void HELPER(dmtc0_entrylo1)(CPUMIPSState *env, uint64_t arg1)
 
 void HELPER(mtc0_context)(CPUMIPSState *env, target_ulong arg1)
 {
+    if (env->insn_flags & INSN_R3000) {
+        /* PTEBase 31:21, BadVPN 20:2 */
+        env->CP0_Context = (env->CP0_Context & 0x001FFFFF) |
+                           (arg1 & ~(target_ulong)0x001FFFFF);
+        return;
+    }
     env->CP0_Context = (env->CP0_Context & 0x007FFFFF) | (arg1 & ~0x007FFFFF);
+}
+
+void HELPER(mtc0_context_r3000)(CPUMIPSState *env, target_ulong arg1)
+{
+    /* MIPS-I Context only has a writable PTEBase in bits 31:21. */
+    env->CP0_Context = arg1 & 0xffe00000;
 }
 
 void HELPER(mtc0_memorymapid)(CPUMIPSState *env, target_ulong arg1)
@@ -1072,9 +1135,33 @@ void HELPER(mtc0_count)(CPUMIPSState *env, target_ulong arg1)
     cpu_mips_store_count(env, arg1);
 }
 
+void HELPER(mtc0_entryhi_r3000)(CPUMIPSState *env, target_ulong arg1)
+{
+    target_ulong old, val;
+    target_ulong mask = 0xfffff000 | env->CP0_EntryHi_ASID_mask;
+
+    old = env->CP0_EntryHi;
+    val = (arg1 & mask) | (old & ~mask);
+    env->CP0_EntryHi = val;
+    if ((old & env->CP0_EntryHi_ASID_mask) !=
+        (val & env->CP0_EntryHi_ASID_mask)) {
+        tlb_flush(env_cpu(env));
+    }
+}
+
 void HELPER(mtc0_entryhi)(CPUMIPSState *env, target_ulong arg1)
 {
     target_ulong old, val, mask;
+
+    if (env->insn_flags & INSN_R3000) {
+        /* VPN 31:12, ASID 11:6 */
+        old = env->CP0_EntryHi;
+        env->CP0_EntryHi = arg1 & (target_ulong)(int32_t)0xffffffc0;
+        if ((old ^ env->CP0_EntryHi) & 0xfc0) {
+            tlb_flush(env_cpu(env));
+        }
+        return;
+    }
     mask = (TARGET_PAGE_MASK << 1) | env->CP0_EntryHi_ASID_mask;
     if (((env->CP0_Config4 >> CP0C4_IE) & 0x3) >= 2) {
         mask |= 1 << CP0EnHi_EHINV;
@@ -1129,12 +1216,40 @@ void HELPER(mtc0_status)(CPUMIPSState *env, target_ulong arg1)
     cpu_mips_store_status(env, arg1);
     val = env->CP0_Status;
 
+    /*
+     * MIPS-I Status.IsC redirects data accesses into the private shadow range
+     * installed by the R3000 Jazz machine.  The shadow mapping lives in the
+     * same CPUTLB entries that instruction fetches use, so both the TLB and
+     * the translated code have to be discarded when isolate-cache mode is
+     * entered or left.  Otherwise the PROM's cache-zeroing loop leaves stale
+     * KSEG0 translations that make the copied ARC code read as zeros.
+     */
+    if (mips_is_r3000a(env) &&
+        ((old ^ val) & (1 << 16))) {
+        CPUState *cs = env_cpu(env);
+
+        tlb_flush(cs);
+        queue_tb_flush(cs);
+    }
+
+    /*
+     * R4x00 CP0 hazard: the instruction after MTC0 Status completes before
+     * a newly enabled interrupt is taken. The NT 3.1 system call entry relies
+     * on it, reading k0 right after enabling interrupts.
+     */
+    if (!(env->insn_flags & ISA_MIPS_R1)) {
+        CPUState *cs = env_cpu(env);
+        cs->cflags_next_tb = cs->tcg_cflags | CF_NOIRQ | 1;
+        /* make the following TB return to the main loop to recheck irqs */
+        qatomic_set(&cs->neg.icount_decr.u16.high, -1);
+    }
+
     if (qemu_loglevel_mask(CPU_LOG_EXEC)) {
         qemu_log("Status %08x (%08x) => %08x (%08x) Cause %08x",
                 old, old & env->CP0_Cause & CP0Ca_IP_mask,
                 val, val & env->CP0_Cause & CP0Ca_IP_mask,
                 env->CP0_Cause);
-        switch (mips_env_mmu_index(env)) {
+        switch (mips_mmu_index_mode(mips_env_mmu_index(env))) {
         case 3:
             qemu_log(", ERL\n");
             break;
@@ -1409,6 +1524,9 @@ void HELPER(mtc0_taglo)(CPUMIPSState *env, target_ulong arg1)
          * CP0.TagLo bits writable. The actual write to ITC Configuration
          * Tag will take care of the read-only bits.
          */
+        env->CP0_TagLo = arg1;
+    } else if (!(env->insn_flags & ISA_MIPS_R1)) {
+        /* R4x00 TagLo is fully writable; Windows NT uses it as a scratch */
         env->CP0_TagLo = arg1;
     } else {
         env->CP0_TagLo = arg1 & 0xFFFFFCF6;

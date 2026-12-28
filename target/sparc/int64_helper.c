@@ -81,11 +81,38 @@ const char *sparc_exception_name(int excp)
 void cpu_check_irqs(CPUSPARCState *env)
 {
     CPUState *cs;
+    uint32_t softint = qatomic_read(&env->softint);
     uint32_t pil = env->pil_in |
-                  (env->softint & ~(SOFTINT_TIMER | SOFTINT_STIMER));
+                  (softint & ~(SOFTINT_TIMER | SOFTINT_STIMER));
 
     /* We should be holding the BQL before we mess with IRQs */
     g_assert(bql_locked());
+
+    if (env->hv_native) {
+        /* a strand halted by cpu_yield wakes for a pending interrupt even
+         * while interrupts are disabled */
+        if (env_cpu(env)->halted && sparc_hv_irq_pending(env)) {
+            env_cpu(env)->halted = 0;
+            qemu_cpu_kick(env_cpu(env));
+        }
+        /*
+         * cpu_mondo / dev_mondo are pending while their queue is not empty
+         * (gated by PSTATE.IE only, above every interrupt_level_n); whatever
+         * made interrupt_index a mondo before is stale once it is empty.
+         */
+        int mondo = sparc_hv_pending_mondo(env);
+
+        if (mondo) {
+            if (cpu_interrupts_enabled(env)) {
+                env->interrupt_index = mondo;
+                cpu_interrupt(env_cpu(env), CPU_INTERRUPT_HARD);
+                return;
+            }
+        } else if (env->interrupt_index == TT_CPU_MONDO ||
+                   env->interrupt_index == TT_DEV_MONDO) {
+            env->interrupt_index = 0;
+        }
+    }
 
     /* TT_IVEC has a higher priority (16) than TT_EXTINT (31..17) */
     if (env->ivec_status & 0x20) {
@@ -96,7 +123,7 @@ void cpu_check_irqs(CPUSPARCState *env)
      * check if TM or SM in SOFTINT are set
      * setting these also causes interrupt 14
      */
-    if (env->softint & (SOFTINT_TIMER | SOFTINT_STIMER)) {
+    if (softint & (SOFTINT_TIMER | SOFTINT_STIMER)) {
         pil |= 1 << 14;
     }
 
@@ -137,7 +164,7 @@ void cpu_check_irqs(CPUSPARCState *env)
             }
         }
     } else if (cpu_test_interrupt(cs, CPU_INTERRUPT_HARD)) {
-        trace_sparc64_cpu_check_irqs_disabled(pil, env->pil_in, env->softint,
+        trace_sparc64_cpu_check_irqs_disabled(pil, env->pil_in, softint,
                                               env->interrupt_index);
         env->interrupt_index = 0;
         cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
@@ -173,6 +200,10 @@ void sparc_cpu_do_interrupt(CPUState *cs)
         count++;
     }
 #if !defined(CONFIG_USER_ONLY)
+    /* Native sun4v hypervisor: QEMU is the hypervisor, guest-only mode. */
+    if (env->hv_native && sparc_hv_native_do_interrupt(cs)) {
+        return;
+    }
     if (env->tl >= env->maxtl) {
         cpu_abort(cs, "Trap 0x%04x while trap level (%d) >= MAXTL (%d),"
                   " Error state", cs->exception_index, env->tl, env->maxtl);
@@ -267,15 +298,28 @@ trap_state *cpu_tsptr(CPUSPARCState* env)
     return &env->ts[env->tl & MAXTL_MASK];
 }
 
+/*
+ * The tick, stick and hstick timers set their bits in softint from the
+ * main loop, with the BQL held.  The guest's writes to softint must read,
+ * modify and write it under the BQL too: a timer bit set between the read
+ * and the write would be lost, and with it the timer interrupt.
+ */
 static bool do_modify_softint(CPUSPARCState *env, uint32_t value)
 {
+#if !defined(CONFIG_USER_ONLY)
+    /* Once the guest clears a timer's bit, it is no longer latched. */
+    if (!(value & SOFTINT_TIMER)) {
+        env->tick->latched = false;
+    }
+    if (!(value & SOFTINT_STIMER)) {
+        env->stick->latched = false;
+    }
+#endif
     if (env->softint != value) {
         env->softint = value;
 #if !defined(CONFIG_USER_ONLY)
         if (cpu_interrupts_enabled(env)) {
-            bql_lock();
             cpu_check_irqs(env);
-            bql_unlock();
         }
 #endif
         return true;
@@ -285,6 +329,8 @@ static bool do_modify_softint(CPUSPARCState *env, uint32_t value)
 
 void HELPER(set_softint)(CPUSPARCState *env, uint64_t value)
 {
+    BQL_LOCK_GUARD();
+
     if (do_modify_softint(env, env->softint | (uint32_t)value)) {
         trace_int_helper_set_softint(env->softint);
     }
@@ -292,6 +338,8 @@ void HELPER(set_softint)(CPUSPARCState *env, uint64_t value)
 
 void HELPER(clear_softint)(CPUSPARCState *env, uint64_t value)
 {
+    BQL_LOCK_GUARD();
+
     if (do_modify_softint(env, env->softint & (uint32_t)~value)) {
         trace_int_helper_clear_softint(env->softint);
     }
@@ -299,6 +347,8 @@ void HELPER(clear_softint)(CPUSPARCState *env, uint64_t value)
 
 void HELPER(write_softint)(CPUSPARCState *env, uint64_t value)
 {
+    BQL_LOCK_GUARD();
+
     if (do_modify_softint(env, (uint32_t)value)) {
         trace_int_helper_write_softint(env->softint);
     }

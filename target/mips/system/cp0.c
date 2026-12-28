@@ -19,6 +19,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/main-loop.h"
 #include "cpu.h"
 #include "internal.h"
 #include "exec/cputlb.h"
@@ -78,9 +79,19 @@ void cpu_mips_store_status(CPUMIPSState *env, target_ulong val)
     }
 
     env->CP0_Status = (old & ~mask) | (val & mask);
+    if ((env->insn_flags & INSN_R3000) &&
+        (old & ~env->CP0_Status & (1 << R3000St_IsC))) {
+        r3000_cache_unisolate(env_archcpu(env));
+    }
 #if defined(TARGET_MIPS64)
-    if ((env->CP0_Status ^ old) & (old & (7 << CP0St_UX))) {
-        /* Access to at least one of the 64-bit segments has been disabled */
+    if ((env->CP0_Status ^ old) & (old & (7 << CP0St_UX)) &&
+        env->tlb_has_xaddr) {
+        /*
+         * Access to at least one of the 64-bit segments has been disabled.
+         * Skip the flush if no such address was mapped: 32-bit kernels like
+         * Windows NT toggle KX all the time.
+         */
+        env->tlb_has_xaddr = false;
         tlb_flush(env_cpu(env));
     }
 #endif
@@ -94,8 +105,12 @@ void cpu_mips_store_status(CPUMIPSState *env, target_ulong val)
 void cpu_mips_store_cause(CPUMIPSState *env, target_ulong val)
 {
     uint32_t mask = 0x00C00300;
-    uint32_t old = env->CP0_Cause;
+    uint32_t old;
     int i;
+
+    /* Interrupt lines set Cause.IP from other threads, under the BQL */
+    BQL_LOCK_GUARD();
+    old = env->CP0_Cause;
 
     if (env->insn_flags & ISA_MIPS_R2) {
         mask |= 1 << CP0Ca_DC;

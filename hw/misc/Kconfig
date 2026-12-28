@@ -67,6 +67,12 @@ config MAX78000_TRNG
 config MOS6522
     bool
 
+config VIA6522
+    bool
+
+config M6502
+    bool
+
 config MACIO
     bool
     select CUDA
@@ -302,4 +308,7 @@ config SOPHGO_CV1800B_CLK
 source macio/Kconfig
 
 config QCOM_QDSP6SS_CLK
+    bool
+
+config SEQUENT_SLIC
     bool

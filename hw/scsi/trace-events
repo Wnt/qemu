@@ -1,5 +1,13 @@
 # See docs/devel/tracing.rst for syntax documentation.
 
+# isp12160.c
+isp12160_mailbox(void *dev, uint16_t mb0, uint16_t mb1, uint16_t mb2, uint16_t mb3, uint16_t mb4, uint16_t mb5, uint16_t mb6, uint16_t mb7, uint16_t status) "dev %p command 0x%04x words [%04x %04x %04x %04x %04x %04x %04x] status 0x%04x"
+isp12160_queue_index(void *dev, unsigned int queue, uint16_t value, bool accepted, uint16_t producer, uint16_t consumer) "dev %p queue %u value %u accepted %d producer %u consumer %u"
+isp12160_iocb_request(void *dev, uint16_t consumer, uint16_t producer, uint8_t type, uint8_t count, uint32_t handle) "dev %p consumer %u producer %u type 0x%02x count %u handle 0x%08x"
+isp12160_iocb_command(void *dev, uint32_t handle, uint8_t channel, uint8_t target, uint8_t lun, uint8_t opcode, uint16_t control, uint16_t segments, uint64_t transfer) "dev %p handle 0x%08x channel %u target %u lun %u opcode 0x%02x control 0x%04x segments %u transfer %" PRIu64
+isp12160_iocb_rejected(void *dev, uint32_t handle, const char *reason) "dev %p handle 0x%08x reason %s"
+isp12160_iocb_status(void *dev, uint32_t handle, uint16_t completion, uint16_t state, uint32_t residual) "dev %p handle 0x%08x completion 0x%04x state 0x%04x residual %u"
+
 # scsi-bus.c
 scsi_req_alloc(int target, int lun, int tag) "target %d lun %d tag %d"
 scsi_req_cancel(int target, int lun, int tag) "target %d lun %d tag %d"
@@ -31,7 +39,12 @@ mptsas_mmio_unhandled_read(void *dev, uint32_t addr) "dev %p addr 0x%08x"
 mptsas_mmio_unhandled_write(void *dev, uint32_t addr, uint32_t val) "dev %p addr 0x%08x value 0x%x"
 mptsas_mmio_write(void *dev, uint32_t addr, uint32_t val) "dev %p addr 0x%08x value 0x%x"
 mptsas_process_message(void *dev, int msg, uint32_t ctx) "dev %p cmd %d context 0x%08x"
-mptsas_process_scsi_io_request(void *dev, int bus, int target, int lun, uint64_t len) "dev %p dev %d:%d:%d length %"PRIu64""
+mptsas_process_fw_upload(void *dev, uint8_t type, uint32_t offset, uint32_t length, uint64_t address, uint16_t status) "dev %p image %u offset 0x%x length 0x%x address 0x%" PRIx64 " status 0x%04x"
+mptsas_process_toolbox(void *dev, uint8_t tool, uint32_t flags, uint16_t status) "dev %p tool %u flags 0x%x status 0x%04x"
+mptsas_process_sas_control(void *dev, uint8_t operation, uint16_t status) "dev %p operation 0x%02x status 0x%04x"
+mptsas_process_fw_download(void *dev, uint8_t type, uint32_t length, uint64_t address, uint16_t status) "dev %p image %u length 0x%x address 0x%" PRIx64 " status 0x%04x"
+mptsas_process_scsi_io_request(void *dev, int bus, int target, int lun, uint64_t len, uint8_t opcode, uint32_t control, uint64_t lun_address) "dev %p dev %d:%d:%d length %"PRIu64" opcode 0x%02x control 0x%x lun_address 0x%016"PRIx64
+mptsas_scsi_request_error(void *dev, uint32_t ctx, uint16_t status) "dev %p context 0x%08x status 0x%04x"
 mptsas_reset(void *dev) "dev %p "
 mptsas_scsi_overflow(void *dev, uint32_t ctx, uint64_t req, uint64_t found) "dev %p context 0x%08x: %"PRIu64"/%"PRIu64""
 mptsas_sgl_overflow(void *dev, uint32_t ctx, uint64_t req, uint64_t found) "dev %p context 0x%08x: %"PRIu64"/%"PRIu64""
@@ -41,6 +54,8 @@ mptsas_unhandled_doorbell_cmd(void *dev, int cmd) "dev %p value 0x%08x"
 # mptconfig.c
 mptsas_config_sas_device(void *dev, int address, int port, int phy_handle, int dev_handle, int page) "dev %p address %d (port %d, handles: phy %d dev %d) page %d"
 mptsas_config_sas_phy(void *dev, int address, int port, int phy_handle, int dev_handle, int page) "dev %p address %d (port %d, handles: phy %d dev %d) page %d"
+mptsas_config_request(void *dev, uint32_t ctx, uint8_t action, uint8_t type, uint8_t number, uint32_t address, uint32_t flags_length, uint64_t buffer) "dev %p context 0x%08x action 0x%02x type 0x%02x number %u address 0x%08x sge 0x%08x buffer 0x%" PRIx64
+mptsas_config_reply(void *dev, uint32_t ctx, uint16_t status, uint8_t type, uint8_t number, uint8_t length, uint16_t ext_length, uint8_t ext_type) "dev %p context 0x%08x status 0x%04x type 0x%02x number %u length %u ext_length %u ext_type 0x%02x"
 
 # megasas.c
 megasas_init_firmware(uint64_t pa) "pa 0x%" PRIx64 " "
@@ -160,6 +175,7 @@ esp_error_fifo_overrun(void) "FIFO overrun"
 esp_error_unhandled_command(uint32_t val) "unhandled command (0x%2.2x)"
 esp_error_invalid_write(uint32_t val, uint32_t addr) "invalid write of 0x%02x at [0x%x]"
 esp_raise_irq(void) "Raise IRQ"
+esp_raise_irq_delayed(int64_t ns) "Raise IRQ in %" PRId64 " ns"
 esp_lower_irq(void) "Lower IRQ"
 esp_raise_drq(void) "Raise DREQ"
 esp_lower_drq(void) "Lower DREQ"
@@ -170,6 +186,7 @@ esp_pdma_write(int size) "pDMA write %u bytes"
 esp_get_cmd(uint32_t dmalen, int target) "len %d target %d"
 esp_do_command_phase(uint8_t busid) "busid 0x%x"
 esp_do_identify(uint8_t byte) "0x%x"
+esp_cdb_lun(uint8_t lun) "no IDENTIFY, LUN %d from the CDB"
 esp_handle_satn_stop(uint32_t cmdlen) "cmdlen %d"
 esp_write_response(uint32_t status) "Transfer status (status=%d)"
 esp_do_dma(uint32_t cmdlen, uint32_t len) "command len %d + %d"
@@ -199,6 +216,7 @@ esp_mem_writeb_cmd_dissel(uint32_t val) "Disable selection (0x%2.2x)"
 esp_mem_writeb_cmd_ti(uint32_t val) "Transfer Information (0x%2.2x)"
 esp_set_phase(const char *phase) "setting bus phase to %s"
 esp_invalid_cmd(uint8_t cmd, uint8_t asc_mode) "command 0x%x asc_mode 0x%x"
+esp_target_test_send_data(uint32_t tc, uint32_t len) "target test Send Data: transfer count %u, %u bytes by DMA"
 
 # esp-pci.c
 esp_pci_error_invalid_dma_direction(void) "invalid DMA transfer direction"
@@ -215,6 +233,7 @@ esp_pci_sbac_read(uint32_t reg) "sbac: 0x%8.8x"
 esp_pci_sbac_write(uint32_t reg, uint32_t val) "sbac: 0x%8.8x -> 0x%8.8x"
 
 # spapr_vscsi.c
+spapr_vscsi_direct_data(uint32_t tag, uint32_t offset, uint64_t addr, uint32_t len, uint32_t head) "tag=%u offset=0x%x addr=0x%"PRIx64" len=0x%x head=0x%08x"
 spapr_vscsi_send_rsp(uint8_t status, int32_t res_in, int32_t res_out) "status: 0x%x, res_in: %"PRId32", res_out: %"PRId32
 spapr_vscsi_fetch_desc_no_data(void) "no data descriptor"
 spapr_vscsi_fetch_desc_direct(void) "direct segment"
@@ -253,6 +272,7 @@ lsi_bad_phase_interrupt(void) "Phase mismatch interrupt"
 lsi_bad_selection(uint32_t id) "Selected absent target %"PRIu32
 lsi_do_dma_unavailable(void) "DMA no data available"
 lsi_do_dma(uint64_t addr, int len) "DMA addr=0x%"PRIx64" len=%d"
+lsi_do_dma_out_data(uint64_t addr, int len, uint32_t w0, uint32_t w1) "DMA out addr=0x%"PRIx64" len=%d data 0x%08x 0x%08x"
 lsi_queue_command(uint32_t tag) "Queueing tag=0x%"PRIx32
 lsi_add_msg_byte_error(void) "MSG IN data too long"
 lsi_add_msg_byte(uint8_t data) "MSG IN 0x%02x"
@@ -274,13 +294,14 @@ lsi_do_msgout_simplequeue(uint8_t select_tag) "SIMPLE queue tag=0x%x"
 lsi_do_msgout_abort(uint32_t tag) "MSG: ABORT TAG tag=0x%"PRIx32
 lsi_do_msgout_clearqueue(uint32_t tag) "MSG: CLEAR QUEUE tag=0x%"PRIx32
 lsi_do_msgout_busdevicereset(uint32_t tag) "MSG: BUS DEVICE RESET tag=0x%"PRIx32
-lsi_do_msgout_select(int id) "Select LUN %d"
+lsi_do_msgout_select(int id, int discpriv) "Select LUN %d discpriv=%d"
 lsi_memcpy(uint32_t dest, uint32_t src, int count) "memcpy dest 0x%"PRIx32" src 0x%"PRIx32" count %d"
 lsi_wait_reselect(void) "Wait Reselect"
 lsi_execute_script(uint32_t dsp, uint32_t insn, uint32_t addr) "SCRIPTS dsp=0x%"PRIx32" opcode 0x%"PRIx32" arg 0x%"PRIx32
 lsi_execute_script_blockmove_delayed(void) "Delayed select timeout"
 lsi_execute_script_blockmove_badphase(const char *phase, const char *expected) "Wrong phase got %s expected %s"
 lsi_execute_script_io_alreadyreselected(void) "Already reselected, jumping to alternative address"
+lsi_execute_script_io_selectcontinue(int id) "Select target %d while connected by our own selection, going on"
 lsi_execute_script_io_selected(uint8_t id, const char *atn) "Selected target %d%s"
 lsi_execute_script_io_disconnect(void) "Wait Disconnect"
 lsi_execute_script_io_set(const char *atn, const char *ack, const char *tm, const char *cc) "Set%s%s%s%s"
@@ -366,6 +387,7 @@ virtio_scsi_an_resp(int lun, int response) "virtio_scsi_an_resp lun=%u response=
 virtio_scsi_event(int lun, int event, int reason) "virtio_scsi_event lun=%u event=%d reason=%d"
 
 # scsi-disk.c
+scsi_disk_rw_error(uint32_t tag, uint64_t sector, int ret, bool is_read) "tag=%u sector=%"PRIu64" ret=%d read=%d"
 scsi_disk_check_condition(uint32_t tag, uint8_t key, uint8_t asc, uint8_t ascq) "Command complete tag=0x%x sense=%d/%d/%d"
 scsi_disk_read_complete(uint32_t tag, size_t size) "Data ready tag=0x%x len=%zd"
 scsi_disk_read_data_count(uint32_t sector_count) "Read sector_count=%d"
@@ -396,6 +418,7 @@ scsi_disk_dma_command_WRITE(const char *cmd, uint64_t lba, int len) "Write %s(se
 scsi_disk_new_request(uint32_t lun, uint32_t tag, const char *line) "Command: lun=%d tag=0x%x data=%s"
 scsi_disk_aio_sgio_command(uint32_t tag, uint8_t cmd, uint64_t lba, int len, uint32_t timeout) "disk aio sgio: tag=0x%x cmd=0x%x (sector %" PRId64 ", count %d) timeout=%u"
 scsi_disk_mode_select_page_truncated(int page, int len, int page_len) "page %d expected length %d but received length %d"
+scsi_disk_mode_select_page(int page, int len) "page 0x%02x length %d"
 scsi_disk_mode_select_set_blocksize(int blocksize) "set block size to %d"
 
 # scsi-generic.c
@@ -413,3 +436,40 @@ scsi_generic_ioctl_sgio_command(uint8_t cmd, uint32_t timeout) "generic ioctl sg
 scsi_generic_ioctl_sgio_done(uint8_t cmd, int ret, uint8_t status, uint8_t host_status) "generic ioctl sgio: cmd=0x%x ret=%d status=0x%x host_status=0x%x"
 scsi_generic_persistent_reserve_out_reply(uint8_t service_action, uint8_t resv_type, uint64_t old_key, uint64_t new_key) "persistent reserve out reply service_action=%u resv_type=%u old_key=0x%" PRIx64 " new_key=0x%" PRIx64
 scsi_generic_pr_state_preempt(uint64_t key, uint8_t resv_type) "key=0x%" PRIx64 " resv_type=%u"
+
+# scsi-md.c
+scsi_md_command(uint32_t id, const char *cdb) "id %u cdb %s"
+scsi_md_check(uint8_t op, uint8_t key, uint8_t asc, uint8_t ascq) "opcode 0x%02x sense %x/%02x/%02x"
+scsi_md_utoc(const char *what, const char *path) "U-TOC %s %s"
+scsi_md_media(bool load) "medium %d"
+scsi_md_tray(bool open) "tray open %d"
+
+# aha154x.c
+aha154x_ioport_read(uint32_t port, uint32_t val) "port %u = 0x%02x"
+aha154x_ioport_write(uint32_t port, uint32_t val) "port %u <- 0x%02x"
+aha154x_cmd(uint8_t cmd, uint8_t p0, uint8_t p1, uint8_t p2, uint8_t p3) "command 0x%02x params %02x %02x %02x %02x"
+aha154x_reset(bool hard) "hard %d"
+aha154x_irq(uint8_t intr, uint8_t pending, bool line) "intr 0x%02x pending 0x%02x line %d"
+aha154x_mbinit(uint32_t count, uint32_t addr) "%u mailboxes at 0x%06x"
+aha154x_ccb(uint32_t ccb, uint8_t op, int id, int lun, int dir, uint8_t cdb0, uint32_t len, uint32_t ptr) "ccb 0x%06x op 0x%02x target %d lun %d dir %d cdb 0x%02x len %u data 0x%06x"
+aha154x_mbi(uint32_t pos, uint32_t ccb, uint8_t code) "mbi %u ccb 0x%06x code %u"
+aha154x_mbi_wait(uint32_t ccb, uint8_t code, uint32_t waiting) "ccb 0x%06x code %u waits for IRST, %u waiting"
+aha154x_complete(uint32_t ccb, int status, size_t resid) "ccb 0x%06x status 0x%x residual %zu"
+aha154x_bios_cmd(uint8_t op, int id, uint32_t lba, uint32_t count, uint32_t addr) "op 0x%02x target %d lba %u count %u buffer 0x%06x"
+aha154x_bios_done(uint8_t code) "code 0x%02x"
+
+# wd33c93.c
+wd33c93_command(uint8_t cmd) "command 0x%02x"
+wd33c93_irq(uint8_t status, uint8_t phase) "interrupt, status 0x%02x command phase 0x%02x"
+wd33c93_phase(int target, int phase) "target %d phase %d"
+wd33c93_cdb(int target, int lun, uint8_t op, int len) "target %d lun %d command 0x%02x (%d bytes)"
+wd33c93_msgout(uint8_t msg) "message out 0x%02x"
+wd33c93_dma(int in, int len) "dma %d %d bytes"
+wd33c93_read(uint8_t reg, uint8_t val) "read reg 0x%02x = 0x%02x"
+wd33c93_write(uint8_t reg, uint8_t val) "write reg 0x%02x = 0x%02x"
+wd33c93_cdb10(uint8_t op, uint32_t lba, uint32_t len) "  op 0x%02x lba %u len %u"
+
+# scsi-tape.c
+scsi_tape_command(uint8_t op, uint8_t flags, uint32_t count, uint64_t pos, uint32_t block) "op 0x%02x flags 0x%02x count %u, at %" PRIu64 " block %u"
+scsi_tape_blocksize(int size) "%d"
+scsi_tape_unknown(uint8_t op) "op 0x%02x"

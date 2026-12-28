@@ -13,6 +13,11 @@ config AC97
     default y if PCI_DEVICES
     depends on PCI
 
+config CS4281
+    bool
+    default y if PCI_DEVICES
+    depends on PCI
+
 config ADLIB
     bool
     default y
@@ -44,6 +49,9 @@ config PL041
 config CS4231
     bool
 
+config SUN_DBRI
+    bool
+
 config ASC
     bool
 
@@ -51,3 +59,6 @@ config VIRTIO_SND
     bool
     default y
     depends on VIRTIO
+
+config SGI_HAL2
+    bool

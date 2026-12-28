@@ -6,6 +6,11 @@ config FDC_ISA
     depends on ISA_BUS
     select FDC
 
+config XT_HDC
+    bool
+    default y
+    depends on ISA_BUS
+
 config FDC_SYSBUS
     bool
     select FDC
@@ -31,4 +36,16 @@ config VHOST_USER_BLK
     depends on VIRTIO && VHOST_USER && LINUX
 
 config SWIM
+    bool
+
+config WD1772
+    bool
+
+config UPD72065
+    bool
+
+config HD63463
+    bool
+
+config SUN4V_VDISK
     bool

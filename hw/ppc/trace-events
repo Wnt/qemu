@@ -1,5 +1,13 @@
 # See docs/devel/tracing.rst for syntax documentation.
 
+# ppc4xx_emac.c
+ppc4xx_emac_read(uint64_t addr, uint32_t val) "0x%02"PRIx64" -> 0x%08x"
+ppc4xx_emac_write(uint64_t addr, uint64_t val) "0x%02"PRIx64" <- 0x%08"PRIx64
+ppc4xx_emac_mdio_read(int phy, int reg, uint32_t val) "phy %d reg %d -> 0x%04x"
+ppc4xx_emac_mdio_write(int phy, int reg, uint32_t val) "phy %d reg %d <- 0x%04x"
+ppc4xx_emac_tx(uint32_t chan, size_t len) "channel %u frame %zu bytes"
+ppc4xx_emac_rx(uint32_t chan, size_t len) "channel %u frame %zu bytes"
+
 # spapr_pci.c
 spapr_pci_msi(const char *msg, uint32_t ca) "%s (cfg=0x%x)"
 spapr_pci_msi_setup(const char *name, unsigned vector, uint64_t addr) "dev\"%s\" vector %u, addr=0x%"PRIx64
@@ -10,6 +18,7 @@ spapr_pci_lsi_set(const char *busname, int pin, uint32_t irq) "%s PIN%d IRQ %u"
 spapr_pci_msi_retry(unsigned config_addr, unsigned req_num, unsigned max_irqs) "Guest device at 0x%x asked %u, have only %u"
 
 # spapr_hcall.c
+spapr_hcall(uint64_t opcode, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t ret, uint64_t r4, uint64_t r5) "op=0x%"PRIx64" args=0x%"PRIx64" 0x%"PRIx64" 0x%"PRIx64" 0x%"PRIx64" ret=%"PRId64" out=0x%"PRIx64" 0x%"PRIx64
 spapr_cas_continue(unsigned long n) "Copy changes to the guest: %ld bytes"
 spapr_cas_pvr(uint32_t cur_pvr, bool explicit_match, uint32_t new_pvr) "current=0x%x, explicit_match=%u, new=0x%x"
 spapr_h_resize_hpt_prepare(uint64_t flags, uint64_t shift) "flags=0x%"PRIx64", shift=%"PRIu64
@@ -61,6 +70,10 @@ spapr_drc_unrealize(uint32_t index) "drc: 0x%"PRIx32
 # spapr_ovec.c
 spapr_ovec_parse_vector(int vector, int byte, uint16_t vec_len, uint8_t entry) "read guest vector %2d, byte %3d / %3d: 0x%.2x"
 spapr_ovec_populate_dt(int byte, uint16_t vec_len, uint8_t entry) "encoding guest vector byte %3d / %3d: 0x%.2x"
+
+# spapr_panel.c
+spapr_panel_checkpoint(const char *code) "firmware checkpoint %s"
+spapr_panel_display_character(uint8_t c) "0x%02x"
 
 # spapr_drc.c
 spapr_rtas_get_sensor_state_not_supported(uint32_t index, uint32_t type) "sensor index: 0x%"PRIx32", type: %"PRIu32
@@ -147,6 +160,10 @@ ppc_dcr_write(uint32_t addr, uint32_t val) "DRCN[0x%x] <- 0x%x"
 prep_systemio_read(uint32_t addr, uint32_t val) "read addr=0x%x val=0x%x"
 prep_systemio_write(uint32_t addr, uint32_t val) "write addr=0x%x val=0x%x"
 
+# prep_panel.c
+prep_panel_code(uint32_t code, unsigned size) "code 0x%08x size %u"
+prep_panel_residual(uint64_t addr, uint32_t n) "residual data at 0x%" PRIx64 ": LED display added as device %u"
+
 # rs6000_mc.c
 rs6000mc_id_read(uint32_t addr, uint32_t val) "read addr=0x%x val=0x%x"
 rs6000mc_presence_read(uint32_t addr, uint32_t val) "read addr=0x%x val=0x%x"
@@ -176,3 +193,58 @@ ppc4xx_sdram_enable(const char *trace) "%s SDRAM controller"
 ppc4xx_sdram_unmap(uint64_t addr, uint64_t size) "Unmap RAM area 0x%" PRIx64 " size 0x%" PRIx64
 ppc4xx_sdram_map(uint64_t addr, uint64_t size) "Map RAM area 0x%" PRIx64 " size 0x%" PRIx64
 ppc4xx_sdram_init(uint64_t base, uint64_t size, uint32_t bcr) "Init RAM area 0x%" PRIx64 " size 0x%" PRIx64 " bcr 0x%x"
+
+# rs6k_sio.c
+rs6k_sio_dma_read(uint64_t addr, uint64_t val) "0x%" PRIx64 " -> 0x%02" PRIx64
+rs6k_sio_dma_write(uint64_t addr, uint64_t val) "0x%" PRIx64 " = 0x%02" PRIx64
+
+# rs6k_iocc.c
+rs6k_iocc_reg_read(uint32_t addr, uint32_t val) "0x%05x -> 0x%08x"
+rs6k_iocc_reg_write(uint32_t addr, uint64_t val) "0x%05x = 0x%08" PRIx64
+rs6k_iocc_pos_read(int slot, int reg, uint8_t val) "slot %d reg %d -> 0x%02x"
+rs6k_iocc_pos_write(int slot, int reg, uint64_t val) "slot %d reg %d = 0x%02" PRIx64
+rs6k_iocc_dma(int arb, uint32_t addr, uint64_t pa, int to_device) "arb %d addr 0x%08x pa 0x%" PRIx64 " to_device %d"
+
+# rs6k.c
+rs6k_ds(uint32_t sr, uint64_t ea, uint32_t lr) "sr 0x%08x ea 0x%08" PRIx64 " lr 0x%08x"
+rs6k_sysreg_read(uint64_t addr, unsigned size, uint64_t val, uint32_t lr) "0x%08" PRIx64 " size %u -> 0x%" PRIx64 " lr 0x%08x"
+rs6k_sysreg_write(uint64_t addr, unsigned size, uint64_t val, uint32_t lr) "0x%08" PRIx64 " size %u = 0x%" PRIx64 " lr 0x%08x"
+rs6k_icp_read(uint64_t addr, unsigned size, uint64_t val) "0x%" PRIx64 " size %u -> 0x%" PRIx64
+rs6k_icp_write(uint64_t addr, unsigned size, uint64_t val) "0x%" PRIx64 " size %u = 0x%" PRIx64
+rs6k_sec_read(uint64_t addr, uint32_t val) "0x%02" PRIx64 " -> 0x%08x"
+rs6k_sec_write(uint64_t addr, uint64_t val) "0x%02" PRIx64 " = 0x%08" PRIx64
+rs6k_buc_read(int buc, uint64_t addr, uint64_t val) "buc %d 0x%05" PRIx64 " -> 0x%" PRIx64
+rs6k_buc_write(int buc, uint64_t addr, uint64_t val) "buc %d 0x%05" PRIx64 " = 0x%" PRIx64
+
+# rs6k_gxt.c
+rs6k_gxt_cfg_read(uint64_t addr, uint32_t val) "0x%04" PRIx64 " -> 0x%08x"
+rs6k_gxt_cfg_write(uint64_t addr, uint32_t val) "0x%04" PRIx64 " = 0x%08x"
+rs6k_gxt_read(uint64_t addr, unsigned size, uint64_t val) "0x%07" PRIx64 " size %u -> 0x%" PRIx64
+rs6k_gxt_write(uint64_t addr, unsigned size, uint64_t val) "0x%07" PRIx64 " size %u = 0x%" PRIx64
+rs6k_gxt_dac_write(uint32_t index, uint8_t val) "index 0x%03x = 0x%02x"
+rs6k_gxt_fifo(uint32_t val) "0x%08x"
+rs6k_gxt_mem_read(uint64_t addr, unsigned size) "0x%07" PRIx64 " size %u"
+rs6k_gxt_mem_write(uint64_t addr, unsigned size, uint64_t val) "0x%07" PRIx64 " size %u = 0x%" PRIx64
+
+# rs6k_kbd.c
+rs6k_kbd_read(uint64_t addr, uint64_t val) "+0x%" PRIx64 " -> 0x%02" PRIx64
+rs6k_kbd_write(uint64_t addr, unsigned size, uint64_t val) "+0x%" PRIx64 " size %u = 0x%04" PRIx64
+
+# rs6k_mse.c
+rs6k_mse_read(uint64_t addr, unsigned size, uint64_t val) "+0x%" PRIx64 " size %u -> 0x%08" PRIx64
+rs6k_mse_write(uint64_t addr, unsigned size, uint64_t val) "+0x%" PRIx64 " size %u = 0x%04" PRIx64
+
+# rs6k_panel.c
+rs6k_led(uint32_t code) "LED 0x%03x"
+rs6k_key(const char *pos) "key %s"
+
+# bebox_glue.c
+bebox_glue_read(int cpu, uint64_t addr, uint32_t val) "cpu%d 0x%03" PRIx64 " -> 0x%08x"
+bebox_glue_write(int cpu, uint64_t addr, uint64_t val) "cpu%d 0x%03" PRIx64 " <- 0x%08" PRIx64
+bebox_glue_disk_led(int on) "disk LED %d"
+bebox_io_read(uint32_t port, uint64_t val) "port 0x%03x -> 0x%" PRIx64
+bebox_io_write(uint32_t port, uint64_t val) "port 0x%03x <- 0x%" PRIx64
+bebox_io_led(unsigned left, unsigned right) "front panel LEDs left %u right %u"
+
+# bebox.c
+bebox_cpu1_reset(int hreset, int sreset) "CPU1 HRESET %d SRESET %d"

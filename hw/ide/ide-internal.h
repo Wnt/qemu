@@ -5,6 +5,8 @@
  * QEMU IDE Emulation -- internal header file
  * only files in hw/ide/ are supposed to include this file.
  * non-internal declarations are in hw/include/ide-*.h
+ *
+ * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  */
 
 #include "hw/ide/ide-bus.h"
@@ -329,6 +331,12 @@ typedef struct IDEBufferedRequest {
     BlockCompletionFunc *original_cb;
     void *original_opaque;
     bool orphaned;
+    /* raw CD sectors (ide_buffered_read_cd_raw), else a readv */
+    int cd_sectors;
+    uint8_t *cd_raw;
+    uint8_t *cd_sub;
+    uint8_t *cd_raw_dst;
+    uint8_t *cd_sub_dst;
 } IDEBufferedRequest;
 
 /* These are used for the error_status field of IDEBus */
@@ -439,6 +447,9 @@ void ide_set_inactive(IDEState *s, bool more);
 BlockAIOCB *ide_issue_trim(
         int64_t offset, QEMUIOVector *qiov,
         BlockCompletionFunc *cb, void *cb_opaque, void *opaque);
+BlockAIOCB *ide_buffered_read_cd_raw(IDEState *s, int64_t lba, int nb_sectors,
+                                     uint8_t *raw, uint8_t *subchannel,
+                                     BlockCompletionFunc *cb, void *opaque);
 BlockAIOCB *ide_buffered_readv(IDEState *s, int64_t sector_num,
                                QEMUIOVector *iov, int nb_sectors,
                                BlockCompletionFunc *cb, void *opaque);
@@ -446,7 +457,11 @@ void ide_cancel_dma_sync(IDEState *s);
 
 /* hw/ide/atapi.c */
 void ide_atapi_cmd(IDEState *s);
+void ide_atapi_cmd_complete_timer(void *opaque);
 void ide_atapi_cmd_reply_end(IDEState *s);
+/* the end of MODE SELECT's parameter list, sent by the host */
+void ide_atapi_mode_select_end(IDEState *s);
+void cd_data_to_raw(uint8_t *buf, int64_t lba);
 
 int ide_handle_rw_error(IDEState *s, int error, int op);
 

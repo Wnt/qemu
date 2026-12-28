@@ -2,6 +2,7 @@
  * QEMU 8259 interrupt controller emulation
  *
  * Copyright (c) 2003-2004 Fabrice Bellard
+ * Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -64,6 +65,7 @@ struct I8259PICState {
     ISABus *isabus;
     IRQState i8259_primary_out_irq;
     I8259State i8259[2];
+    uint16_t edge_irqs;
 
     int irq_level[ISA_NUM_IRQS];
     uint64_t irq_count[ISA_NUM_IRQS];
@@ -161,6 +163,26 @@ static void i8259_set_irq(void *opaque, int irq, int level)
             cs->last_irr |= mask;
         } else {
             cs->last_irr &= ~mask;
+            if (cs->edge_irq_withdrawal) {
+                /*
+                 * 8259A datasheet p.18: both edge and level requests must
+                 * remain high through the first INTA. Withdrawal cancels
+                 * the pending request, not an already acknowledged ISR bit.
+                 * Legacy QEMU pulse sources require the compatibility mode.
+                 */
+                cs->irr &= ~mask;
+            } else if (cs->cascade_drop && cs->master && irq == 2) {
+                /*
+                 * The master's IRQ2 is the slave's INT output. Drop the
+                 * latched request when the slave withdraws it (typically by
+                 * masking its last pending interrupt) before the CPU
+                 * acknowledged it; keeping it makes the CPU take a spurious
+                 * IRQ15 that guests such as OPENSTEP do not EOI on the
+                 * master, which then blocks every slave interrupt (mouse,
+                 * ...) for good. Off by default, as on a real 8259A.
+                 */
+                cs->irr &= ~mask;
+            }
         }
     }
     i8259_update_irq(cs);
@@ -203,6 +225,18 @@ int pic_read_irq(I8259PICState *s)
             }
             intno = scs->irq_base + irq2;
             i8259_intack(pcs, irq);
+            /*
+             * The slave's INT drops during the acknowledge and rises again
+             * if it still has a request to make, so the master sees a new
+             * edge on IRQ2. Without it, a slave in auto-EOI mode with two
+             * requests pending keeps INT high and the second is never
+             * delivered. Only boards that turn on slave-int-drop (the
+             * BeBox) get it.
+             */
+            if (scs->slave_int_drop && i8259_get_irq(scs) >= 0) {
+                qemu_irq_lower(scs->int_out[0]);
+                qemu_irq_raise(scs->int_out[0]);
+            }
             irq = irq2 + 8;
         } else {
             intno = pcs->irq_base + irq;
@@ -256,7 +290,8 @@ static void i8259_base_ioport_write(void *opaque, hwaddr addr64,
             cs->init_state = 1;
             cs->init4 = val & 1;
             cs->single_mode = val & 2;
-            cs->ltim = val & 8;
+            /* EISA ISPs can disable LTIM in favor of per-input ELCR. */
+            cs->ltim = cs->ltim_supported ? val & 8 : 0;
         } else if (val & 0x08) {
             if (val & 0x04) {
                 cs->poll = 1;
@@ -418,7 +453,8 @@ static void i8259_realize(DeviceState *dev, Error **errp)
     k->parent_realize(dev, errp);
 }
 
-qemu_irq *i8259_init(ISABus *bus, qemu_irq parent_irq_in)
+qemu_irq *i8259_init_pair(ISABus *bus, qemu_irq parent_irq_in,
+                          I8259PICState **pic)
 {
     qemu_irq *irq_set;
     DeviceState *dev;
@@ -435,10 +471,32 @@ qemu_irq *i8259_init(ISABus *bus, qemu_irq parent_irq_in)
         irq_set[i] = qdev_get_gpio_in(dev, i);
     }
 
-    isa_pic = I8259_PIC(dev);
+    if (pic) {
+        *pic = I8259_PIC(dev);
+    }
 
     return irq_set;
 }
+
+qemu_irq *i8259_init(ISABus *bus, qemu_irq parent_irq_in)
+{
+    return i8259_init_pair(bus, parent_irq_in, &isa_pic);
+}
+
+/*
+ * Default to the historical latch behavior: devices such as HPET deliver
+ * zero-duration QEMU IRQ pulses. Boards whose sources hold the physical IRQ
+ * until service may enable hardware request withdrawal without losing pulses
+ * on unrelated machines. LTIM remains supported by ordinary 8259A devices.
+ */
+static const Property i8259_properties[] = {
+    DEFINE_PROP_BOOL("edge-irq-withdrawal", I8259CommonState,
+                     edge_irq_withdrawal, false),
+    DEFINE_PROP_BOOL("ltim-supported", I8259CommonState, ltim_supported, true),
+    DEFINE_PROP_BOOL("slave-int-drop", I8259CommonState, slave_int_drop,
+                     false),
+    DEFINE_PROP_BOOL("cascade-drop", I8259CommonState, cascade_drop, false),
+};
 
 static void i8259_class_init(ObjectClass *klass, const void *data)
 {
@@ -447,6 +505,7 @@ static void i8259_class_init(ObjectClass *klass, const void *data)
 
     device_class_set_parent_realize(dc, i8259_realize, &k->parent_realize);
     device_class_set_legacy_reset(dc, i8259_reset);
+    device_class_set_props(dc, i8259_properties);
 }
 
 
@@ -508,7 +567,11 @@ static void i8259_pic_realize(DeviceState *dev, Error **errp)
     pri_dev = DEVICE(&s->i8259[0]);
     qdev_prop_set_uint32(pri_dev, "iobase", 0x20);
     qdev_prop_set_uint32(pri_dev, "elcr_addr", 0x4d0);
-    qdev_prop_set_uint8(pri_dev, "elcr_mask", 0xf8);
+    /*
+     * edge-irqs: inputs that stay edge triggered whatever the firmware
+     * writes to the ELCR, for ISA cards on IRQs that SeaBIOS gives to PCI.
+     */
+    qdev_prop_set_uint8(pri_dev, "elcr_mask", 0xf8 & ~(s->edge_irqs & 0xff));
     qdev_prop_set_bit(pri_dev, "master", 1);
     if (!isa_realize(ISA_DEVICE(pri_dev), s->isabus, errp)) {
         return;
@@ -529,7 +592,7 @@ static void i8259_pic_realize(DeviceState *dev, Error **errp)
     sec_dev = DEVICE(&s->i8259[1]);
     qdev_prop_set_uint32(sec_dev, "iobase", 0xa0);
     qdev_prop_set_uint32(sec_dev, "elcr_addr", 0x4d1);
-    qdev_prop_set_uint8(sec_dev, "elcr_mask", 0xde);
+    qdev_prop_set_uint8(sec_dev, "elcr_mask", 0xde & ~(s->edge_irqs >> 8));
     if (!isa_realize(ISA_DEVICE(sec_dev), s->isabus, errp)) {
         return;
     }
@@ -546,6 +609,7 @@ static void i8259_pic_realize(DeviceState *dev, Error **errp)
 static const Property i8259_pic_properties[] = {
     DEFINE_PROP_LINK("bus", I8259PICState, isabus, TYPE_ISA_BUS,
                      ISABus *),
+    DEFINE_PROP_UINT16("edge-irqs", I8259PICState, edge_irqs, 0),
 };
 
 static void i8259_pic_class_init(ObjectClass *klass, const void *data)

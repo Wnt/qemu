@@ -231,13 +231,24 @@ static void gd_update_caption(GtkDisplayState *s)
     gchar *title;
     const char *grab = "";
     bool is_paused = !runstate_is_running();
+    VirtualConsole *cur = gd_vc_find_current(s);
+    char *ui;
     int i;
 
-    if (qemu_name) {
-        prefix = g_strdup_printf("QEMU (%s)", qemu_name);
+    /* the guest's screen size, not the window's, which may be scaled */
+    if (cur && cur->type == GD_VC_GFX && cur->gfx.ds &&
+        !surface_is_placeholder(cur->gfx.ds)) {
+        ui = qemu_display_title("GTK", surface_width(cur->gfx.ds),
+                                surface_height(cur->gfx.ds));
     } else {
-        prefix = g_strdup_printf("QEMU");
+        ui = qemu_display_title("GTK", 0, 0);
     }
+    if (qemu_name) {
+        prefix = g_strdup_printf("%s (%s)", ui, qemu_name);
+    } else {
+        prefix = g_strdup(ui);
+    }
+    g_free(ui);
 
     if (s->ptr_owner != NULL &&
         s->ptr_owner->window == NULL) {
@@ -345,6 +356,7 @@ void gd_update_windowsize(VirtualConsole *vc)
         gtk_window_resize(GTK_WINDOW(vc->window ? vc->window : s->window),
                           VC_WINDOW_X_MIN, VC_WINDOW_Y_MIN);
     }
+    gd_update_caption(s);
 }
 
 static void gd_update_full_redraw(VirtualConsole *vc)
@@ -468,6 +480,12 @@ static void gd_mouse_set(DisplayChangeListener *dcl,
     }
 
     dpy = gtk_widget_get_display(vc->gfx.drawing_area);
+#ifdef GDK_WINDOWING_WAYLAND
+    if (GDK_IS_WAYLAND_DISPLAY(dpy)) {
+        /* GDK cannot warp the Wayland pointer; keep the motion baseline. */
+        return;
+    }
+#endif
     gdk_window_get_root_coords(gtk_widget_get_window(vc->gfx.drawing_area),
                                x, y, &x_root, &y_root);
     gdk_device_warp(gd_get_pointer(dpy),
@@ -1057,12 +1075,24 @@ static gboolean gd_motion_event(GtkWidget *widget, GdkEventMotion *motion,
     if (!qemu_input_is_absolute(vc->gfx.dcl.con) && s->ptr_owner == vc) {
         GdkScreen *screen = gtk_widget_get_screen(vc->gfx.drawing_area);
         GdkDisplay *dpy = gtk_widget_get_display(widget);
-        GdkWindow *win = gtk_widget_get_window(widget);
-        GdkMonitor *monitor = gdk_display_get_monitor_at_window(dpy, win);
+        GdkWindow *win;
+        GdkMonitor *monitor;
         GdkRectangle geometry;
-
         int xr = (int)motion->x_root;
         int yr = (int)motion->y_root;
+
+#ifdef GDK_WINDOWING_WAYLAND
+        /*
+         * GDK's Wayland backend has no global pointer coordinates or warp.
+         * Skip edge recentering so a failed warp cannot reset last_set and
+         * discard subsequent relative motion.
+         */
+        if (GDK_IS_WAYLAND_DISPLAY(dpy)) {
+            return TRUE;
+        }
+#endif
+        win = gtk_widget_get_window(widget);
+        monitor = gdk_display_get_monitor_at_window(dpy, win);
 
         gdk_monitor_get_geometry(monitor, &geometry);
 

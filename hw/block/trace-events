@@ -105,9 +105,61 @@ m25p80_binding(void *s) "[%p] Binding to IF_MTD drive"
 m25p80_binding_no_bdrv(void *s) "[%p] No BDRV - binding to RAM"
 
 # swim.c
-swim_ismctrl_read(int reg, const char *name, unsigned size, uint64_t value) "reg=%d [%s] size=%u value=0x%"PRIx64
-swim_ismctrl_write(int reg, const char *name, unsigned size, uint64_t value) "reg=%d [%s] size=%u value=0x%"PRIx64
-swim_iwmctrl_read(int reg, const char *name, unsigned size, uint64_t value) "reg=%d [%s] size=%u value=0x%"PRIx64
-swim_iwmctrl_write(int reg, const char *name, unsigned size, uint64_t value) "reg=%d [%s] size=%u value=0x%"PRIx64
-swim_switch_to_ism(void) "switch from IWM to ISM mode"
-swim_switch_to_iwm(void) "switch from ISM to IWM mode"
+swim_read(const char *name, uint8_t value) "%s -> 0x%02x"
+swim_write(const char *name, uint8_t value) "%s <- 0x%02x"
+swim_drive_cmd(int unit, int reg, const char *name) "drive %d command 0x%x %s"
+swim_step(int unit, int cyl) "drive %d cylinder %d"
+swim_media(int unit, const char *layout, int64_t size) "drive %d media %s, %" PRId64 " bytes"
+swim_layout(int unit, const char *from, const char *to) "drive %d reformatted from %s to %s"
+swim_track_load(int unit, int cyl, int head, const char *layout, int len) "drive %d track %d/%d of %s, %d bytes"
+swim_track_flush(int unit, int cyl, int head, int sectors, const char *layout) "drive %d track %d/%d: %d sectors stored, %s"
+swim_rw(const char *what, int unit, int cyl, int head, uint32_t pos) "%s drive %d track %d/%d at %u"
+swim_eject(int unit) "drive %d ejects"
+
+# next-mo.c
+next_mo_reg_read(unsigned reg, uint8_t val) "reg 0x%02x -> 0x%02x"
+next_mo_reg_write(unsigned reg, uint8_t val) "reg 0x%02x <- 0x%02x"
+next_mo_drive_cmd(int drive, uint16_t cmd, int complete) "drive %d command 0x%04x (complete %d)"
+next_mo_signals(int drive, int complete, int attn) "drive %d complete %d attn %d"
+next_mo_fmt(int mode, uint32_t sector_id, uint32_t want) "formatter mode %d at 0x%06x, looking for 0x%06x"
+
+# wd1772.c
+wd1772_command(uint8_t cmd, int drive, int side, int track, uint8_t treg, uint8_t sreg, uint8_t data) "cmd 0x%02x drive %d side %d head track %d track reg %u sector %u data 0x%02x"
+wd1772_done(uint8_t status) "done status 0x%02x"
+wd1772_select(int drive, int side, int motor) "drive %d side %d motor %d"
+
+# hd63463.c
+hd63463_command(uint8_t cmd) "command 0x%02x"
+hd63463_transfer(uint8_t cmd, int drive, uint32_t cyl, uint32_t head, uint32_t sect, uint32_t count) "command 0x%02x drive %d C/H/S %u/%u/%u count %u"
+hd63463_read(unsigned off, uint32_t val) "read 0x%02x = 0x%04x"
+hd63463_write(unsigned off, uint32_t val) "write 0x%02x = 0x%04x"
+
+# upd72065.c
+upd72065_read(unsigned reg, uint8_t val) "reg %u -> 0x%02x"
+upd72065_write(unsigned reg, uint8_t val) "reg %u <- 0x%02x"
+upd72065_command(uint8_t c0, uint8_t c1, uint8_t c2, uint8_t c3, uint8_t c4, uint8_t c5, uint8_t c6) "command %02x %02x %02x %02x %02x %02x %02x"
+upd72065_result(int len, uint8_t st0, uint8_t st1, uint8_t st2) "result %d bytes: %02x %02x %02x"
+upd72065_sector(const char *op, int drive, int track, int head, int sector) "%s drive %d C%d H%d R%d"
+upd72065_seek(int drive, int track) "drive %d to track %d"
+upd72065_dack(uint32_t pos, uint8_t val, bool tc) "byte %u = 0x%02x tc %d"
+# lisa_fdc.c
+lisa_fdc_sony_command(int reg, int64_t ms) "Sony command %d at %" PRId64 " ms"
+lisa_fdc_sense(int reg, int val, int cyl) "sense %d -> %d (cylinder %d)"
+lisa_fdc_nibble(int cyl, unsigned pos, uint8_t val) "cylinder %d at %u: 0x%02x"
+lisa_fdc_diag(int v, int64_t ms) "DSKDIAG %d at %" PRId64 " ms"
+lisa_fdc_twiggy_eject(int drive, int step, int phases, int sel) "drive %d ejects at step %d (phases 0x%x, selected %d)"
+
+lisa_fdc_command(uint8_t go, uint8_t cmd, uint8_t drive, uint8_t side, uint8_t sector, uint8_t track) "gobyte 0x%02x command %d drive 0x%02x side %d sector %d track %d"
+lisa_fdc_error(uint8_t err, uint8_t track, uint8_t sector) "error 0x%02x at track %d sector %d"
+
+# lisa_profile.c
+lisa_profile_bsy(int busy) "busy %d"
+lisa_profile_reply(uint8_t r) "reply 0x%02x"
+lisa_profile_answer(uint8_t a) "answer 0x%02x"
+lisa_profile_read(uint32_t block, uint8_t cmd) "read block 0x%06x, command 0x%02x"
+lisa_profile_write(uint32_t block, uint8_t cmd) "write block 0x%06x, command 0x%02x"
+
+# tower_wd.c
+tower_wd_disk(int unit, unsigned cylinders, unsigned heads, unsigned sectors) "unit %d: %u cylinders, %u heads, %u sectors"
+tower_wd_command(uint8_t cmd, int unit, uint32_t block, uint32_t addr, uint32_t count) "command 0x%02x unit %d block %u address 0x%06x count %u"
+tower_wd_done(uint8_t code) "completion code 0x%02x"

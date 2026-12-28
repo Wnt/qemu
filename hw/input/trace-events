@@ -13,6 +13,12 @@ adb_device_mouse_writereg(int reg, uint8_t val) "reg %d val 0x%2.2x"
 adb_device_mouse_readreg(int reg, uint8_t val0, uint8_t val1) "reg %d obuf[0] 0x%2.2x obuf[1] 0x%2.2x"
 adb_device_mouse_request_change_addr(int devaddr) "change addr to 0x%x"
 adb_device_mouse_request_change_addr_and_handler(int devaddr, int handler) "change addr and handler to 0x%x, 0x%x"
+adb_device_mouse_abs_armed(void) "macos-abs: the guest set up the bus"
+adb_device_mouse_abs_stalled(void) "macos-abs: the guest takes no writes"
+adb_device_mouse_abs_disarm(const char *why) "macos-abs: %s"
+adb_device_mouse_abs_active(int on) "macos-abs: absolute %d"
+adb_device_mouse_abs_write(int x, int y, int n) "macos-abs: pointer to %d,%d (write %d)"
+adb_device_mouse_abs_evt(int ms, int taken) "macos-abs: the next move goes %d ms after the button (a program took it: %d)"
 
 # adb.c
 adb_bus_request(uint8_t addr, const char *cmd, int size) "device 0x%x %s cmdsize=%d"
@@ -53,3 +59,7 @@ virtio_input_queue_full(void) "queue full"
 lasips2_reg_read(unsigned int size, int id, uint64_t addr, const char *name, uint64_t val) "%u %d addr 0x%"PRIx64 "%s -> 0x%"PRIx64
 lasips2_reg_write(unsigned int size, int id, uint64_t addr, const char *name, uint64_t val) "%u %d addr 0x%"PRIx64 "%s <- 0x%"PRIx64
 lasips2_intr(unsigned int val) "%d"
+
+# lisa_cops.c
+lisa_cops_send(uint8_t b) "to the CPU 0x%02x"
+lisa_cops_command(uint8_t c) "command 0x%02x"

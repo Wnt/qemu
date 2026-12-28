@@ -1744,6 +1744,48 @@ if liblzfse.found() and not cc.links('''
   endif
 endif
 
+# libaaruformat: the system library if it is new enough (it has aaruf_flush and
+# the Widget's sector tags, 1.0.0-beta4.3), or the bundled CMake subproject, built
+# as a static library.
+aaruformat = not_found
+if get_option('aaruformat').enabled() or (get_option('aaruformat').auto() and have_block)
+  aaruformat = dependency('libaaruformat', required: false)
+  if aaruformat.found() and (not cc.has_function('aaruf_flush', prefix: '#include <aaruformat.h>',
+                                                 dependencies: aaruformat) or
+                             not cc.has_header_symbol('aaruformat.h', 'kSectorTagAppleWidget',
+                                                      dependencies: aaruformat))
+    aaruformat = not_found
+  endif
+  if not aaruformat.found() and (get_option('wrap_mode') != 'nodownload' or
+                                 fs.is_dir('subprojects/libaaruformat'))
+    aaruformat_cmake_opts = import('cmake').subproject_options()
+    aaruformat_cmake_opts.add_cmake_defines({
+      'BUILD_SHARED_LIBS': false,
+      'AARU_BUILD_PACKAGE': true,
+      'AARU_SYSTEM_ZSTD': zstd.found(),
+      'CMAKE_POSITION_INDEPENDENT_CODE': true,
+    })
+    if host_os == 'darwin'
+      # it takes the Mac's CPU from uname -m: name the one we build for
+      aaruformat_cmake_opts.add_cmake_defines({
+        'AARU_MACOS_TARGET_ARCH': host_machine.cpu_family() == 'x86_64' ? 'x86_64' : 'arm64',
+      })
+    endif
+    aaruformat_cmake_opts.set_override_option('werror', 'false')
+    aaruformat_cmake_opts.set_override_option('warning_level', '0')
+    aaruformat_cmake_opts.set_install(false)
+    aaruformat_proj = import('cmake').subproject('libaaruformat',
+                                                 options: aaruformat_cmake_opts,
+                                                 required: get_option('aaruformat'))
+    if aaruformat_proj.found()
+      aaruformat = aaruformat_proj.dependency('aaruformat')
+    endif
+  endif
+  if not aaruformat.found() and get_option('aaruformat').enabled()
+    error('libaaruformat not found, and the subproject could not be used')
+  endif
+endif
+
 oss = not_found
 if get_option('oss').allowed() and have_system
   if not cc.has_header('sys/soundcard.h')
@@ -1968,6 +2010,15 @@ if get_option('vnc') \
     sasl = declare_dependency(dependencies: sasl,
                               compile_args: '-DSTRUCT_IOVEC_DEFINED')
   endif
+endif
+
+rdp = not_found
+if get_option('rdp') \
+             .disable_auto_if(not have_system) \
+             .require(pixman.found(),
+                      error_message: 'cannot enable RDP if pixman is not available') \
+             .allowed()
+  rdp = declare_dependency() # dummy dependency
 endif
 
 pam = not_found
@@ -2449,6 +2500,7 @@ config_host_data.set('CONFIG_POSIX', host_os != 'windows')
 config_host_data.set('CONFIG_WIN32', host_os == 'windows')
 config_host_data.set('CONFIG_LZO', lzo.found())
 config_host_data.set('CONFIG_MPATH', mpathpersist.found())
+config_host_data.set('CONFIG_AARUFORMAT', aaruformat.found())
 config_host_data.set('CONFIG_BLKIO', blkio.found())
 if blkio.found()
   config_host_data.set('CONFIG_BLKIO_VHOST_VDPA_FD',
@@ -2519,6 +2571,7 @@ config_host_data.set('CONFIG_VHOST_USER_BLK_SERVER', have_vhost_user_blk_server)
 config_host_data.set('CONFIG_VDUSE_BLK_EXPORT', have_vduse_blk_export)
 config_host_data.set('CONFIG_PNG', png.found())
 config_host_data.set('CONFIG_VNC', vnc.found())
+config_host_data.set('CONFIG_RDP', rdp.found())
 config_host_data.set('CONFIG_VNC_JPEG', jpeg.found())
 config_host_data.set('CONFIG_VNC_SASL', sasl.found())
 if virgl.found()
@@ -3527,6 +3580,7 @@ qapi_gen_depends = [ meson.current_source_dir() / 'scripts/qapi/__init__.py',
                      meson.current_source_dir() / 'scripts/qapi/features.py',
                      meson.current_source_dir() / 'scripts/qapi/gen.py',
                      meson.current_source_dir() / 'scripts/qapi/introspect.py',
+                     meson.current_source_dir() / 'scripts/qapi/mcp.py',
                      meson.current_source_dir() / 'scripts/qapi/main.py',
                      meson.current_source_dir() / 'scripts/qapi/parser.py',
                      meson.current_source_dir() / 'scripts/qapi/schema.py',
@@ -3642,6 +3696,7 @@ if have_system
     'hw/block',
     'hw/char',
     'hw/display',
+    'hw/display/hostgl',
     'hw/dma',
     'hw/fsi',
     'hw/hexagon',
@@ -3655,6 +3710,7 @@ if have_system
     'hw/input',
     'hw/intc',
     'hw/isa',
+    'hw/m68k',
     'hw/mem',
     'hw/mips',
     'hw/misc',
@@ -3702,15 +3758,18 @@ if have_system or have_user
   trace_events_subdirs += [
     'accel/tcg',
     'hw/core',
+    'target/alpha',
     'target/arm',
     'target/arm/hvf',
     'target/arm/tcg',
     'target/hexagon',
     'target/hppa',
+    'target/ia64',
     'target/i386',
     'target/i386/kvm',
     'target/i386/whpx',
     'target/loongarch',
+    'target/m68k',
     'target/mips/tcg',
     'target/ppc',
     'target/riscv',
@@ -3872,6 +3931,8 @@ endif
 common_ss.add(files('cpu-common.c'))
 user_ss.add(files('cpu-target.c'))
 system_ss.add(files('cpu-target.c'))
+# every system emulator is also the MCP bridge: qemu-system-* -mcp-bridge
+system_ss.add(files('tools/lemu-mcp/lemu-mcp.c'))
 
 # Work around a gcc bug/misfeature wherein constant propagation looks
 # through an alias:
@@ -4287,7 +4348,7 @@ multi_target_deps = []
 multi_target_crates = []
 multi_target_supported_targets = [
   'aarch64-softmmu',
-  'alpha-softmmu',
+  # 'alpha-softmmu', LEMU: target/alpha has globals that arm and m68k also define
   'arm-softmmu',
   'avr-softmmu',
   'hexagon-softmmu',
@@ -4648,6 +4709,16 @@ if have_tools
   if have_qemu_vnc
     subdir('tools/qemu-vnc')
   endif
+
+  subdir('tools/lemu-mcp')
+endif
+
+# vmnet without sudo: a setuid root helper, see lemu-vmnet.c. Plain C,
+# without glib, so that little runs as root.
+if have_system and vmnet.found()
+  executable('lemu-vmnet', files('lemu-vmnet.c'),
+             dependencies: [vmnet],
+             install: true)
 endif
 
 if stap.found()
@@ -4679,6 +4750,16 @@ endif
 subdir('scripts')
 subdir('tools')
 subdir('pc-bios')
+# The IA-64 firmware is shipped in pc-bios. It is built here only when an
+# IA-64 cross compiler is found; machines/ia64/build-firmware.sh builds it
+# with Docker.
+have_ia64_firmware_build = false
+if 'ia64-softmmu' in target_dirs and \
+   (find_program('ia64-linux-gnu-gcc', required: false).found() or \
+    find_program('ia64-linux-gcc', required: false).found())
+  subdir('roms/ia64-firmware')
+  have_ia64_firmware_build = true
+endif
 subdir('docs')
 subdir('pyvenv')
 # Tests are disabled on emscripten because they rely on host features that aren't
@@ -4918,6 +4999,7 @@ if have_block
   summary_info += {'bochs support':     get_option('bochs').allowed()}
   summary_info += {'cloop support':     get_option('cloop').allowed()}
   summary_info += {'dmg support':       get_option('dmg').allowed()}
+  summary_info += {'AaruFormat support': aaruformat}
   summary_info += {'qcow v1 support':   get_option('qcow1').allowed()}
   summary_info += {'vdi support':       get_option('vdi').allowed()}
   summary_info += {'vhdx support':      get_option('vhdx').allowed()}
@@ -4966,6 +5048,7 @@ if vnc.found()
   summary_info += {'VNC JPEG support':  jpeg}
 endif
 summary_info += {'VNC D-Bus server (qemu-vnc)': have_qemu_vnc}
+summary_info += {'RDP support':       rdp}
 summary_info += {'spice protocol support': spice_protocol}
 if spice_protocol.found()
   summary_info += {'  spice server support': spice}

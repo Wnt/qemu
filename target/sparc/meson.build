@@ -20,6 +20,12 @@ sparc_system_ss.add(files(
   'mmu_helper.c',
   'monitor.c',
 ))
+sparc_system_ss.add(when: 'TARGET_SPARC', if_true: files('sunos_idle.c'))
+sparc_system_ss.add(when: 'TARGET_SPARC', if_true: files('solaris_idle.c'))
+sparc_system_ss.add(when: 'TARGET_SPARC', if_true: files('linux_idle.c'))
+sparc_system_ss.add(when: 'TARGET_SPARC', if_true: files('hostcall.c'))
+sparc_system_ss.add(when: 'TARGET_SPARC64', if_true: files('sparc64_idle.c'))
+sparc_system_ss.add(when: 'TARGET_SPARC64', if_true: files('hv_native.c'))
 
 target_arch += {'sparc': sparc_ss}
 target_system_arch += {'sparc': sparc_system_ss}

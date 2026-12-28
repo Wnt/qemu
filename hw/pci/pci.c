@@ -107,6 +107,13 @@ static const Property pci_props[] = {
     DEFINE_PROP_STRING("sriov-pf", PCIDevice, sriov_pf),
     DEFINE_PROP_BIT("x-pcie-ext-tag", PCIDevice, cap_present,
                     QEMU_PCIE_EXT_TAG_BITNR, true),
+    /*
+     * Old PC BIOSes set Bus Master on every PCI card, and some drivers
+     * (DG/UX dpen) never set it themselves. SeaBIOS sets it only on the
+     * cards it boots from, so this sets it at reset.
+     */
+    DEFINE_PROP_BIT("bios-bus-master", PCIDevice, cap_present,
+                    QEMU_PCI_BIOS_BUS_MASTER_BITNR, false),
     { .name = "busnr", .info = &prop_pci_busnr },
 };
 
@@ -593,6 +600,11 @@ static void pci_do_device_reset(PCIDevice *dev)
                               pci_get_word(dev->wmask + PCI_INTERRUPT_LINE) |
                               pci_get_word(dev->w1cmask + PCI_INTERRUPT_LINE));
     dev->config[PCI_CACHE_LINE_SIZE] = 0x0;
+    if (dev->cap_present & QEMU_PCI_BIOS_BUS_MASTER) {
+        pci_word_test_and_set_mask(dev->config + PCI_COMMAND,
+                                   PCI_COMMAND_MASTER);
+        pci_set_master(dev, dev->enabled);
+    }
     /* Default PM state is D0 */
     if (dev->cap_present & QEMU_PCI_CAP_PM) {
         pci_word_test_and_clear_mask(dev->config + dev->pm_cap + PCI_PM_CTRL,
@@ -678,6 +690,20 @@ const char *pci_root_bus_path(PCIDevice *dev)
     }
 
     return rootbus->qbus.name;
+}
+
+int pci_root_bus_hose(PCIDevice *dev)
+{
+    PCIBus *rootbus = pci_device_root_bus(dev);
+    PCIHostState *host_bridge = PCI_HOST_BRIDGE(rootbus->qbus.parent);
+    PCIHostBridgeClass *hc = PCI_HOST_BRIDGE_GET_CLASS(host_bridge);
+
+    assert(host_bridge->bus == rootbus);
+
+    if (hc->hose_number) {
+        return (*hc->hose_number)(host_bridge);
+    }
+    return -1;
 }
 
 bool pci_bus_bypass_iommu(PCIBus *bus)
@@ -2151,25 +2177,39 @@ bool pci_init_nic_in_slot(PCIBus *rootbus, const char *model,
     return true;
 }
 
-PCIDevice *pci_vga_init(PCIBus *bus)
+PCIDevice *pci_vga_new(void)
 {
     vga_interface_created = true;
     switch (vga_interface_type) {
     case VGA_CIRRUS:
-        return pci_create_simple(bus, -1, "cirrus-vga");
+        return pci_new(-1, "cirrus-vga");
+    case VGA_ATI:
+        return pci_new(-1, "ati-vga");
+    case VGA_NVIDIA_QUADRO2:
+        return pci_new(-1, "nvidia-quadro2");
     case VGA_QXL:
-        return pci_create_simple(bus, -1, "qxl-vga");
+        return pci_new(-1, "qxl-vga");
     case VGA_STD:
-        return pci_create_simple(bus, -1, "VGA");
+        return pci_new(-1, "VGA");
     case VGA_VMWARE:
-        return pci_create_simple(bus, -1, "vmware-svga");
+        return pci_new(-1, "vmware-svga");
     case VGA_VIRTIO:
-        return pci_create_simple(bus, -1, "virtio-vga");
+        return pci_new(-1, "virtio-vga");
     case VGA_NONE:
     default: /* Other non-PCI types. Checking for unsupported types is already
                 done in vl.c. */
         return NULL;
     }
+}
+
+PCIDevice *pci_vga_init(PCIBus *bus)
+{
+    PCIDevice *dev = pci_vga_new();
+
+    if (dev != NULL) {
+        pci_realize_and_unref(dev, bus, &error_fatal);
+    }
+    return dev;
 }
 
 /* Whether a given bus number is in range of the secondary

@@ -79,6 +79,13 @@ static inline bool rtc_running(MC146818RtcState *s)
             (s->cmos_data[RTC_REG_A] & 0x70) <= 0x20);
 }
 
+/* without a century byte the century registers are plain CMOS RAM */
+static inline bool rtc_century_is_ram(MC146818RtcState *s)
+{
+    return !s->century_byte && (s->cmos_index == RTC_CENTURY ||
+                                s->cmos_index == RTC_IBM_PS2_CENTURY_BYTE);
+}
+
 /*
  * Note: get_rtc_ns_since_last_update() does not include the base_rtc seconds
  * value.  This does not matter if the caller only needs the nanoseconds part.
@@ -248,6 +255,74 @@ static void rtc_periodic_timer(void *opaque)
             }
         } else
             qemu_irq_raise(s->irq);
+    }
+}
+
+/*
+ * The time between two edges, half a cycle: at a rate of 1024 Hz the pin
+ * goes up 1024 times a second.
+ */
+static uint32_t rtc_square_wave_clock_ticks(MC146818RtcState *s)
+{
+    return periodic_period_to_clock(s->cmos_data[RTC_REG_A] & 0x0f) / 2;
+}
+
+/*
+ * The SQW pin is GPIO output 1. Its timer only runs while something is
+ * connected to the pin.
+ */
+static void square_wave_timer_update(MC146818RtcState *s, int64_t current_time,
+                                     uint32_t old_period, bool period_change)
+{
+    uint32_t period;
+    int64_t cur_clock, next_irq_clock, lost_clock = 0;
+
+    period = rtc_square_wave_clock_ticks(s);
+    if (!s->sqw_irq || !period) {
+        timer_del(s->square_wave_timer);
+        return;
+    }
+
+    /* compute 32 khz clock */
+    cur_clock =
+        muldiv64(current_time, RTC_CLOCK_RATE, NANOSECONDS_PER_SECOND);
+
+    /*
+     * if the square wave timer's update is due to period re-configuration,
+     * we should count the clock since last interrupt.
+     */
+    if (old_period && period_change) {
+        int64_t last_periodic_clock, next_periodic_clock;
+
+        next_periodic_clock = muldiv64(s->next_square_wave_time,
+                                RTC_CLOCK_RATE, NANOSECONDS_PER_SECOND);
+        last_periodic_clock = next_periodic_clock - old_period;
+        lost_clock = cur_clock - last_periodic_clock;
+        assert(lost_clock >= 0);
+    }
+
+    lost_clock = MIN(lost_clock, period);
+    next_irq_clock = cur_clock + period - lost_clock;
+    s->next_square_wave_time = periodic_clock_to_ns(next_irq_clock) + 1;
+    timer_mod(s->square_wave_timer, s->next_square_wave_time);
+}
+
+static void rtc_square_wave_timer(void *opaque)
+{
+    MC146818RtcState *s = opaque;
+    int64_t now = qemu_clock_get_ns(rtc_clock);
+
+    /* Keep every edge when the host is late, but not after it slept. */
+    if (now - s->next_square_wave_time > NANOSECONDS_PER_SECOND) {
+        s->next_square_wave_time = now;
+    }
+    square_wave_timer_update(s, s->next_square_wave_time,
+                             rtc_square_wave_clock_ticks(s), false);
+    if (s->cmos_data[RTC_REG_B] & REG_B_SQWE) {
+        qemu_set_irq(s->sqw_irq, s->square_wave_edge);
+        s->square_wave_edge = !s->square_wave_edge;
+    } else {
+        qemu_irq_lower(s->sqw_irq);
     }
 }
 
@@ -437,13 +512,18 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
                               uint64_t data, unsigned size)
 {
     MC146818RtcState *s = opaque;
-    uint32_t old_period;
+    uint32_t old_period, old_sqw_period;
     bool update_periodic_timer;
+    bool update_square_wave_timer;
 
     if ((addr & 1) == 0) {
         s->cmos_index = data & 0x7f;
     } else {
         trace_mc146818_rtc_ioport_write(s->cmos_index, data);
+        if (rtc_century_is_ram(s)) {
+            s->cmos_data[s->cmos_index] = data;
+            return;
+        }
         switch(s->cmos_index) {
         case RTC_SECONDS_ALARM:
         case RTC_MINUTES_ALARM:
@@ -471,7 +551,9 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
             break;
         case RTC_REG_A:
             update_periodic_timer = (s->cmos_data[RTC_REG_A] ^ data) & 0x0f;
+            update_square_wave_timer = update_periodic_timer;
             old_period = rtc_periodic_clock_ticks(s);
+            old_sqw_period = rtc_square_wave_clock_ticks(s);
 
             if ((data & 0x60) == 0x60) {
                 if (rtc_running(s)) {
@@ -500,13 +582,20 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
                 periodic_timer_update(s, qemu_clock_get_ns(rtc_clock),
                                       old_period, true);
             }
+            if (update_square_wave_timer) {
+                square_wave_timer_update(s, qemu_clock_get_ns(rtc_clock),
+                                         old_sqw_period, true);
+            }
 
             check_update_timer(s);
             break;
         case RTC_REG_B:
             update_periodic_timer = (s->cmos_data[RTC_REG_B] ^ data)
                                        & REG_B_PIE;
+            update_square_wave_timer = (s->cmos_data[RTC_REG_B] ^ data)
+                                           & REG_B_SQWE;
             old_period = rtc_periodic_clock_ticks(s);
+            old_sqw_period = rtc_square_wave_clock_ticks(s);
 
             if (data & REG_B_SET) {
                 /* update cmos to when the rtc was stopping */
@@ -521,6 +610,9 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
                 if ((s->cmos_data[RTC_REG_B] & REG_B_SET) &&
                     (s->cmos_data[RTC_REG_A] & 0x70) <= 0x20) {
                     s->offset = get_rtc_ns_since_last_update(s) % NANOSECONDS_PER_SECOND;
+                    /* the registers are read in the data mode being set */
+                    s->cmos_data[RTC_REG_B] &= ~(REG_B_DM | REG_B_24H);
+                    s->cmos_data[RTC_REG_B] |= data & (REG_B_DM | REG_B_24H);
                     rtc_set_time(s);
                 }
             }
@@ -538,6 +630,10 @@ static void cmos_ioport_write(void *opaque, hwaddr addr,
             if (update_periodic_timer) {
                 periodic_timer_update(s, qemu_clock_get_ns(rtc_clock),
                                       old_period, true);
+            }
+            if (update_square_wave_timer) {
+                square_wave_timer_update(s, qemu_clock_get_ns(rtc_clock),
+                                         old_sqw_period, true);
             }
 
             check_update_timer(s);
@@ -574,6 +670,37 @@ static inline int rtc_from_bcd(MC146818RtcState *s, int a)
     }
 }
 
+/*
+ * Without a century byte the year register holds the years since
+ * base_year.  Past 99 its tens digit goes on past 9, the way OS/2 for
+ * PowerPC writes 2026 with base year 1900 (0xc6 for 126).  A year before
+ * base_year keeps only its last two digits (0x95 for 1995 with base year
+ * 2000), so two digits read back as the year from 1970 to 2069 that
+ * ends in them.
+ */
+static int rtc_year_to_reg(int year, int base_year)
+{
+    int v = year - base_year;
+
+    return v < 0 ? (v % 100 + 100) % 100 : v;
+}
+
+static int rtc_year_from_reg(MC146818RtcState *s)
+{
+    int v = s->cmos_data[RTC_YEAR];
+    int year;
+
+    /* not rtc_from_bcd(): from 0xc0 up these are years, not "don't care" */
+    if (!(s->cmos_data[RTC_REG_B] & REG_B_DM)) {
+        v = (v >> 4) * 10 + (v & 0x0f);
+    }
+    year = s->base_year + v;
+    if (v < 100) {
+        year = 1970 + ((year - 1970) % 100 + 100) % 100;
+    }
+    return year;
+}
+
 static void rtc_get_time(MC146818RtcState *s, struct tm *tm)
 {
     tm->tm_sec = rtc_from_bcd(s, s->cmos_data[RTC_SECONDS]);
@@ -588,9 +715,13 @@ static void rtc_get_time(MC146818RtcState *s, struct tm *tm)
     tm->tm_wday = rtc_from_bcd(s, s->cmos_data[RTC_DAY_OF_WEEK]) - 1;
     tm->tm_mday = rtc_from_bcd(s, s->cmos_data[RTC_DAY_OF_MONTH]);
     tm->tm_mon = rtc_from_bcd(s, s->cmos_data[RTC_MONTH]) - 1;
-    tm->tm_year =
-        rtc_from_bcd(s, s->cmos_data[RTC_YEAR]) + s->base_year +
-        rtc_from_bcd(s, s->cmos_data[RTC_CENTURY]) * 100 - 1900;
+    if (s->century_byte) {
+        tm->tm_year = rtc_from_bcd(s, s->cmos_data[RTC_YEAR]) +
+                      rtc_from_bcd(s, s->cmos_data[RTC_CENTURY]) * 100 +
+                      s->base_year - 1900;
+    } else {
+        tm->tm_year = rtc_year_from_reg(s) - 1900;
+    }
 }
 
 static void rtc_set_time(MC146818RtcState *s)
@@ -624,9 +755,14 @@ static void rtc_set_cmos(MC146818RtcState *s, const struct tm *tm)
     s->cmos_data[RTC_DAY_OF_WEEK] = rtc_to_bcd(s, tm->tm_wday + 1);
     s->cmos_data[RTC_DAY_OF_MONTH] = rtc_to_bcd(s, tm->tm_mday);
     s->cmos_data[RTC_MONTH] = rtc_to_bcd(s, tm->tm_mon + 1);
-    year = tm->tm_year + 1900 - s->base_year;
-    s->cmos_data[RTC_YEAR] = rtc_to_bcd(s, year % 100);
-    s->cmos_data[RTC_CENTURY] = rtc_to_bcd(s, year / 100);
+    if (s->century_byte) {
+        year = tm->tm_year + 1900 - s->base_year;
+        s->cmos_data[RTC_YEAR] = rtc_to_bcd(s, year % 100);
+        s->cmos_data[RTC_CENTURY] = rtc_to_bcd(s, year / 100);
+    } else {
+        year = rtc_year_to_reg(tm->tm_year + 1900, s->base_year);
+        s->cmos_data[RTC_YEAR] = rtc_to_bcd(s, year);
+    }
 }
 
 static void rtc_update_time(MC146818RtcState *s)
@@ -652,9 +788,19 @@ static int update_in_progress(MC146818RtcState *s)
     }
     if (timer_pending(s->update_timer)) {
         int64_t next_update_time = timer_expire_time_ns(s->update_timer);
-        /* Latch UIP until the timer expires.  */
-        if (qemu_clock_get_ns(rtc_clock) >=
-            (next_update_time - UIP_HOLD_LENGTH)) {
+        int64_t now = qemu_clock_get_ns(rtc_clock);
+
+        if (now >= next_update_time) {
+            /*
+             * The update is due, but a busy host has not run the timer yet.
+             * On the chip UIP ends within 2 ms. Do the update now, or the
+             * guest sees UIP for as long as the timer is late: the DEC 2000
+             * (Jensen) firmware fails its NVR test when UIP stays 10 ms.
+             */
+            timer_del(s->update_timer);
+            rtc_update_timer(s);
+        } else if (now >= next_update_time - UIP_HOLD_LENGTH) {
+            /* Latch UIP until the timer expires.  */
             s->cmos_data[RTC_REG_A] |= REG_A_UIP;
             return 1;
         }
@@ -677,6 +823,11 @@ static uint64_t cmos_ioport_read(void *opaque, hwaddr addr,
     if ((addr & 1) == 0) {
         return 0xff;
     } else {
+        if (rtc_century_is_ram(s)) {
+            ret = s->cmos_data[s->cmos_index];
+            trace_mc146818_rtc_ioport_read(s->cmos_index, ret);
+            return ret;
+        }
         switch(s->cmos_index) {
         case RTC_IBM_PS2_CENTURY_BYTE:
             s->cmos_index = RTC_CENTURY;
@@ -697,10 +848,9 @@ static uint64_t cmos_ioport_read(void *opaque, hwaddr addr,
             ret = s->cmos_data[s->cmos_index];
             break;
         case RTC_REG_A:
-            ret = s->cmos_data[s->cmos_index];
-            if (update_in_progress(s)) {
-                ret |= REG_A_UIP;
-            }
+            /* First, as update_in_progress() may end a latched UIP. */
+            ret = update_in_progress(s) ? REG_A_UIP : 0;
+            ret |= s->cmos_data[s->cmos_index];
             break;
         case RTC_REG_C:
             ret = s->cmos_data[s->cmos_index];
@@ -796,6 +946,12 @@ static int rtc_post_load(void *opaque, int version_id)
             now > (s->next_periodic_time + get_max_clock_jump())) {
             periodic_timer_update(s, qemu_clock_get_ns(rtc_clock), s->period, false);
         }
+        if (s->next_square_wave_time &&
+            (now < s->next_square_wave_time ||
+             now > (s->next_square_wave_time + get_max_clock_jump()))) {
+            square_wave_timer_update(s, qemu_clock_get_ns(rtc_clock),
+                                     rtc_square_wave_clock_ticks(s), false);
+        }
     }
 
     if (version_id >= 2) {
@@ -819,6 +975,26 @@ static const VMStateDescription vmstate_rtc_irq_reinject_on_ack_count = {
     .needed = rtc_irq_reinject_on_ack_count_needed,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16(irq_reinject_on_ack_count, MC146818RtcState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool rtc_square_wave_needed(void *opaque)
+{
+    MC146818RtcState *s = opaque;
+
+    return s->next_square_wave_time != 0;
+}
+
+static const VMStateDescription vmstate_rtc_square_wave = {
+    .name = "mc146818rtc/square_wave",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = rtc_square_wave_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER_PTR(square_wave_timer, MC146818RtcState),
+        VMSTATE_INT64(next_square_wave_time, MC146818RtcState),
+        VMSTATE_BOOL(square_wave_edge, MC146818RtcState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -847,6 +1023,7 @@ static const VMStateDescription vmstate_rtc = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_rtc_irq_reinject_on_ack_count,
+        &vmstate_rtc_square_wave,
         NULL
     }
 };
@@ -909,7 +1086,7 @@ static void rtc_realizefn(DeviceState *dev, Error **errp)
      * (at least until 2079...) for base_year = 1980, but will be set
      * correctly for base_year = 2000.
      */
-    if (s->base_year == 2000) {
+    if (s->century_byte && s->base_year == 2000) {
         s->base_year = 0;
     }
 
@@ -932,8 +1109,16 @@ static void rtc_realizefn(DeviceState *dev, Error **errp)
         return;
     }
 
+    s->square_wave_timer = timer_new_ns(rtc_clock, rtc_square_wave_timer, s);
     s->periodic_timer = timer_new_ns(rtc_clock, rtc_periodic_timer, s);
     s->update_timer = timer_new_ns(rtc_clock, rtc_update_timer, s);
+    /*
+     * pf-without-pie: PF runs from power-on, as on the real chip, even if
+     * the guest never writes register A or B.
+     */
+    if (s->pf_without_pie) {
+        periodic_timer_update(s, qemu_clock_get_ns(rtc_clock), 0, true);
+    }
     check_update_timer(s);
 
     s->suspend_notifier.notify = rtc_notify_suspend;
@@ -950,6 +1135,7 @@ static void rtc_realizefn(DeviceState *dev, Error **errp)
     memory_region_add_coalescing(&s->coalesced_io, 0, 1);
 
     qdev_init_gpio_out(dev, &s->irq, 1);
+    qdev_init_gpio_out(dev, &s->sqw_irq, 1);
 }
 
 MC146818RtcState *mc146818_rtc_init(ISABus *bus, int base_year,
@@ -978,10 +1164,13 @@ MC146818RtcState *mc146818_rtc_init(ISABus *bus, int base_year,
 
 static const Property mc146818rtc_properties[] = {
     DEFINE_PROP_INT32("base_year", MC146818RtcState, base_year, 1980),
+    DEFINE_PROP_BOOL("century-byte", MC146818RtcState, century_byte, true),
     DEFINE_PROP_UINT16("iobase", MC146818RtcState, io_base, RTC_ISA_BASE),
     DEFINE_PROP_UINT8("irq", MC146818RtcState, isairq, RTC_ISA_IRQ),
     DEFINE_PROP_LOSTTICKPOLICY("lost_tick_policy", MC146818RtcState,
                                lost_tick_policy, LOST_TICK_POLICY_DISCARD),
+    DEFINE_PROP_BOOL("pf-without-pie", MC146818RtcState, pf_without_pie,
+                     false),
 };
 
 static void rtc_reset_enter(Object *obj, ResetType type)
@@ -997,7 +1186,13 @@ static void rtc_reset_enter(Object *obj, ResetType type)
     s->cmos_data[RTC_REG_B] &= ~(REG_B_PIE | REG_B_AIE | REG_B_SQWE);
     s->cmos_data[RTC_REG_C] &= ~(REG_C_UF | REG_C_IRQF | REG_C_PF | REG_C_AF);
     check_update_timer(s);
+    /* PF is clear again: start the timer that the set PF stopped. */
+    if (s->pf_without_pie) {
+        periodic_timer_update(s, qemu_clock_get_ns(rtc_clock), s->period,
+                              false);
+    }
 
+    s->square_wave_edge = false;
 
     if (s->lost_tick_policy == LOST_TICK_POLICY_SLEW) {
         s->irq_coalesced = 0;

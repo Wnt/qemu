@@ -2187,6 +2187,48 @@ DEFHEADING()
 
 DEFHEADING(USB convenience options:)
 
+DEF("force-ps2-input", 0, QEMU_OPTION_force_ps2_input,
+    "-force-ps2-input\n"
+    "                use PS/2 input instead of default USB input\n",
+    QEMU_ARCH_ALL)
+SRST
+``-force-ps2-input``
+    Use the keyboard and mouse attached to an enabled PS/2 controller,
+    such as i8042, instead of automatically creating USB input devices.
+    The machine must provide both a PS/2 keyboard and a PS/2 mouse;
+    otherwise QEMU reports an error. Controllers explicitly added with
+    ``-device`` also satisfy this requirement. This option does not
+    enable a disabled PS/2 controller.
+
+    This takes precedence over ``-use-usb-mouse-instead-of-tablet``.
+    Explicitly requested USB devices, for example via ``-device`` or
+    ``-usbdevice``, are unaffected.
+ERST
+
+DEF("use-usb-mouse-instead-of-tablet", 0,
+    QEMU_OPTION_use_usb_mouse_instead_of_tablet,
+    "-use-usb-mouse-instead-of-tablet\n"
+    "                use a USB mouse instead of the default USB tablet\n",
+    QEMU_ARCH_ALL)
+SRST
+``-use-usb-mouse-instead-of-tablet``
+    When the machine automatically creates a USB tablet, create a USB
+    mouse instead. The default USB keyboard is still created. The USB
+    mouse provides relative pointer input instead of absolute tablet
+    coordinates.
+
+    Graphical frontends need to capture the pointer for relative input.
+    With GTK, click the guest display or use the Grab Input menu item
+    (Ctrl-Alt-G) to capture it. For reliable pointer capture with GTK
+    on a Wayland desktop that also provides XWayland, start QEMU with
+    ``GDK_BACKEND=x11``.
+
+    This option only changes automatically created input devices and
+    does not enable USB or override ``-nodefaults``. Explicitly requested
+    USB devices, for example via ``-device`` or ``-usbdevice``, are
+    unaffected.
+ERST
+
 DEF("usb", 0, QEMU_OPTION_usb,
     "-usb            enable on-board USB host controller (if not enabled by default)\n",
     QEMU_ARCH_ALL)
@@ -2252,7 +2294,7 @@ DEF("display", HAS_ARG, QEMU_OPTION_display,
 #endif
 #if defined(CONFIG_SDL)
     "-display sdl[,gl=on|core|es|off][,grab-mod=<mod>][,show-cursor=on|off]\n"
-    "            [,window-close=on|off]\n"
+    "            [,window-close=on|off][,zoom-to-fit=on|off]\n"
 #endif
 #if defined(CONFIG_GTK)
     "-display gtk[,clipboard=on|off][,full-screen=on|off][,gl=on|off]\n"
@@ -2335,6 +2377,11 @@ SRST
         ``show-cursor=on|off`` :  Force showing the mouse cursor
 
         ``window-close=on|off`` : Allow to quit qemu with window close button
+
+        ``zoom-to-fit=on|off`` : Let the user resize the window and scale
+        the video output to it. Off: the window keeps the guest's size
+        and follows the guest's mode changes. Defaults to "on" when the
+        display device can follow the window size (virtio-gpu), else "off"
 
     ``gtk``
         Display video output in a GTK window. This interface provides
@@ -2559,7 +2606,7 @@ SRST
 ERST
 
 DEF("vga", HAS_ARG, QEMU_OPTION_vga,
-    "-vga [std|cirrus|vmware|qxl|xenfb|tcx|cg3|virtio|none]\n"
+    "-vga [std|cirrus|vmware|qxl|xenfb|tcx|cg3|cg14|cg6|virtio|ati|quadro2|none]\n"
     "                select video card type\n", QEMU_ARCH_ALL)
 SRST
 ``-vga type``
@@ -2583,6 +2630,12 @@ SRST
         sufficiently recent XFree86/XOrg server or Windows guest with a
         driver for this card.
 
+    ``ati``
+        ATI Rage 128 Pro, Radeon RV100, or ES1000 compatible adapter.
+
+    ``quadro2``
+        NVIDIA Quadro2 Pro compatible adapter.
+
     ``qxl``
         QXL paravirtual graphic card. It is VGA compatible (including
         VESA 2.0 VBE support). Works best with qxl guest drivers
@@ -2596,9 +2649,24 @@ SRST
 
     ``cg3``
         (sun4m only) Sun cgthree framebuffer. This is a simple 8-bit
-        framebuffer for sun4m machines available in both 1024x768
-        (OpenBIOS) and 1152x900 (OBP) resolutions aimed at people
-        wishing to run older Solaris versions.
+        framebuffer for sun4m machines, aimed at people wishing to run
+        SunOS 4 and older Solaris versions. Its resolution is 1024x768
+        unless ``-g`` gives another one.
+
+    ``cg14``
+        (SS-10/20 only) Sun cgfourteen framebuffer on a VSIMM, with a
+        register-level SX accelerator. The resolution follows the size
+        of the video RAM, as it does on real boards: 1280x1024 with the
+        default 8 MB and 1152x900 with ``-global sun-cg14.vram-size=4194304``.
+        ``-g`` can select 1024x768, 1152x900, 1280x1024 or 1600x1280.
+        It needs a Sun boot ROM (``-bios``): OpenBIOS has no FCode for it.
+
+    ``cg6``
+        (sun4m only) Sun cgsix (GX) SBus framebuffer: 8-bit colour with a
+        hardware cursor and the FBC blitter, rectangle fill and glyph
+        operations, for guests such as SunOS 4 that know neither the TCX
+        nor the cg14. 1152x900 by default; ``-g`` can select 1024x768,
+        1152x900, 1280x1024 or 1600x1200.
 
     ``virtio``
         Virtio VGA card.
@@ -2625,8 +2693,9 @@ SRST
 
     For SPARC with the TCX graphics device, the default is 1024x768x8
     with the option of 1024x768x24. For cgthree, the default is
-    1024x768x8 with the option of 1152x900x8 for people who wish to use
-    OBP.
+    1024x768x8, and any other size from 640x480 up to 8 MB of pixels
+    works with a width that 8 divides, such as 1152x900x8 or
+    1920x1080x8.
 ERST
 
 #ifdef CONFIG_VNC
@@ -2810,6 +2879,50 @@ SRST
     ``power-control=on|off``
         Permit the remote client to issue shutdown, reboot or reset power
         control requests.
+ERST
+
+#ifdef CONFIG_RDP
+DEF("rdp", HAS_ARG, QEMU_OPTION_rdp,
+    "-rdp [host:]port[,tls=on|off][,tls-key=file][,password-secret=id]\n"
+    "                [,plain-login=on|off][,display=id[,head=n]]\n"
+    "                RDP server on the given TCP port\n", QEMU_ARCH_ALL)
+#endif
+SRST
+``-rdp [host:]port[,option[,option[,...]]]``
+    Serve the guest's screen, keyboard and mouse to RDP clients on the
+    given TCP port, for example ``-rdp localhost:3389``. Like ``-vnc``, it
+    replaces the local window unless ``-display`` asks for one too. One
+    client has the screen at a time; a new client takes it over once it
+    has logged on. The keyboard is sent as scancodes, so the guest's own
+    layout applies. ``ui/rdp/README.md`` lists the clients it is tested
+    with.
+
+    The server comes from ntrdps (see ``ui/rdp/README.md``). Its log goes
+    to the trace events ``rdp_*`` (``-trace 'rdp_*'``).
+
+    ``tls=on|off``
+        Offer TLS 1.2 to clients that ask for it (default on). Clients
+        that ask for nothing get plain RDP either way. The certificate is
+        self-signed: clients ask once whether to trust it.
+
+    ``tls-key=file``
+        The TLS private key (P-256, PEM or DER). A file that does not
+        exist yet gets a new key, so the certificate stays the same from
+        run to run. Without it, each run makes a new key.
+
+    ``password-secret=id``
+        Ask for the password of the ``secret`` object id before a client
+        gets the screen. Clients that send a saved password log on with
+        it; the others get a box that asks for it. Without this option
+        anyone who reaches the port gets the screen.
+
+    ``plain-login=on|off``
+        With ``off``, only TLS clients may log on, so the password never
+        crosses the network in clear (default on). Needs
+        ``password-secret`` and ``tls=on``.
+
+    ``display=id[,head=n]``
+        The graphics device to serve (default: the first console).
 ERST
 
 ARCHHEADING(, QEMU_ARCH_I386)
@@ -4096,9 +4209,9 @@ DEF("chardev", HAS_ARG, QEMU_OPTION_chardev,
     "-chardev null,id=id[,mux=on|off][,logfile=PATH][,logappend=on|off]\n"
     "-chardev socket,id=id[,host=host],port=port[,to=to][,ipv4=on|off][,ipv6=on|off][,nodelay=on|off]\n"
     "         [,server=on|off][,wait=on|off][,telnet=on|off][,websocket=on|off][,reconnect-ms=milliseconds][,mux=on|off]\n"
-    "         [,logfile=PATH][,logappend=on|off][,tls-creds=ID][,tls-authz=ID] (tcp)\n"
+    "         [,modemctl=on|off][,logfile=PATH][,logappend=on|off][,tls-creds=ID][,tls-authz=ID] (tcp)\n"
     "-chardev socket,id=id,path=path[,server=on|off][,wait=on|off][,telnet=on|off][,websocket=on|off][,reconnect-ms=milliseconds]\n"
-    "         [,mux=on|off][,logfile=PATH][,logappend=on|off][,abstract=on|off][,tight=on|off] (unix)\n"
+    "         [,modemctl=on|off][,mux=on|off][,logfile=PATH][,logappend=on|off][,abstract=on|off][,tight=on|off] (unix)\n"
     "-chardev udp,id=id[,host=host],port=port[,localaddr=localaddr]\n"
     "         [,localport=localport][,ipv4=on|off][,ipv6=on|off][,mux=on|off]\n"
     "         [,logfile=PATH][,logappend=on|off]\n"
@@ -4106,6 +4219,8 @@ DEF("chardev", HAS_ARG, QEMU_OPTION_chardev,
     "-chardev vc,id=id[[,width=width][,height=height]][[,cols=cols][,rows=rows]]\n"
     "         [,mux=on|off][,logfile=PATH][,logappend=on|off][,encoding=ENCODING]\n"
     "-chardev ringbuf,id=id[,size=size][,logfile=PATH][,logappend=on|off]\n"
+    "-chardev bbs,id=id[,dir=PATH][,net=on|off][,ssh-keys=on|off]\n"
+    "         [,rtscts=on|off][,xonxoff=on|off][,baud=on|off]\n"
     "-chardev file,id=id,path=path[,input-path=input-file][,mux=on|off][,logfile=PATH][,logappend=on|off]\n"
     "-chardev pipe,id=id,path=path[,mux=on|off][,logfile=PATH][,logappend=on|off]\n"
 #ifdef _WIN32
@@ -4142,7 +4257,7 @@ The general form of a character device option is:
     Backend is one of: ``null``, ``socket``, ``udp``, ``msmouse``, ``hub``,
     ``vc``, ``ringbuf``, ``file``, ``pipe``, ``console``, ``serial``,
     ``pty``, ``stdio``, ``braille``, ``parallel``,
-    ``spicevmc``, ``spiceport``, ``dbus``. The specific backend will
+    ``spicevmc``, ``spiceport``, ``dbus``, ``bbs``. The specific backend will
     determine the applicable options.
 
     Use ``-chardev help`` to print all available chardev backend types.
@@ -4212,7 +4327,7 @@ The available backends are:
     A void device. This device will not emit any data, and will drop any
     data it receives. The null backend does not take any options.
 
-``-chardev socket,id=id[,TCP options or unix options][,server=on|off][,wait=on|off][,telnet=on|off][,websocket=on|off][,reconnect-ms=milliseconds][,tls-creds=id][,tls-authz=id]``
+``-chardev socket,id=id[,TCP options or unix options][,server=on|off][,wait=on|off][,telnet=on|off][,websocket=on|off][,reconnect-ms=milliseconds][,modemctl=on|off][,tls-creds=id][,tls-authz=id]``
     Create a two-way stream socket, which can be either a TCP or a unix
     socket. A unix socket will be created if ``path`` is specified.
     Behaviour is undefined if TCP options are specified for a unix
@@ -4228,6 +4343,11 @@ The available backends are:
 
     ``websocket=on|off`` specifies that the socket uses WebSocket protocol for
     communication.
+
+    ``modemctl=on|off`` lets the guest's serial port control the socket
+    like a modem line. When the guest lowers DTR, QEMU hangs up, and it
+    refuses new connections while DTR stays low. DCD (carrier detect)
+    is on while a peer is connected.
 
     ``reconnect-ms`` sets the timeout for reconnecting on non-server
     sockets when the remote end goes away. qemu will delay this many
@@ -4364,6 +4484,41 @@ The available backends are:
 ``-chardev ringbuf,id=id[,size=size]``
     Create a ring buffer with fixed size ``size``. size must be a power
     of two and defaults to ``64K``.
+
+``-chardev bbs,id=id[,dir=PATH][,net=on|off][,ssh-keys=on|off][,rtscts=on|off][,xonxoff=on|off][,baud=on|off]``
+    The LEMU BBS: a command line for the guest's terminal program, with
+    a ``lemu>`` prompt. From there the guest moves files to and from the
+    host folder ``dir`` with ZMODEM (``sz``, ``rz``), YMODEM (``sb``,
+    ``rb``), XMODEM (``sx``, ``rx``) and Kermit (``kermit``), and logs
+    in to other computers with ``telnet`` and ``ssh``. ``help`` lists
+    the commands. A terminal program can also dial a telnet host with
+    ``ATDT host:port``, like with a modem. Lowering DTR hangs up.
+
+    Like a Hayes modem, ``+++`` with a second of quiet before and after
+    stops the command that runs (a transfer is cancelled) and answers
+    ``OK``. After telnet or ssh the connection stays: ``ATO`` goes back
+    to it, ``ATH`` hangs up. ``ATS2`` and ``ATS12`` set the character
+    and the quiet time. The prompt also takes ``ATE``, ``ATV``, ``ATQ``,
+    ``ATZ`` and the other commands of init strings.
+
+    Without ``dir`` there are no file transfers. ``net=off`` turns off
+    telnet and ssh. ``ssh-keys=on`` lets ssh log in with the host
+    user's keys and ssh agent, and use their ssh configuration and
+    ``known_hosts``; by default ssh asks for a password.
+
+    Flow control: with ``rtscts=on`` (the default) the BBS sends nothing
+    while the guest holds RTS low, and it lowers CTS while its input is
+    almost full. A guest that never raises RTS is not held.
+    ``xonxoff=on`` does the same with XOFF and XON in the data, but not
+    during XMODEM and YMODEM; telnet and ssh then do not get Ctrl-S and
+    Ctrl-Q. The ``flow`` command and ``AT&K`` change it for the session.
+
+    ``baud=on`` makes the BBS send no faster than the speed the guest
+    set on its serial port, like a real line: at 2400 baud, text comes
+    at 240 characters a second. Before the guest sets a speed, the BBS
+    uses 9600. What the guest sends is not slowed. By default the speed
+    does not matter: any speed works, and the BBS sends as fast as the
+    guest takes the bytes.
 
 ``-chardev file,id=id,path=path[,input-path=input-path]``
     Log all traffic received from the guest to a file.
@@ -4968,6 +5123,11 @@ SRST
     ``msmouse``
         Three button serial mouse. Configure the guest to use Microsoft
         protocol.
+
+    ``bbs[:dir]``
+        The LEMU BBS: a ``lemu>`` command line for the guest's terminal
+        program, with file transfers to and from the host folder
+        ``dir``, telnet and ssh. See ``-chardev bbs``.
 ERST
 
 DEF("parallel", HAS_ARG, QEMU_OPTION_parallel, \
@@ -5024,6 +5184,30 @@ SRST
     Like ``-qmp`` but uses pretty JSON formatting.
 ERST
 
+DEF("mcp", HAS_ARG, QEMU_OPTION_mcp, \
+    "-mcp on|off|dev  MCP server for AI agents (default: on)\n"
+    "-mcp-bridge      as the first option: run the lemu-mcp bridge, not a VM\n",
+    QEMU_ARCH_ALL)
+SRST
+``-mcp on|off|dev``
+    Offer the Model Context Protocol (MCP) to AI agents, so they can
+    look at the screen and drive the keyboard and mouse.  By default
+    lemu opens ``/tmp/lemu-$UID/<pid>.sock`` and describes the VM in
+    ``/tmp/lemu-$UID/<pid>.json``; the directory is only open to the
+    user.  On Windows the directory is ``%LOCALAPPDATA%\lemu``.
+    ``-mcp off`` turns this off.  ``-mcp dev`` uses the given
+    character device instead of the default socket, for example::
+
+        -mcp unix:vm.mcp,server=on,wait=off
+
+    MCP is off under ``-qtest``.
+
+``-mcp-bridge``
+    As the first option, this runs the ``lemu-mcp`` bridge instead of a
+    VM: one MCP server on stdin and stdout for all running VMs, the
+    program an agent starts.
+ERST
+
 DEF("mon", HAS_ARG, QEMU_OPTION_mon, \
     "-mon [chardev=]name[,mode="
 #ifdef CONFIG_HMP
@@ -5069,6 +5253,18 @@ SRST
     port 0xe9; writing to that I/O port sends output to this device. The
     default device is ``vc`` in graphical mode and ``stdio`` in non
     graphical mode.
+ERST
+
+DEF("debug-port", HAS_ARG, QEMU_OPTION_debug_port, \
+    "-debug-port dev redirect the ACPI debug port to char device 'dev'\n",
+    QEMU_ARCH_IA64)
+SRST
+``-debug-port dev``
+    Redirect the IA-64 ACPI debug port to host character device dev
+    (same devices as the serial port).  At most one debug port can be
+    configured.  Use ``-debug-port none`` to suppress the debug port.
+    Raw TCP debug ports default to ``nodelay=on,ipv4=on,ipv6=off``
+    unless those options are specified explicitly.
 ERST
 
 DEF("pidfile", HAS_ARG, QEMU_OPTION_pidfile, \
@@ -5366,7 +5562,7 @@ DEF("icount", HAS_ARG, QEMU_OPTION_icount, \
 SRST
 ``-icount [shift=N|auto][,align=on|off][,sleep=on|off][,rr=record|replay,rrfile=filename[,rrsnapshot=snapshot]]``
     Enable virtual instruction counter. The virtual cpu will execute one
-    instruction every 2^N ns of virtual time. If ``auto`` is specified
+    instruction every 2^N ns of virtual time, N from 0 to 11. If ``auto`` is specified
     then the virtual cpu speed will be automatically adjusted to keep
     virtual time within a few seconds of real time.
 

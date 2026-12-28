@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
 config PAM
     bool
 
@@ -18,6 +19,10 @@ config RAVEN_PCI
     bool
     select PCI
     select OR_IRQ
+
+config MPC105_PCI
+    bool
+    select PCI
 
 config GRACKLE_PCI
     select PCI
@@ -96,10 +101,34 @@ config MV64361
     bool
     select PCI
     select I8259
+    select MV643XX_ETH
 
 config DINO
     bool
     select PCI
+
+config HP_SBA_IOMMU
+    bool
+
+config HP_LBA_CONFIG
+    bool
+
+config HP_IO_SAPIC
+    bool
+
+config HP_ZX1_IOMMU
+    bool
+    select HP_SBA_IOMMU
+
+config HP_ZX1_MIO
+    bool
+    default y if IA64 && TEST_DEVICES
+    select HP_ZX1_IOMMU
+
+config HP_ZX1_IOA
+    bool
+    default y if IA64 && TEST_DEVICES
+    select HP_IO_SAPIC
 
 config ASTRO
     bool

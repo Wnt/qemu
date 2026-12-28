@@ -46,11 +46,28 @@ struct HppaMachineState {
 
     DeviceState *lasi_dev;
     uint64_t memsplit_addr;
+    bool legacy_fw;
+    bool hpux_idle;
+    bool hpux_x11_pace;
+    bool sba_pluto;
 };
 
 #define MIN_SEABIOS_HPPA_VERSION 26 /* require at least this fw version */
 
 #define HPA_POWER_BUTTON        (FIRMWARE_END - 0x10)
+
+/*
+ * SeaBIOS-hppa 25 and older want the CPUs at 0xfffb0000 and the fw_cfg port
+ * at 0xfffa0000, as in QEMU 11.1.  Version 26 and later take both addresses
+ * from registers.  The "legacy-fw" machine option selects the old layout.
+ */
+#define LEGACY_CPU_HPA                  0xfffb0000
+#define LEGACY_FW_CFG_IO_BASE           0xfffa0000
+#define LEGACY_MIN_SEABIOS_HPPA_VERSION 22
+
+static hwaddr fw_cfg_io_base = FW_CFG_IO_BASE;
+static unsigned int min_fw_version = MIN_SEABIOS_HPPA_VERSION;
+
 static hwaddr soft_power_reg;
 
 static void hppa_powerdown_req(Notifier *n, void *opaque)
@@ -217,7 +234,7 @@ static FWCfgState *create_fw_cfg(MachineState *ms, PCIBus *pci_bus,
     fw_cfg_add_i16(fw_cfg, FW_CFG_MAX_CPUS, HPPA_MAX_CPUS);
     fw_cfg_add_i64(fw_cfg, FW_CFG_RAM_SIZE, ms->ram_size);
 
-    val = cpu_to_le64(MIN_SEABIOS_HPPA_VERSION);
+    val = cpu_to_le64(min_fw_version);
     fw_cfg_add_file(fw_cfg, "/etc/firmware-min-version",
                     g_memdup2(&val, sizeof(val)), sizeof(val));
 
@@ -236,6 +253,12 @@ static FWCfgState *create_fw_cfg(MachineState *ms, PCIBus *pci_bus,
     val = cpu_to_le64(hpm->memsplit_addr);
     fw_cfg_add_file(fw_cfg, "/etc/hppa/memsplit-addr",
                     g_memdup2(&val, sizeof(val)), sizeof(val));
+
+    if (hpm->sba_pluto) {
+        val = cpu_to_le64(1);
+        fw_cfg_add_file(fw_cfg, "/etc/hppa/sba-pluto",
+                        g_memdup2(&val, sizeof(val)), sizeof(val));
+    }
 
     val = cpu_to_le64(soft_power_reg);
     fw_cfg_add_file(fw_cfg, "/etc/hppa/power-button-addr",
@@ -297,9 +320,18 @@ static TranslateFn *machine_HP_common_init_cpus(MachineState *machine,
     struct HppaMachineState *hpm;
     hwaddr splitaddr;
 
+    hpm = HPPA_COMMON_MACHINE(machine);
+    if (hpm->legacy_fw) {
+        initial_cpu_hpa = LEGACY_CPU_HPA;
+        fw_cfg_io_base = LEGACY_FW_CFG_IO_BASE;
+        min_fw_version = LEGACY_MIN_SEABIOS_HPPA_VERSION;
+    }
+
     /* Create CPUs.  */
     for (unsigned int i = 0; i < smp_cpus; i++) {
         cpu[i] = HPPA_CPU(cpu_create(machine->cpu_type));
+        cpu[i]->hpux_idle = hpm->hpux_idle;
+        cpu[i]->hpux_x11_pace = hpm->hpux_x11_pace;
         cpu[i]->env.cpu_hpa = initial_cpu_hpa + i * 0x1000;
     }
 
@@ -446,19 +478,24 @@ static void machine_HP_common_init_tail(MachineState *machine, PCIBus *pci_bus,
     if (!lasi_dev && machine->enable_graphics && defaults_enabled()) {
         USBBus *usb_bus;
         if (create_diva) {
-            pci_create_simple(pci_bus, -1, "pci-ohci");
+            /*
+             * HP-UX 11.31 (pluto) takes only some OHCIs, such as the NEC
+             * uPD720101 of the rp34x0, not the Apple one.
+             */
+            pci_create_simple(pci_bus, -1,
+                              hpm->sba_pluto ? "nec-usb-ohci" : "pci-ohci");
         }
         usb_bus = USB_BUS(object_resolve_type_unambiguous(TYPE_USB_BUS,
                                                           &error_abort));
-        usb_create_simple(usb_bus, "usb-kbd");
-        usb_create_simple(usb_bus, "usb-mouse");
+        usb_create_default_input(usb_bus, "usb-kbd");
+        usb_create_default_input(usb_bus, "usb-mouse");
     }
 
     /* register power switch emulation */
     qemu_register_powerdown_notifier(&hppa_system_powerdown_notifier);
 
     /* fw_cfg configuration interface */
-    create_fw_cfg(machine, pci_bus, translate(NULL, FW_CFG_IO_BASE));
+    create_fw_cfg(machine, pci_bus, translate(NULL, fw_cfg_io_base));
 
     /* Load firmware.  Given that this is not "real" firmware,
        but one explicitly written for the emulation, we might as
@@ -783,7 +820,7 @@ static void machine_HP_B160L_init(MachineState *machine)
     machine_HP_common_init_tail(machine, pci_bus, translate, false);
 }
 
-static AstroState *astro_init(bool is_a400)
+static AstroState *astro_init(bool is_a400, bool pluto)
 {
     DeviceState *dev;
 
@@ -795,6 +832,7 @@ static AstroState *astro_init(bool is_a400)
                              &error_abort);
     object_property_set_bool(OBJECT(dev), "elroy1-on-rope2", is_a400,
                              &error_abort);
+    object_property_set_bool(OBJECT(dev), "pluto", pluto, &error_abort);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
 
     return ASTRO_CHIP(dev);
@@ -823,7 +861,7 @@ static void machine_HP_C3700_init(MachineState *machine)
     }
 
     /* Init Astro and the Elroys (PCI host bus chips).  */
-    astro = astro_init(!is_C3700);
+    astro = astro_init(!is_C3700, HPPA_COMMON_MACHINE(machine)->sba_pluto);
     astro_dev = DEVICE(astro);
     memory_region_add_subregion(addr_space, translate(NULL, ASTRO_HPA),
                                 sysbus_mmio_get_region(
@@ -857,7 +895,10 @@ static void machine_HP_C3700_init(MachineState *machine)
 
     /* SCSI disk setup. */
     if (drive_get_max_bus(IF_SCSI) >= 0) {
-        DeviceState *dev = DEVICE(pci_create_simple(pci_bus, -1, "lsi53c895a"));
+        /* HP-UX 11.31 (the Pluto A400) has no driver for the 53C895A */
+        DeviceState *dev = DEVICE(pci_create_simple(pci_bus, -1,
+                               HPPA_COMMON_MACHINE(machine)->sba_pluto ?
+                               "lsi53c875" : "lsi53c895a"));
         lsi53c8xx_handle_legacy_cmdline(dev);
     }
 
@@ -939,7 +980,7 @@ static void hppa_machine_reset(MachineState *ms, ResetType type)
     cpu[0]->env.gr[23] = cpu[0]->env.initrd_base;
     cpu[0]->env.gr[22] = cpu[0]->env.initrd_end;
     cpu[0]->env.gr[21] = smp_cpus;
-    cpu[0]->env.gr[19] = FW_CFG_IO_BASE;
+    cpu[0]->env.gr[19] = fw_cfg_io_base;
 
     /* reset static fields to avoid starting Linux kernel & initrd on reboot */
     cpu[0]->env.kernel_entry = 0;
@@ -957,6 +998,52 @@ static void hppa_nmi(NMIState *ns)
     }
 }
 
+static bool hppa_get_legacy_fw(Object *obj, Error **errp)
+{
+    return HPPA_COMMON_MACHINE(obj)->legacy_fw;
+}
+
+static void hppa_set_legacy_fw(Object *obj, bool value, Error **errp)
+{
+    HPPA_COMMON_MACHINE(obj)->legacy_fw = value;
+}
+
+static bool hppa_get_hpux_idle(Object *obj, Error **errp)
+{
+    return HPPA_COMMON_MACHINE(obj)->hpux_idle;
+}
+
+static void hppa_set_hpux_idle(Object *obj, bool value, Error **errp)
+{
+    HPPA_COMMON_MACHINE(obj)->hpux_idle = value;
+}
+
+static bool hppa_get_hpux_x11_pace(Object *obj, Error **errp)
+{
+    return HPPA_COMMON_MACHINE(obj)->hpux_x11_pace;
+}
+
+static void hppa_set_hpux_x11_pace(Object *obj, bool value, Error **errp)
+{
+    HPPA_COMMON_MACHINE(obj)->hpux_x11_pace = value;
+}
+
+static bool hppa_get_sba_pluto(Object *obj, Error **errp)
+{
+    return HPPA_COMMON_MACHINE(obj)->sba_pluto;
+}
+
+static void hppa_set_sba_pluto(Object *obj, bool value, Error **errp)
+{
+    HPPA_COMMON_MACHINE(obj)->sba_pluto = value;
+}
+
+static void hppa_machine_instance_init(Object *obj)
+{
+    HPPA_COMMON_MACHINE(obj)->hpux_idle = true;
+    HPPA_COMMON_MACHINE(obj)->hpux_x11_pace = true;
+}
+
 static void hppa_machine_common_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -971,6 +1058,21 @@ static void hppa_machine_common_class_init(ObjectClass *oc, const void *data)
     mc->default_nic = "tulip";
 
     nc->raise_nmi = hppa_nmi;
+
+    object_class_property_add_bool(oc, "legacy-fw", hppa_get_legacy_fw,
+                                   hppa_set_legacy_fw);
+    object_class_property_set_description(oc, "legacy-fw",
+        "Put the CPUs and fw_cfg where SeaBIOS-hppa 25 and older expect them");
+    object_class_property_add_bool(oc, "hpux-idle", hppa_get_hpux_idle,
+                                   hppa_set_hpux_idle);
+    object_class_property_set_description(oc, "hpux-idle",
+        "Halt the CPU in the HP-UX 9.05, 10.20, 11.00, 11.11, 11.23 and 11.31 "
+        "idle loops instead of spinning");
+    object_class_property_add_bool(oc, "hpux-x11-pace", hppa_get_hpux_x11_pace,
+                                   hppa_set_hpux_x11_pace);
+    object_class_property_set_description(oc, "hpux-x11-pace",
+        "Slow down the timer calibration of the HP-UX 9.x, 10.20 and 11.00 "
+        "X servers, which divide by zero when the CPU is fast");
 }
 
 static void HP_B160L_machine_init_class_init(ObjectClass *oc, const void *data)
@@ -989,6 +1091,12 @@ static void HP_B160L_machine_init_class_init(ObjectClass *oc, const void *data)
     mc->default_ram_size = 512 * MiB;
 }
 
+/* HP-UX 11.23 c8xx SCRIPTS select a target twice and tag no-data commands. */
+static GlobalProperty hppa_astro_compat[] = {
+    { "lsi53c895a", "select-continue", "on" },
+    { "lsi53c895a", "wait-complete", "on" },
+};
+
 static void HP_C3700_machine_init_class_init(ObjectClass *oc, const void *data)
 {
     static const char * const valid_cpu_types[] = {
@@ -1003,6 +1111,8 @@ static void HP_C3700_machine_init_class_init(ObjectClass *oc, const void *data)
     mc->init = machine_HP_C3700_init;
     mc->max_cpus = HPPA_MAX_CPUS;
     mc->default_ram_size = 1024 * MiB;
+    compat_props_add(mc->compat_props, hppa_astro_compat,
+                     G_N_ELEMENTS(hppa_astro_compat));
 }
 
 static void HP_A400_machine_init_class_init(ObjectClass *oc, const void *data)
@@ -1019,6 +1129,13 @@ static void HP_A400_machine_init_class_init(ObjectClass *oc, const void *data)
     mc->init = machine_HP_A400_init;
     mc->max_cpus = HPPA_MAX_CPUS;
     mc->default_ram_size = 1024 * MiB;
+    compat_props_add(mc->compat_props, hppa_astro_compat,
+                     G_N_ELEMENTS(hppa_astro_compat));
+
+    object_class_property_add_bool(oc, "pluto", hppa_get_sba_pluto,
+                                   hppa_set_sba_pluto);
+    object_class_property_set_description(oc, "pluto",
+        "Show the Astro as a Pluto (zx1) SBA, as HP-UX 11.31 wants");
 }
 
 /*
@@ -1060,6 +1177,7 @@ static const TypeInfo hppa_machine_types[] = {
         .name           = TYPE_HPPA_COMMON_MACHINE,
         .parent         = TYPE_MACHINE,
         .instance_size  = sizeof(HppaMachineState),
+        .instance_init  = hppa_machine_instance_init,
         .class_init     = hppa_machine_common_class_init,
         .abstract       = true,
         .interfaces = (const InterfaceInfo[]) {

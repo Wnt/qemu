@@ -31,6 +31,7 @@
 #include "chardev/char-serial.h"
 #include "qapi/error.h"
 #include "qemu/timer.h"
+#include "qemu/main-loop.h"
 #include "system/reset.h"
 #include "system/runstate.h"
 #include "qemu/error-report.h"
@@ -187,34 +188,47 @@ static void serial_update_parameters(SerialState *s)
     trace_serial_update_parameters(speed, parity, data_bits, stop_bits);
 }
 
+/* The modem status inputs take new levels; changes set the delta bits */
+static void serial_set_msr_inputs(SerialState *s, uint8_t status)
+{
+    uint8_t omsr = s->msr;
+    uint8_t delta = (status ^ omsr) >> 4;
+
+    /* UART_MSR_TERI only if change was from 1 -> 0 */
+    if (!(omsr & UART_MSR_RI)) {
+        delta &= ~UART_MSR_TERI;
+    }
+    s->msr = status | (omsr & UART_MSR_ANY_DELTA) | delta;
+    if (s->msr != omsr) {
+        serial_update_irq(s);
+    }
+}
+
+/* In loopback the modem control outputs drive the modem status inputs */
+static uint8_t serial_loop_msr(SerialState *s)
+{
+    return (s->mcr & 0x0c) << 4 | (s->mcr & 0x02) << 3 | (s->mcr & 0x01) << 5;
+}
+
 static void serial_update_msl(SerialState *s)
 {
-    uint8_t omsr;
     int flags;
 
     timer_del(s->modem_status_poll);
 
+    if (s->loopback_msr && (s->mcr & UART_MCR_LOOP)) {
+        return;
+    }
     if (qemu_chr_fe_ioctl(&s->chr, CHR_IOCTL_SERIAL_GET_TIOCM,
                           &flags) == -ENOTSUP) {
         s->poll_msl = -1;
         return;
     }
 
-    omsr = s->msr;
-
-    s->msr = (flags & CHR_TIOCM_CTS) ? s->msr | UART_MSR_CTS : s->msr & ~UART_MSR_CTS;
-    s->msr = (flags & CHR_TIOCM_DSR) ? s->msr | UART_MSR_DSR : s->msr & ~UART_MSR_DSR;
-    s->msr = (flags & CHR_TIOCM_CAR) ? s->msr | UART_MSR_DCD : s->msr & ~UART_MSR_DCD;
-    s->msr = (flags & CHR_TIOCM_RI) ? s->msr | UART_MSR_RI : s->msr & ~UART_MSR_RI;
-
-    if (s->msr != omsr) {
-         /* Set delta bits */
-         s->msr = s->msr | ((s->msr >> 4) ^ (omsr >> 4));
-         /* UART_MSR_TERI only if change was from 1 -> 0 */
-         if ((s->msr & UART_MSR_TERI) && !(omsr & UART_MSR_RI))
-             s->msr &= ~UART_MSR_TERI;
-         serial_update_irq(s);
-    }
+    serial_set_msr_inputs(s, (flags & CHR_TIOCM_CTS ? UART_MSR_CTS : 0) |
+                             (flags & CHR_TIOCM_DSR ? UART_MSR_DSR : 0) |
+                             (flags & CHR_TIOCM_CAR ? UART_MSR_DCD : 0) |
+                             (flags & CHR_TIOCM_RI ? UART_MSR_RI : 0));
 
     /* The real 16550A apparently has a 250ns response latency to line status changes.
        We'll be lazy and poll only every 10ms, and only poll it at all if MSI interrupts are turned on */
@@ -232,6 +246,25 @@ static gboolean serial_watch_cb(void *do_not_use, GIOCondition cond,
     s->watch_tag = 0;
     serial_xmit(s);
     return G_SOURCE_REMOVE;
+}
+
+/*
+ * thre-defer: a real UART raises THRE a bit time or more after a write to
+ * THR. QEMU sends the byte at once, so THRE comes while the guest is still
+ * in the code that wrote THR. The OS/2 PowerPC serial driver marks the
+ * transmitter busy after its write: an interrupt that comes before that
+ * finds nothing to do, and the driver then waits for one forever. With
+ * thre-defer the interrupt comes from the main loop, after the guest's
+ * write.
+ */
+static void serial_thre_bh(void *opaque)
+{
+    SerialState *s = opaque;
+
+    if ((s->lsr & UART_LSR_THRE) && !s->thr_ipending) {
+        s->thr_ipending = 1;
+        serial_update_irq(s);
+    }
 }
 
 static void serial_xmit(SerialState *s)
@@ -252,8 +285,12 @@ static void serial_xmit(SerialState *s)
                 s->lsr |= UART_LSR_THRE;
             }
             if ((s->lsr & UART_LSR_THRE) && !s->thr_ipending) {
-                s->thr_ipending = 1;
-                serial_update_irq(s);
+                if (s->thre_defer) {
+                    qemu_bh_schedule(s->thre_bh);
+                } else {
+                    s->thr_ipending = 1;
+                    serial_update_irq(s);
+                }
             }
         }
 
@@ -407,6 +444,10 @@ static void serial_ioport_write(void *opaque, hwaddr addr, uint64_t val,
         }
         break;
     case 2:
+        if (!s->fifo) {
+            /* A 16450 has no FCR: the write goes nowhere. */
+            break;
+        }
         /* Did the enable/disable flag change? If so, make sure FIFOs get flushed */
         if ((val ^ s->fcr) & UART_FCR_FE) {
             val |= UART_FCR_XFR | UART_FCR_RFR;
@@ -447,8 +488,20 @@ static void serial_ioport_write(void *opaque, hwaddr addr, uint64_t val,
         {
             int old_mcr = s->mcr;
             s->mcr = val & 0x1f;
-            if (val & UART_MCR_LOOP)
+            if (val & UART_MCR_LOOP) {
+                if (s->loopback_msr) {
+                    serial_set_msr_inputs(s, serial_loop_msr(s));
+                }
                 break;
+            }
+            if (s->loopback_msr && (old_mcr & UART_MCR_LOOP)) {
+                /* the modem status inputs follow the line again */
+                if (s->poll_msl < 0) {
+                    serial_set_msr_inputs(s, s->modem_inputs);
+                } else {
+                    serial_update_msl(s);
+                }
+            }
 
             if (s->poll_msl >= 0 && old_mcr != s->mcr) {
                 serial_update_tiocm(s);
@@ -529,21 +582,20 @@ static uint64_t serial_ioport_read(void *opaque, hwaddr addr, unsigned size)
         }
         break;
     case 6:
-        if (s->mcr & UART_MCR_LOOP) {
+        if (!s->loopback_msr && (s->mcr & UART_MCR_LOOP)) {
             /* in loopback, the modem output pins are connected to the
                inputs */
-            ret = (s->mcr & 0x0c) << 4;
-            ret |= (s->mcr & 0x02) << 3;
-            ret |= (s->mcr & 0x01) << 5;
-        } else {
-            if (s->poll_msl >= 0)
-                serial_update_msl(s);
-            ret = s->msr;
-            /* Clear delta bits & msr int after read, if they were set */
-            if (s->msr & UART_MSR_ANY_DELTA) {
-                s->msr &= 0xF0;
-                serial_update_irq(s);
-            }
+            ret = serial_loop_msr(s);
+            break;
+        }
+        if (s->poll_msl >= 0) {
+            serial_update_msl(s);
+        }
+        ret = s->msr;
+        /* Clear delta bits & msr int after read, if they were set */
+        if (s->msr & UART_MSR_ANY_DELTA) {
+            s->msr &= 0xF0;
+            serial_update_irq(s);
         }
         break;
     case 7:
@@ -853,7 +905,7 @@ const VMStateDescription vmstate_serial = {
     }
 };
 
-static void serial_reset(void *opaque)
+void serial_reset(void *opaque)
 {
     SerialState *s = opaque;
     g_clear_handle_id(&s->watch_tag, g_source_remove);
@@ -863,7 +915,7 @@ static void serial_reset(void *opaque)
     s->iir = UART_IIR_NO_INT;
     s->lcr = 0;
     s->lsr = UART_LSR_TEMT | UART_LSR_THRE;
-    s->msr = UART_MSR_DCD | UART_MSR_DSR | UART_MSR_CTS;
+    s->msr = s->modem_inputs;
     /* Default to 9600 baud, 1 start bit, 8 data bits, 1 stop bit, no parity. */
     s->divider = 0x0C;
     s->mcr = UART_MCR_OUT2;
@@ -924,6 +976,7 @@ static void serial_realize(DeviceState *dev, Error **errp)
     s->modem_status_poll = timer_new_ns(QEMU_CLOCK_VIRTUAL, (QEMUTimerCB *) serial_update_msl, s);
 
     s->fifo_timeout_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, (QEMUTimerCB *) fifo_timeout_int, s);
+    s->thre_bh = qemu_bh_new(serial_thre_bh, s);
     qemu_register_reset(serial_reset, s);
 
     qemu_chr_fe_set_handlers(&s->chr, serial_can_receive1, serial_receive1,
@@ -942,6 +995,7 @@ static void serial_unrealize(DeviceState *dev)
     timer_free(s->modem_status_poll);
 
     timer_free(s->fifo_timeout_timer);
+    qemu_bh_delete(s->thre_bh);
 
     fifo8_destroy(&s->recv_fifo);
     fifo8_destroy(&s->xmit_fifo);
@@ -966,6 +1020,11 @@ static const Property serial_properties[] = {
     DEFINE_PROP_CHR("chardev", SerialState, chr),
     DEFINE_PROP_UINT32("baudbase", SerialState, baudbase, 115200),
     DEFINE_PROP_BOOL("wakeup", SerialState, wakeup, false),
+    DEFINE_PROP_UINT8("modem-inputs", SerialState, modem_inputs,
+                      UART_MSR_DCD | UART_MSR_DSR | UART_MSR_CTS),
+    DEFINE_PROP_BOOL("loopback-msr", SerialState, loopback_msr, false),
+    DEFINE_PROP_BOOL("thre-defer", SerialState, thre_defer, false),
+    DEFINE_PROP_BOOL("fifo", SerialState, fifo, true),
 };
 
 static void serial_class_init(ObjectClass *klass, const void *data)
