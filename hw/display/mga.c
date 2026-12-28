@@ -1536,7 +1536,13 @@ static void mga_ptr_home(MGAState *s)
         }
         return;
     }
-    if (p->home_windows && rx == p->home_last_x && ry == p->home_last_y) {
+    /*
+     * Still is not the same as pinned: right after a start the guest may not
+     * have taken any of the motion yet, and then the reading rests where the
+     * snapshot left it. At 0,0 it is a hotspot, so within one sprite of 0.
+     */
+    if (p->home_windows && rx == p->home_last_x && ry == p->home_last_y &&
+        abs(rx) <= PTR_SPRITE_MAX && abs(ry) <= PTR_SPRITE_MAX) {
         p->home_still++;
     } else {
         p->home_still = 0;
