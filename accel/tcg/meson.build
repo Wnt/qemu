@@ -9,6 +9,7 @@ tcg_ss.add(files(
   'cpu-exec-common.c',
   'tcg-runtime.c',
   'tcg-runtime-gvec.c',
+  'spin-hint.c',
   'tb-maint.c',
   'tcg-all.c',
   'tcg-stats.c',

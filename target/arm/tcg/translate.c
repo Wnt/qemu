@@ -1932,7 +1932,7 @@ static void do_coproc_insn(DisasContext *s, int cpnum, int is64,
                 tmp64 = tcg_constant_i64(ri->resetvalue);
             } else if (ri->readfn) {
                 if (!tcg_ri) {
-                    tcg_ri = gen_lookup_cp_reg(key);
+                    tcg_ri = tcg_constant_ptr(ri);
                 }
                 tmp64 = tcg_temp_new_i64();
                 gen_helper_get_cp_reg64(tmp64, tcg_env, tcg_ri);
@@ -1952,7 +1952,7 @@ static void do_coproc_insn(DisasContext *s, int cpnum, int is64,
                 tmp = tcg_constant_i32(ri->resetvalue);
             } else if (ri->readfn) {
                 if (!tcg_ri) {
-                    tcg_ri = gen_lookup_cp_reg(key);
+                    tcg_ri = tcg_constant_ptr(ri);
                 }
                 tmp = tcg_temp_new_i32();
                 gen_helper_get_cp_reg(tmp, tcg_env, tcg_ri);
@@ -1983,7 +1983,7 @@ static void do_coproc_insn(DisasContext *s, int cpnum, int is64,
             tcg_gen_concat_i32_i64(tmp64, tmplo, tmphi);
             if (ri->writefn) {
                 if (!tcg_ri) {
-                    tcg_ri = gen_lookup_cp_reg(key);
+                    tcg_ri = tcg_constant_ptr(ri);
                 }
                 gen_helper_set_cp_reg64(tcg_env, tcg_ri, tmp64);
             } else {
@@ -1993,7 +1993,7 @@ static void do_coproc_insn(DisasContext *s, int cpnum, int is64,
             TCGv_i32 tmp = load_reg(s, rt);
             if (ri->writefn) {
                 if (!tcg_ri) {
-                    tcg_ri = gen_lookup_cp_reg(key);
+                    tcg_ri = tcg_constant_ptr(ri);
                 }
                 gen_helper_set_cp_reg(tcg_env, tcg_ri, tmp);
             } else {

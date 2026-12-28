@@ -81,8 +81,33 @@ int64_t icount_round(int64_t count);
 void icount_enable_wait_states(void);
 void icount_add_wait(int64_t ns);
 
+/*
+ * Deterministic fast-forward of a known guest busy-wait (accel/tcg/spin-hint.c),
+ * for the vCPU thread inside a TB, with -icount in precise mode only:
+ *   icount_cpu_now(): instructions executed including the whole current TB
+ *     (raw icount as an MMIO read by the TB's last instruction sees it);
+ *   icount_cpu_left(): instructions left in the current slice, i.e. before
+ *     the next QEMU_CLOCK_VIRTUAL deadline or replay event;
+ *   icount_cpu_skip(): account @n (<= left) more executed instructions;
+ *   icount_cpu_ns_at(): QEMU_CLOCK_VIRTUAL in ns at raw icount @raw;
+ *   icount_cpu_last_before(): the largest raw icount whose clock is < @ns.
+ */
+int64_t icount_cpu_now(CPUState *cpu);
+int64_t icount_cpu_left(CPUState *cpu);
+void icount_cpu_skip(CPUState *cpu, int64_t n);
+int64_t icount_cpu_ns_at(int64_t raw);
+int64_t icount_cpu_last_before(int64_t ns);
+
 /* if the CPUs are idle, start accounting real time to virtual clock. */
 void icount_start_warp_timer(void);
+/* sleep=off: warp from the vCPU thread while all vCPUs are idle */
+bool icount_warp_idle_vcpu(void);
+/* sleep=on,pace=R: pace the idle clock from the vCPU thread */
+bool icount_pace_enabled(void);
+bool icount_pace_ready(void);
+bool icount_pace_idle_vcpu(void);
+/* rr vCPU thread, BQL held: a slice runs (no main-loop warp meanwhile) */
+void icount_set_vcpu_in_slice(bool in_slice);
 void icount_account_warp_timer(void);
 void icount_notify_exit(void);
 

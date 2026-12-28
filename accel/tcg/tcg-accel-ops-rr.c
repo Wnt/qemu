@@ -111,6 +111,9 @@ static void rr_wait_io_event(void)
     CPUState *cpu;
 
     while (all_cpu_threads_idle()) {
+        if (icount_enabled() && icount_pace_ready()) {
+            break;          /* sleep=on,pace=R: back to pacing the clock */
+        }
         rr_stop_kick_timer();
         qemu_cond_wait_bql(first_cpu->halt_cond);
     }
@@ -227,8 +230,42 @@ static void *rr_cpu_thread_fn(void *arg)
 
         if (icount_enabled() && all_cpu_threads_idle()) {
             /*
+             * sleep=off: warp to the next timer here instead of in the
+             * main loop (see icount_warp_idle_vcpu()); a bounded number
+             * of times, so that the main loop still gets the BQL if the
+             * guest stays idle across many timers.  Timers run with the
+             * replay mutex held, as everywhere else (lock order: replay
+             * mutex, then BQL).
+             */
+            bql_unlock();
+            replay_mutex_lock();
+            bql_lock();
+            for (int i = 0; i < 64 && all_cpu_threads_idle(); i++) {
+                if (!icount_warp_idle_vcpu()) {
+                    break;
+                }
+            }
+            replay_mutex_unlock();
+        }
+
+        if (icount_enabled() && icount_pace_enabled()) {
+            /*
+             * sleep=on,pace=R: the idle clock is paced here (see
+             * icount_pace_idle_vcpu()); bounded as above.
+             */
+            for (int i = 0; i < 64 && all_cpu_threads_idle(); i++) {
+                if (!icount_pace_idle_vcpu()) {
+                    break;
+                }
+            }
+        }
+
+        if (icount_enabled() && all_cpu_threads_idle() &&
+            !icount_pace_ready()) {
+            /*
              * When all cpus are sleeping (e.g in WFI), to avoid a deadlock
              * in the main_loop, wake it up in order to start the warp timer.
+             * (Not needed with pace: this thread paces the idle clock.)
              */
             qemu_notify_event();
         }
@@ -279,6 +316,10 @@ static void *rr_cpu_thread_fn(void *arg)
             if (cpu_can_run(cpu)) {
                 int excp;
 
+                if (icount_enabled()) {
+                    /* qemu_icount is stale until icount_process_data() */
+                    icount_set_vcpu_in_slice(true);
+                }
                 bql_unlock();
                 if (icount_enabled()) {
                     icount_prepare_for_run(cpu, cpu_budget);
@@ -288,6 +329,9 @@ static void *rr_cpu_thread_fn(void *arg)
                     icount_process_data(cpu);
                 }
                 bql_lock();
+                if (icount_enabled()) {
+                    icount_set_vcpu_in_slice(false);
+                }
 
                 if (excp == EXCP_DEBUG) {
                     cpu_handle_guest_debug(cpu);

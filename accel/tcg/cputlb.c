@@ -28,6 +28,7 @@
 #include "exec/page-protection.h"
 #include "system/memory.h"
 #include "system/physmem.h"
+#include "system/tcg.h"
 #include "accel/tcg/cpu-ldst-common.h"
 #include "accel/tcg/cpu-mmu-index.h"
 #include "exec/cputlb.h"
@@ -41,6 +42,7 @@
 #include "exec/log.h"
 #include "exec/helper-proto-common.h"
 #include "exec/tlb-flags.h"
+#include "exec/cpu-store-hook.h"
 #include "qemu/atomic.h"
 #include "qemu/atomic128.h"
 #include "tb-internal.h"
@@ -497,7 +499,7 @@ void tlb_bank_swap(CPUState *cpu, int bank)
     CPUTLBCommon *c = &cpu->neg.tlb.c;
     CPUJumpCache *jc;
 
-    assert_cpu_is_self(cpu);
+    assert_cpu_is_self_or_stopped(cpu);
     if (unlikely(!cpu->tb_jmp_bank[0])) {
         for (int b = 0; b < TLB_NB_BANKS; b++) {
             cpu->tb_jmp_bank[b] = g_new0(CPUJumpCache, 1);
@@ -533,7 +535,7 @@ void tlb_bank_flush_active(CPUState *cpu)
     int64_t now = get_clock_realtime();
     MMUIdxMap work;
 
-    assert_cpu_is_self(cpu);
+    assert_cpu_is_self_or_stopped(cpu);
     qemu_spin_lock(&c->lock);
     work = c->dirty & ((1 << TLB_BANK_WIDTH) - 1);
     c->dirty &= ~work;
@@ -680,7 +682,7 @@ void tlb_flush_page_all_segments(CPUState *cpu, vaddr ea)
 {
     MMUIdxMap work;
 
-    assert_cpu_is_self(cpu);
+    assert_cpu_is_self_or_stopped(cpu);
     ea &= TARGET_PAGE_MASK & 0x0fffffff;
 
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
@@ -1127,6 +1129,95 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
 }
 
 /* Called with tlb_c.lock held */
+/*
+ * Board hooks on CPU stores to RAM (exec/cpu-store-hook.h). A page a hook
+ * watches keeps TLB_NOTDIRTY, so its stores come through notdirty_write.
+ */
+static const CPUStoreHook *ram_write_hooks[TCG_RAM_WRITE_HOOKS];
+static unsigned ram_write_nhooks;
+
+void tcg_ram_write_hook_add(const CPUStoreHook *hook)
+{
+    assert(ram_write_nhooks < TCG_RAM_WRITE_HOOKS);
+    ram_write_hooks[ram_write_nhooks] = hook;
+    qatomic_set(&ram_write_nhooks, ram_write_nhooks + 1);
+}
+
+void tcg_ram_write_hooks_changed(void)
+{
+    CPUState *cpu;
+
+    if (!tcg_enabled()) {
+        return;                 /* qtest: no TLB to drop */
+    }
+    CPU_FOREACH(cpu) {
+        tlb_flush(cpu);
+    }
+}
+
+static bool ram_write_hooks_watched(CPUState *cpu, vaddr page_va,
+                                    ram_addr_t page)
+{
+    for (unsigned i = 0; i < ram_write_nhooks; i++) {
+        const CPUStoreHook *h = ram_write_hooks[i];
+
+        if (h->page_watched(h->opaque, cpu, page_va, page)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ram_write_hooks_store(CPUState *cpu, vaddr addr,
+                                  ram_addr_t ram_addr, unsigned size,
+                                  uintptr_t retaddr)
+{
+    vaddr page_va = addr & TARGET_PAGE_MASK;
+    ram_addr_t page = ram_addr & TARGET_PAGE_MASK;
+    bool io_ok = cpu->neg.can_do_io;
+    unsigned want = 0;
+
+    for (unsigned i = 0; i < ram_write_nhooks; i++) {
+        const CPUStoreHook *h = ram_write_hooks[i];
+
+        if (h->store && h->page_watched(h->opaque, cpu, page_va, page)) {
+            want |= 1u << i;
+            if (h->store_io && !io_ok && retaddr) {
+                /*
+                 * As for MMIO (io_prepare): make this store the last
+                 * instruction of its block, so that the hook may read the
+                 * clock and raise interrupts at an exact instruction count.
+                 * Does not return; the store comes again with can_do_io.
+                 */
+                cpu->mem_io_pc = retaddr;
+                cpu_io_recompile(cpu, retaddr);
+            }
+        }
+    }
+    for (unsigned i = 0; i < ram_write_nhooks; i++) {
+        const CPUStoreHook *h = ram_write_hooks[i];
+
+        if (want & (1u << i)) {
+            h->store(h->opaque, cpu, addr, ram_addr, size, io_ok);
+        }
+    }
+}
+
+static bool ram_write_hooks_keep_code(CPUState *cpu, ram_addr_t ram_addr,
+                                      unsigned size)
+{
+    bool keep = false;
+
+    for (unsigned i = 0; i < ram_write_nhooks; i++) {
+        const CPUStoreHook *h = ram_write_hooks[i];
+
+        if (h->keep_code && h->keep_code(h->opaque, cpu, ram_addr, size)) {
+            keep = true;
+        }
+    }
+    return keep;
+}
+
 static inline void tlb_set_dirty1_locked(CPUTLBEntry *tlb_entry,
                                          vaddr addr)
 {
@@ -1272,7 +1363,9 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
         if (prot & PAGE_WRITE) {
             if (section->readonly) {
                 write_flags |= TLB_DISCARD_WRITE;
-            } else if (physical_memory_is_clean(iotlb)) {
+            } else if (physical_memory_is_clean(iotlb) ||
+                       (unlikely(ram_write_nhooks) &&
+                        ram_write_hooks_watched(cpu, addr_page, iotlb))) {
                 write_flags |= TLB_NOTDIRTY;
             }
         }
@@ -1471,9 +1564,11 @@ static inline void cpu_unaligned_access(CPUState *cpu, vaddr addr,
                                           mmu_idx, retaddr);
 }
 
+bool (*tcg_mmio_store_quiet)(const struct MemoryRegion *mr, hwaddr off);
+
 static MemoryRegionSection *
 io_prepare(hwaddr *out_offset, CPUState *cpu, CPUTLBEntryFull *full,
-           vaddr addr, uintptr_t retaddr)
+           vaddr addr, uintptr_t retaddr, bool store)
 {
     MemoryRegionSection *section;
     hwaddr mr_offset;
@@ -1482,7 +1577,9 @@ io_prepare(hwaddr *out_offset, CPUState *cpu, CPUTLBEntryFull *full,
     mr_offset = full->xlat_offset + addr;
     cpu->mem_io_pc = retaddr;
     if (!cpu->neg.can_do_io &&
-        (!section->mr->io_in_tb || icount_enabled())) {
+        (!section->mr->io_in_tb || icount_enabled()) &&
+        !(store && tcg_mmio_store_quiet &&
+          tcg_mmio_store_quiet(section->mr, mr_offset))) {
         cpu_io_recompile(cpu, retaddr);
     }
 
@@ -1543,8 +1640,16 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
 
     trace_memory_notdirty_write_access(mem_vaddr, ram_addr, size);
 
+    /* board hooks first: they see the store before anything changes */
+    if (unlikely(ram_write_nhooks)) {
+        ram_write_hooks_store(cpu, mem_vaddr, ram_addr, size, retaddr);
+    }
+
     if (!physical_memory_get_dirty_flag(ram_addr, DIRTY_MEMORY_CODE)) {
-        tb_invalidate_phys_range_fast(cpu, ram_addr, size, retaddr);
+        if (likely(!ram_write_nhooks) ||
+            !ram_write_hooks_keep_code(cpu, ram_addr, size)) {
+            tb_invalidate_phys_range_fast(cpu, ram_addr, size, retaddr);
+        }
     }
 
     /*
@@ -1553,8 +1658,14 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
      */
     physical_memory_set_dirty_range(ram_addr, size, DIRTY_CLIENTS_NOCODE);
 
-    /* We remove the notdirty callback only if the code has been flushed. */
-    if (!physical_memory_is_clean(ram_addr)) {
+    /*
+     * We remove the notdirty callback only if the code has been flushed
+     * and no board hook wants the page's stores any more.
+     */
+    if (!physical_memory_is_clean(ram_addr) &&
+        (likely(!ram_write_nhooks) ||
+         !ram_write_hooks_watched(cpu, mem_vaddr & TARGET_PAGE_MASK,
+                                  ram_addr & TARGET_PAGE_MASK))) {
         trace_memory_notdirty_set_dirty(mem_vaddr);
         tlb_set_dirty(cpu, mem_vaddr);
     }
@@ -2240,7 +2351,7 @@ static uint64_t do_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
 
     tcg_debug_assert(size > 0 && size <= 8);
 
-    section = io_prepare(&mr_offset, cpu, full, addr, ra);
+    section = io_prepare(&mr_offset, cpu, full, addr, ra, false);
     mr = section->mr;
 
     if (mr->io_in_tb) {
@@ -2263,7 +2374,7 @@ static Int128 do_ld16_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
 
     tcg_debug_assert(size > 8 && size <= 16);
 
-    section = io_prepare(&mr_offset, cpu, full, addr, ra);
+    section = io_prepare(&mr_offset, cpu, full, addr, ra, false);
     mr = section->mr;
 
     g_autoptr(BQLLockAuto) bql G_GNUC_UNUSED = mmio_bql_lock(mr);
@@ -2758,7 +2869,7 @@ static uint64_t do_st_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
 
     tcg_debug_assert(size > 0 && size <= 8);
 
-    section = io_prepare(&mr_offset, cpu, full, addr, ra);
+    section = io_prepare(&mr_offset, cpu, full, addr, ra, true);
     mr = section->mr;
 
     if (mr->io_in_tb) {
@@ -2780,7 +2891,7 @@ static uint64_t do_st16_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
 
     tcg_debug_assert(size > 8 && size <= 16);
 
-    section = io_prepare(&mr_offset, cpu, full, addr, ra);
+    section = io_prepare(&mr_offset, cpu, full, addr, ra, true);
     mr = section->mr;
 
     g_autoptr(BQLLockAuto) bql G_GNUC_UNUSED = mmio_bql_lock(mr);

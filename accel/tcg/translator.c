@@ -18,6 +18,7 @@
 #ifdef CONFIG_USER_ONLY
 #include "gdbstub/user.h"
 #endif
+#include "exec/cpu-store-hook.h"
 #include "exec/plugin-gen.h"
 #include "tcg/tcg-op-common.h"
 #include "internal-common.h"
@@ -25,6 +26,53 @@
 #include "tb-internal.h"
 #include "tb-hash.h"
 #include "tb-jmp-cache.h"
+#include "exec/helper-gen-common.h"
+#include "accel/tcg/spin-hint.h"
+
+/*
+ * MMIO is only allowed in the last instruction of a TB (can_do_io, below):
+ * an access from any other instruction goes through cpu_io_recompile(),
+ * which unwinds the TB, longjmps out of it and runs the instruction again
+ * in a one-off TB.  A guest that polls a device register (a busy-wait on
+ * a timer counter) pays that on every iteration.
+ *
+ * cpu_io_recompile() therefore records the PC of the instruction here and
+ * invalidates the TB.  When translating, an instruction found in this set
+ * ends its TB, so the access is the last instruction of a normal, cached,
+ * chained TB.  This only changes where TBs end: the TB that is cut at the
+ * hinted instruction ends exactly where the one-off TB of
+ * cpu_io_recompile() ended (the next instruction starts a new TB, with the
+ * same interrupt check), and instruction counts are exact either way, so
+ * guest execution is unchanged.  A stale or colliding entry only costs a
+ * TB split or another cpu_io_recompile().
+ */
+#define IO_HINT_BITS 12
+#define IO_HINT_SIZE (1u << IO_HINT_BITS)
+
+static vaddr io_hint[IO_HINT_SIZE];
+static bool io_hint_valid[IO_HINT_SIZE];
+
+static unsigned io_hint_index(vaddr pc)
+{
+    return ((pc >> 1) ^ (pc >> (IO_HINT_BITS + 1))) & (IO_HINT_SIZE - 1);
+}
+
+void translator_io_hint_add(vaddr pc)
+{
+    unsigned i = io_hint_index(pc);
+
+    qatomic_set(&io_hint_valid[i], false);
+    qatomic_set(&io_hint[i], pc);
+    smp_wmb();
+    qatomic_set(&io_hint_valid[i], true);
+}
+
+bool translator_io_hint_test(vaddr pc)
+{
+    unsigned i = io_hint_index(pc);
+
+    return qatomic_read(&io_hint_valid[i]) && qatomic_read(&io_hint[i]) == pc;
+}
 
 #ifndef CONFIG_USER_ONLY
 static void set_can_do_io(DisasContextBase *db, bool val)
@@ -286,6 +334,9 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     db->plugin_enabled = plugin_enabled;
 
     while (true) {
+        vaddr insn_pc = db->pc_next;
+        const SpinHint *spin_hint;
+
         *max_insns = ++db->num_insns;
         ops->insn_start(db, cpu);
         db->insn_start = tcg_last_op();
@@ -298,6 +349,23 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 
         if (plugin_enabled) {
             plugin_gen_insn_start(cpu, db);
+        }
+
+        /*
+         * A known spin loop's backward branch (accel/tcg/spin-hint.c): call
+         * the hint before it and end the TB after it, so that the hint sees
+         * the clock as of the branch.  Not with plugins instrumenting this
+         * TB (they would miss the skipped instructions).
+         */
+        spin_hint = NULL;
+        if ((cflags & CF_USE_ICOUNT) && !plugin_enabled) {
+            spin_hint = tcg_spin_hint_find(insn_pc);
+            if (spin_hint && spin_hint->check(cpu, spin_hint)) {
+                gen_helper_spin_hint(tcg_env,
+                                     tcg_constant_ptr(spin_hint));
+            } else {
+                spin_hint = NULL;
+            }
         }
 
         /*
@@ -323,6 +391,13 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 
         /* Stop translation if translate_insn so indicated.  */
         if (db->is_jmp != DISAS_NEXT) {
+            break;
+        }
+
+        /* This instruction did MMIO before, or carries a spin hint. */
+        if (spin_hint ||
+            ((cflags & CF_USE_ICOUNT) && translator_io_hint_test(insn_pc))) {
+            db->is_jmp = DISAS_TOO_MANY;
             break;
         }
 
@@ -384,6 +459,19 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     }
 }
 
+/*
+ * Board hook (exec/cpu-store-hook.h): where the bytes of an instruction
+ * fetch come from, for a machine that models a cache hierarchy in which a
+ * store is not at once visible to instruction fetch.
+ */
+void *(*tcg_code_fetch_redirect)(void *host);
+
+static inline void *code_host(void *host)
+{
+    return unlikely(tcg_code_fetch_redirect) && host
+           ? tcg_code_fetch_redirect(host) : host;
+}
+
 static bool translator_ld(CPUArchState *env, DisasContextBase *db,
                           void *dest, vaddr pc, size_t len)
 {
@@ -399,7 +487,7 @@ static bool translator_ld(CPUArchState *env, DisasContextBase *db,
         return false;
     }
 
-    host = db->host_addr[0];
+    host = code_host(db->host_addr[0]);
     base = db->pc_first;
 
     if (likely(((base ^ last) & TARGET_PAGE_MASK) == 0)) {
@@ -434,7 +522,7 @@ static bool translator_ld(CPUArchState *env, DisasContextBase *db,
     }
     assert((last & TARGET_PAGE_MASK) == db->pc_second_page);
     base = db->pc_second_page;
-    host = db->host_addr[1];
+    host = code_host(db->host_addr[1]);
 
     if (host == NULL) {
         tb_page_addr_t page0, old_page1, new_page1;
@@ -469,7 +557,7 @@ static bool translator_ld(CPUArchState *env, DisasContextBase *db,
             tb_set_page_addr1(tb, new_page1);
             tb_lock_page1(page0, new_page1);
         }
-        host = db->host_addr[1];
+        host = code_host(db->host_addr[1]);
     }
 
  do_read:
@@ -590,12 +678,12 @@ bool translator_st(const DisasContextBase *db, void *dest,
         /* Get all the bytes from the first page. */
         if (db->host_addr[0]) {
             if (offset_end <= offset_page1) {
-                memcpy(dest, db->host_addr[0] + offset, len);
+                memcpy(dest, code_host(db->host_addr[0]) + offset, len);
                 return true;
             }
             if (offset < offset_page1) {
                 size_t len0 = offset_page1 - offset;
-                memcpy(dest, db->host_addr[0] + offset, len0);
+                memcpy(dest, code_host(db->host_addr[0]) + offset, len0);
                 offset += len0;
                 dest += len0;
             }
@@ -603,7 +691,7 @@ bool translator_st(const DisasContextBase *db, void *dest,
 
         /* Get any bytes from the second page. */
         if (db->host_addr[1] && offset >= offset_page1) {
-            memcpy(dest, db->host_addr[1] + (offset - offset_page1),
+            memcpy(dest, code_host(db->host_addr[1]) + (offset - offset_page1),
                    offset_end - offset);
             return true;
         }

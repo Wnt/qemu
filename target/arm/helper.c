@@ -10088,6 +10088,10 @@ void arm_cpu_do_interrupt(CPUState *cs)
      */
     g_assert(bql_locked());
 
+    if (cpu->exception_hook) {
+        cpu->exception_hook(cpu, cpu->exception_hook_opaque);
+    }
+
     arm_call_pre_el_change_hook(cpu);
 
     assert(!excp_is_internal(cs->exception_index));

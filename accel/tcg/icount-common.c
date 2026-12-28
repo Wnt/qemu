@@ -46,6 +46,10 @@
  * is TCG-specific, and does not need to be built for other accels.
  */
 static bool icount_sleep = true;
+/* sleep=on,pace=R (see icount_pace_idle_vcpu()) */
+static int64_t icount_pace;
+static int64_t icount_pace_lag = 50 * SCALE_MS;
+static int64_t pace_v_ref, pace_rt_ref = -1;
 /* Arbitrarily pick 1MIPS as the minimum allowable speed.  */
 #define MAX_ICOUNT_SHIFT 10
 /*
@@ -109,6 +113,44 @@ void icount_update(CPUState *cpu)
     icount_update_locked(cpu);
     seqlock_write_unlock(&timers_state.vm_clock_seqlock,
                          &timers_state.vm_clock_lock);
+}
+
+int64_t icount_cpu_now(CPUState *cpu)
+{
+    return qatomic_read(&timers_state.qemu_icount) + icount_get_executed(cpu);
+}
+
+int64_t icount_cpu_left(CPUState *cpu)
+{
+    return cpu->neg.icount_decr.u16.low + cpu->icount_extra;
+}
+
+/*
+ * The instructions are accounted exactly as if the TB had been that much
+ * longer: the next TB start sees the reduced decrementer and refills from
+ * icount_extra as usual (cpu_loop_exec_tb()), icount_update() moves them
+ * into qemu_icount.
+ */
+void icount_cpu_skip(CPUState *cpu, int64_t n)
+{
+    int64_t left = icount_cpu_left(cpu) - n;
+
+    g_assert(n >= 0 && left >= 0);
+    cpu->neg.icount_decr.u16.low = MIN(0xffff, left);
+    cpu->icount_extra = left - cpu->neg.icount_decr.u16.low;
+}
+
+int64_t icount_cpu_ns_at(int64_t raw)
+{
+    return qatomic_read(&timers_state.qemu_icount_bias) + icount_to_ns(raw);
+}
+
+int64_t icount_cpu_last_before(int64_t ns)
+{
+    int64_t d = ns - 1 - qatomic_read(&timers_state.qemu_icount_bias);
+
+    /* icount_to_ns() is raw << shift: the largest raw with that <= d */
+    return d < 0 ? -1 : d >> qatomic_read(&timers_state.icount_time_shift);
 }
 
 static int64_t icount_get_raw_locked(void)
@@ -410,6 +452,58 @@ static void icount_sleep_warp(void)
     timer_mod_anticipate(timers_state.icount_warp_timer, clock + deadline);
 }
 
+/*
+ * A vCPU that stopped on its own while the VM is still running (a gdbstub
+ * breakpoint or single-step: cpu_handle_guest_debug() sets cpu->stopped and
+ * only requests the vm_stop() that the main loop performs next) is not
+ * idle.  cpu_thread_is_idle() counts it as idle, so without this check the
+ * main loop iteration that handles the debug request first warps
+ * QEMU_CLOCK_VIRTUAL to the next timer deadline: with sleep=off every
+ * debugger stop would move virtual time forward without executing an
+ * instruction and fire the next timer early, i.e. change guest execution.
+ */
+static bool icount_any_cpu_stopped(void)
+{
+    CPUState *cpu;
+
+    CPU_FOREACH(cpu) {
+        if (cpu->stop || cpu->stopped) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * True while the round-robin vCPU thread runs a slice without the BQL
+ * (from icount_prepare_for_run() to icount_process_data(), see
+ * tcg-accel-ops-rr.c).  Written and read with the BQL held.
+ *
+ * During a slice timers_state.qemu_icount lags behind the instructions
+ * the vCPU has executed: they are only added by icount_update() in
+ * icount_process_data(), after cpu_exec() returns.  A guest WFI sets
+ * cpu->halted inside cpu_exec(), so all_cpu_threads_idle() can already be
+ * true in the main loop while the last TB's instructions are not yet in
+ * qemu_icount.  A sleep=off warp there computed its deadline from that
+ * stale clock (qemu_clock_get_ns() outside the vCPU thread does not see
+ * the running TB) and so moved QEMU_CLOCK_VIRTUAL N ns past the next
+ * timer, N being the unaccounted instructions (shift 0): the timer fired
+ * late at the same instruction count, by an amount that depended on host
+ * thread timing (hp-neptune: a UMAC bridge poll 7 ns late after the
+ * timer_mod() of the previous poll woke the main loop, ~1 in 700 polls).
+ *
+ * With sleep=off such a warp is never needed: when the slice ends with
+ * every vCPU idle, the vCPU thread warps itself (icount_warp_idle_vcpu())
+ * or, after 64 warps in a row, notifies the main loop, which then warps
+ * with an exact clock.
+ */
+static bool icount_vcpu_in_slice;
+
+void icount_set_vcpu_in_slice(bool in_slice)
+{
+    qatomic_set(&icount_vcpu_in_slice, in_slice);
+}
+
 void icount_start_warp_timer(void)
 {
     int64_t clock;
@@ -426,7 +520,23 @@ void icount_start_warp_timer(void)
     }
 
     if (replay_mode != REPLAY_MODE_PLAY) {
-        if (!all_cpu_threads_idle()) {
+        if (!all_cpu_threads_idle() || icount_any_cpu_stopped()) {
+            return;
+        }
+
+        if (!icount_sleep && qatomic_read(&icount_vcpu_in_slice)) {
+            /* the clock is stale: the vCPU thread warps after its slice */
+            return;
+        }
+
+        if (icount_pace) {
+            /*
+             * sleep=on,pace=R: the vCPU thread paces the idle clock; wake it
+             * in case a timer was armed outside it while it waits for an event
+             */
+            if (first_cpu && icount_pace_ready()) {
+                qemu_cpu_kick(first_cpu);
+            }
             return;
         }
 
@@ -517,6 +627,180 @@ void icount_start_warp_timer(void)
     }
 }
 
+/*
+ * sleep=off, no record/replay: the warp that icount_start_warp_timer()
+ * performs in the main loop, done by the round-robin vCPU thread itself
+ * when every vCPU is idle (WFI), followed by the QEMU_CLOCK_VIRTUAL timers
+ * that are then due, as icount_handle_deadline() runs them in that thread.
+ *
+ * The main loop path costs a thread hand-off per warp (the vCPU thread
+ * notifies the main loop and waits on halt_cond; the main loop wakes from
+ * poll, warps, runs the timers, kicks the vCPU), i.e. several syscalls and
+ * context switches per guest timer tick while the guest idles in WFI.
+ *
+ * The result is the same: QEMU_CLOCK_VIRTUAL moves by the same amount (the
+ * deadline of the earliest non-external virtual timer, nothing executes
+ * meanwhile), and the same timers run in the same order at the same
+ * virtual time.  Called with the BQL held.  Returns true if it warped or
+ * ran timers, false if the caller must wait for an event (no virtual timer
+ * armed, VM not running, a vCPU stopped by the debugger, qtest, sleep=on,
+ * record/replay).
+ */
+bool icount_warp_idle_vcpu(void)
+{
+    int64_t deadline;
+
+    if (icount_sleep || replay_mode != REPLAY_MODE_NONE || qtest_enabled() ||
+        !runstate_is_running() || !all_cpu_threads_idle() ||
+        icount_any_cpu_stopped()) {
+        return false;
+    }
+    deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
+                                          ~QEMU_TIMER_ATTR_EXTERNAL);
+    if (deadline < 0) {
+        return false;
+    }
+    if (deadline > 0) {
+        seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                           &timers_state.vm_clock_lock);
+        qatomic_set(&timers_state.qemu_icount_bias,
+                    timers_state.qemu_icount_bias + deadline);
+        seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                             &timers_state.vm_clock_lock);
+    }
+    qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL);
+    return true;
+}
+
+/*
+ * sleep=on,pace=R (hp-emu live mode; off by default, nothing changes without it):
+ * the idle guest's QEMU_CLOCK_VIRTUAL is paced by the round-robin vCPU thread
+ * itself instead of the main loop's QEMU_CLOCK_VIRTUAL_RT warp timer.
+ *
+ * Without pace, every idle period of a sleep=on guest is a thread hand-off:
+ * the vCPU thread notifies the main loop (eventfd), the main loop arms the
+ * warp timer, polls, warps by the real time that passed and kicks the vCPU.
+ * With a guest whose timers are a few hundred microseconds apart that costs
+ * more real time than it accounts, so virtual time ran at about 0.5 of the
+ * wall clock on an idle hp-neptune.  Here the vCPU thread sleeps on its halt
+ * condition (any kick from the main loop, e.g. a network frame's interrupt,
+ * wakes it) and moves QEMU_CLOCK_VIRTUAL to keep up with
+ *
+ *     target = v_ref + R * (real_now - real_ref)
+ *
+ * never past the next virtual timer, then runs the virtual timers that are
+ * due.  R = 1: idle virtual time follows the wall clock; R > 1: the idle guest
+ * runs R times faster than the wall clock (timeouts, engine and motor times
+ * pass R times faster).  Executed instructions still advance the clock by
+ * 2^shift ns each.  |target - virtual| is kept within pace-lag ns
+ * (default 50 ms): a guest that was busy longer than real time catches up by
+ * at most that much, a guest ahead of the wall clock waits at most that much.
+ */
+/* the statics of sleep=on,pace=R are near the top: icount_start_warp_timer() uses them */
+
+bool icount_pace_enabled(void)
+{
+    return icount_pace > 0;
+}
+
+/* virtual ns the paced clock is behind its target (negative: ahead) */
+static int64_t icount_pace_credit(int64_t v, int64_t rt)
+{
+    int64_t credit;
+
+    if (pace_rt_ref < 0) {
+        pace_v_ref = v;
+        pace_rt_ref = rt;
+    }
+    credit = pace_v_ref + (rt - pace_rt_ref) * icount_pace - v;
+    if (credit > icount_pace_lag || credit < -icount_pace_lag) {
+        credit = credit > 0 ? icount_pace_lag : -icount_pace_lag;
+        pace_v_ref = v + credit;
+        pace_rt_ref = rt;
+    }
+    return credit;
+}
+
+/*
+ * rr vCPU thread, BQL held, replay mutex not held, every vCPU idle.  Returns
+ * true if it moved the clock or ran timers (call again while idle), false if
+ * the caller must wait for an event as without pace (no virtual timer armed,
+ * VM stopped, a vCPU stopped by the debugger, qtest, record/replay).
+ */
+static bool icount_pace_possible(void)
+{
+    return icount_pace && icount_sleep && replay_mode == REPLAY_MODE_NONE &&
+           !qtest_enabled() && runstate_is_running() && all_cpu_threads_idle() &&
+           !icount_any_cpu_stopped();
+}
+
+/*
+ * True if every vCPU is idle and the vCPU thread has a virtual timer to pace
+ * towards: it must not wait for an event then (rr_wait_io_event()).
+ */
+bool icount_pace_ready(void)
+{
+    return icount_pace_possible() &&
+           qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
+                                      ~QEMU_TIMER_ATTR_EXTERNAL) >= 0;
+}
+
+bool icount_pace_idle_vcpu(void)
+{
+    QemuCond *halt_cond = first_cpu->halt_cond;
+    int64_t deadline, credit, step, rt;
+
+    if (!icount_pace_possible()) {
+        return false;
+    }
+    deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
+                                          ~QEMU_TIMER_ATTR_EXTERNAL);
+    if (deadline < 0) {
+        return false;
+    }
+    rt = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL_RT);
+    credit = icount_pace_credit(icount_get(), rt);
+    if (credit < deadline) {
+        int64_t wait_ns = (deadline - credit + icount_pace - 1) / icount_pace;
+        int ms = (wait_ns + SCALE_MS / 2) / SCALE_MS;
+
+        if (ms > 0) {
+            qemu_cond_timedwait_bql(halt_cond, ms);
+            if (!runstate_is_running() || icount_any_cpu_stopped()) {
+                return false;
+            }
+            rt = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL_RT);
+            credit = icount_pace_credit(icount_get(), rt);
+            if (!all_cpu_threads_idle()) {
+                /* woken early (an interrupt): account the time slept */
+                deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
+                                                      ~QEMU_TIMER_ATTR_EXTERNAL);
+                if (deadline < 0) {
+                    return false;
+                }
+            }
+        } else {
+            credit = deadline;   /* < 0.5 ms early: run ahead, repaid later */
+        }
+    }
+    step = MIN(MAX(credit, 0), deadline);
+
+    bql_unlock();
+    replay_mutex_lock();
+    bql_lock();
+    if (step > 0) {
+        seqlock_write_lock(&timers_state.vm_clock_seqlock,
+                           &timers_state.vm_clock_lock);
+        qatomic_set(&timers_state.qemu_icount_bias,
+                    timers_state.qemu_icount_bias + step);
+        seqlock_write_unlock(&timers_state.vm_clock_seqlock,
+                             &timers_state.vm_clock_lock);
+    }
+    qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL);
+    replay_mutex_unlock();
+    return true;
+}
+
 void icount_account_warp_timer(void)
 {
     if (!icount_sleep) {
@@ -574,6 +858,19 @@ bool icount_configure(QemuOpts *opts, Error **errp)
     } else if (!icount_sleep) {
         error_setg(errp, "shift=auto and sleep=off are incompatible");
         return false;
+    }
+
+    if (qemu_opt_get(opts, "pace") || qemu_opt_get(opts, "pace-lag")) {
+        int64_t pace = qemu_opt_get_number(opts, "pace", 0);
+        int64_t lag = qemu_opt_get_number(opts, "pace-lag", 50);
+
+        if (!sleep || pace < 1 || pace > 1000 || lag < 1 || lag > 60000) {
+            error_setg(errp, "icount: pace=1..1000 needs sleep=on "
+                       "(pace-lag=1..60000 ms)");
+            return false;
+        }
+        icount_pace = pace;
+        icount_pace_lag = lag * SCALE_MS;
     }
 
     icount_sleep = sleep;

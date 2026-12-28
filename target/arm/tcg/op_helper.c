@@ -803,8 +803,19 @@ void HELPER(write_psr26)(CPUARMState *env, uint32_t val, uint32_t set_pc)
 
 void HELPER(cpsr_write)(CPUARMState *env, uint32_t val, uint32_t mask)
 {
+    uint32_t old = cpsr_read(env);
+
     cpsr_write(env, val, mask, CPSRWriteByInstr);
-    /* TODO: Not all cpsr bits are relevant to hflags.  */
+    /*
+     * Not all cpsr bits are relevant to hflags: the condition flags, Q, GE
+     * and the A/I/F masks feed none of them (target/arm/tcg/hflags.c).  A
+     * guest that brackets critical sections with "msr cpsr_c" (mode
+     * unchanged, only I/F toggled) need not pay for a full rebuild.
+     */
+    if (((old ^ cpsr_read(env)) &
+         ~(CPSR_NZCV | CPSR_Q | CPSR_GE | CPSR_AIF)) == 0) {
+        return;
+    }
     arm_rebuild_hflags(env);
 }
 
@@ -1261,6 +1272,8 @@ void HELPER(set_cp_reg)(CPUARMState *env, const void *rip, uint32_t value)
 {
     const ARMCPRegInfo *ri = rip;
 
+    /* for a writefn that finds out it has to be the last of its block */
+    env_cpu(env)->mem_io_pc = GETPC();
     if (ri->type & ARM_CP_IO) {
         bql_lock();
         ri->writefn(env, ri, value);

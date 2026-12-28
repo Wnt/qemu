@@ -44,6 +44,7 @@
 #include "system/tcg.h"
 #include "system/qtest.h"
 #include "system/physmem.h"
+#include "exec/cpu-store-hook.h"
 #include "system/ramblock.h"
 #include "qemu/timer.h"
 #include "qemu/config-file.h"
@@ -3197,6 +3198,9 @@ MemoryRegion *get_system_io(void)
 
 RamWriteHook *ram_write_hook;
 
+/* board hook (exec/cpu-store-hook.h): RAM written by other than a CPU store */
+void (*ram_bus_write_notify)(ram_addr_t addr, ram_addr_t len);
+
 static void invalidate_and_set_dirty(MemoryRegion *mr, hwaddr addr,
                                      hwaddr length)
 {
@@ -3207,6 +3211,10 @@ static void invalidate_and_set_dirty(MemoryRegion *mr, hwaddr addr,
     /* We know we're only called for RAM MemoryRegions */
     assert(ramaddr != RAM_ADDR_INVALID);
     addr += ramaddr;
+
+    if (unlikely(ram_bus_write_notify)) {
+        ram_bus_write_notify(addr, length);
+    }
 
     /* No early return if dirty_log_mask is or becomes 0, because
      * physical_memory_set_dirty_range will still call

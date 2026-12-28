@@ -14,6 +14,9 @@ DEF_HELPER_FLAGS_1(lookup_tb_ptr, TCG_CALL_NO_WG_SE, cptr, env)
 
 DEF_HELPER_FLAGS_1(exit_atomic, TCG_CALL_NO_WG, noreturn, env)
 
+/* accel/tcg/spin-hint.c: reads guest registers, writes none */
+DEF_HELPER_FLAGS_2(spin_hint, TCG_CALL_NO_WG, void, env, ptr)
+
 #ifndef IN_HELPER_PROTO
 /*
  * Pass calls to memset directly to libc, without a thunk in qemu.

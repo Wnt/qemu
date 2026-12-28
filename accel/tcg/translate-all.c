@@ -587,6 +587,15 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
     cpu_restore_state_from_tb(cpu, tb, retaddr);
 
     /*
+     * With icount, retranslate this TB so that it ends with the I/O instruction: the
+     * next execution then needs no unwinding (see translator.c).
+     */
+    if ((tb_cflags(tb) & (CF_USE_ICOUNT | CF_NOIRQ)) == CF_USE_ICOUNT) {
+        translator_io_hint_add(cc->get_pc(cpu));
+        tb_phys_invalidate(tb, -1);
+    }
+
+    /*
      * Some guests must re-execute the branch when re-executing a delay
      * slot instruction.  When this is the case, adjust icount and N
      * to account for the re-execution of the branch.

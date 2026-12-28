@@ -1203,6 +1203,10 @@ struct ArchCPU {
     QLIST_HEAD(, ARMELChangeHook) el_change_hooks;
     QLIST_HEAD(, ARMCPRegMigTolerance) cpreg_mig_tolerances;
 
+    /* Board hook called on every exception entry (see arm_set_exception_hook) */
+    ARMELChangeHookFn *exception_hook;
+    void *exception_hook_opaque;
+
     int32_t node_id; /* NUMA node this CPU belongs to */
 
     /* Used to synchronize KVM and QEMU in-kernel device levels */
@@ -1292,6 +1296,16 @@ uint64_t arm_build_mp_affinity(int idx, uint8_t clustersz);
 extern const VMStateDescription vmstate_arm_cpu;
 
 void arm_cpu_do_interrupt(CPUState *cpu);
+
+/*
+ * Board hook for the short-descriptor (v6/v7) table walk: called with the
+ * first-level descriptor just read for @address, returns the descriptor the
+ * walk uses. A board that models the hardware's TLB returns the one the TLB
+ * holds (hw/arm/hp-neptune-cache.c, tlb-strict). @debug: a debugger's walk,
+ * which must not change the model.
+ */
+extern uint32_t (*arm_v6_l1_desc_hook)(CPUARMState *env, uint32_t address,
+                                       uint32_t desc, bool debug);
 void arm_v7m_cpu_do_interrupt(CPUState *cpu);
 
 typedef struct ARMGranuleProtectionConfig {
@@ -2764,6 +2778,17 @@ void arm_register_pre_el_change_hook(ARMCPU *cpu, ARMELChangeHookFn *hook,
  */
 void arm_register_el_change_hook(ARMCPU *cpu, ARMELChangeHookFn *hook, void
         *opaque);
+
+/**
+ * arm_set_exception_hook:
+ * Register a single board hook that is called from arm_cpu_do_interrupt()
+ * just before an (architectural) exception is taken, while
+ * cs->exception_index, env->exception.{vaddress,fsr,syndrome} and the
+ * pre-exception register state (PC = faulting/returning instruction) are
+ * still valid. Used by boards to log guest faults. Pass NULL to remove.
+ */
+void arm_set_exception_hook(ARMCPU *cpu, ARMELChangeHookFn *hook,
+                            void *opaque);
 
 /**
  * arm_rebuild_hflags:

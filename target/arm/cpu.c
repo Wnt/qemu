@@ -201,6 +201,13 @@ void arm_register_el_change_hook(ARMCPU *cpu, ARMELChangeHookFn *hook,
     QLIST_INSERT_HEAD(&cpu->el_change_hooks, entry, node);
 }
 
+void arm_set_exception_hook(ARMCPU *cpu, ARMELChangeHookFn *hook,
+                            void *opaque)
+{
+    cpu->exception_hook = hook;
+    cpu->exception_hook_opaque = opaque;
+}
+
 static ARMCPRegMigTolerance *find_mig_tolerance(ARMCPU *cpu, uint64_t kvmidx)
 {
     ARMCPRegMigTolerance *t;

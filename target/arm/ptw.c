@@ -1257,6 +1257,9 @@ do_fault:
     return false;
 }
 
+uint32_t (*arm_v6_l1_desc_hook)(CPUARMState *env, uint32_t address,
+                                uint32_t desc, bool debug);
+
 static bool get_phys_addr_v6(CPUARMState *env, S1Translate *ptw,
                              uint32_t address, MMUAccessType access_type,
                              GetPhysAddrResult *result, ARMMMUFaultInfo *fi)
@@ -1290,6 +1293,9 @@ static bool get_phys_addr_v6(CPUARMState *env, S1Translate *ptw,
     desc = arm_ldl_ptw(env, ptw, fi);
     if (fi->type != ARMFault_None) {
         goto do_fault;
+    }
+    if (unlikely(arm_v6_l1_desc_hook)) {
+        desc = arm_v6_l1_desc_hook(env, address, desc, ptw->in_debug);
     }
     type = (desc & 3);
     if (type == 0 || (type == 3 && !cpu_isar_feature(aa32_pxn, cpu))) {

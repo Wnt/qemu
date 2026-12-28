@@ -278,17 +278,30 @@ void replay_mutex_unlock(void)
 
 void replay_advance_current_icount(uint64_t current_icount)
 {
-    int diff = (int)(current_icount - replay_state.current_icount);
+    /*
+     * 64-bit: in record mode instructions are only written out when an
+     * event is saved, so more than INT32_MAX instructions can pass between
+     * two events (e.g. a long compute phase with no timer armed).
+     */
+    int64_t diff = (int64_t)(current_icount - replay_state.current_icount);
 
     /* Time can only go forward */
     trace_replay_advance_current_icount(replay_state.current_icount, diff);
     assert(diff >= 0);
 
     if (replay_mode == REPLAY_MODE_RECORD) {
-        if (diff > 0) {
+        /*
+         * An EVENT_INSTRUCTION count must fit the player's int
+         * instruction_count: split long runs into several events, which
+         * the player consumes one after the other.
+         */
+        while (diff > 0) {
+            int32_t chunk = MIN(diff, (int64_t)INT32_MAX);
+
             replay_put_event(EVENT_INSTRUCTION);
-            replay_put_dword(diff);
-            replay_state.current_icount += diff;
+            replay_put_dword(chunk);
+            replay_state.current_icount += chunk;
+            diff -= chunk;
         }
     } else if (replay_mode == REPLAY_MODE_PLAY) {
         if (diff > 0) {
