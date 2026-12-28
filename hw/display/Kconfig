@@ -232,3 +232,6 @@ config HOSTGL
 
 config SGI_NEWPORT
     bool
+
+config HP_NEPTUNE_LCD
+    bool

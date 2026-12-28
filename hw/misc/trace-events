@@ -483,3 +483,143 @@ tt_atlantis_prcm_write(uint32_t domain, uint64_t offset, uint64_t data) "domain 
 sequent_slic_read(unsigned reg, uint8_t val) "reg %u -> 0x%02x"
 sequent_slic_write(unsigned reg, uint8_t val) "reg %u <- 0x%02x"
 sequent_slic_command(uint8_t cmd, uint8_t dest, uint8_t msg, uint8_t status, uint8_t sdr) "cmd 0x%02x node 0x%02x message 0x%02x: status 0x%02x, sdr 0x%02x"
+
+# hp-neptune-panel.c
+hpn_panel_xchg(uint8_t tx, uint8_t rx, uint8_t state) "tx 0x%02x rx 0x%02x state %u"
+hpn_panel_frame(uint8_t cmd, uint16_t len, uint8_t rlen) "cmd 0x%02x frame %u bytes reply %u bytes"
+hpn_panel_input_queue(int64_t at, uint16_t x, uint16_t y, uint8_t flag) "at %" PRId64 " raw %u %u flags %u"
+hpn_panel_pause(int64_t at, int64_t now) "pause-at %" PRId64 " reached at vclock %" PRId64
+hpn_panel_input_deliver(int64_t now, uint16_t x, uint16_t y, uint8_t flag) "vclock %" PRId64 " raw %u %u flags %u"
+
+# hp-neptune-grafit.c
+hpn_grafit_read(uint64_t off, uint32_t val) "+0x%05" PRIx64 " -> 0x%08x"
+hpn_grafit_write(uint64_t off, uint32_t val) "+0x%05" PRIx64 " <- 0x%08x"
+hpn_grafit_start(int compress, uint32_t ctrl, uint32_t rowb, uint32_t rows, uint32_t plane0, uint32_t caddr, uint32_t ccount) "compress %d ctrl 0x%x row bytes 0x%x rows %u plane0 0x%08x comp 0x%08x count 0x%x"
+hpn_grafit_strip(uint32_t strip, uint32_t width, uint32_t addr, uint64_t len, uint32_t mode) "strip %u width 0x%x stream at 0x%08x, %" PRIu64 " bytes, mode %u"
+hpn_grafit_done(int compress, uint32_t rows, uint32_t width, uint32_t bytes, int err) "compress %d rows %u row bytes 0x%x compressed bytes %u err %d"
+
+# hp-neptune-flate.c
+hpn_flate_read(uint64_t off, uint32_t val) "+0x%05" PRIx64 " -> 0x%08x"
+hpn_flate_write(uint64_t off, uint32_t val) "+0x%05" PRIx64 " <- 0x%08x"
+hpn_flate_start(uint32_t ctrl, uint32_t pix, uint32_t rows, uint32_t iaddr, uint32_t icount, uint32_t plane0) "ctrl 0x%x %u x %u input 0x%08x %u bytes plane0 0x%08x"
+hpn_flate_done(uint32_t pix, uint32_t rows, uint32_t comps, uint32_t icount, uint32_t consumed, uint32_t produced, int ok) "%u x %u x %u: %u bytes in, %u consumed, %u produced, ok %d"
+
+# hp-neptune-delta.c
+hpn_delta_read(uint64_t off, uint32_t val) "+0x%04" PRIx64 " -> 0x%08x"
+hpn_delta_write(uint64_t off, uint32_t val) "+0x%04" PRIx64 " <- 0x%08x"
+hpn_delta_start(int compress, uint32_t geom, uint32_t cfg, uint32_t raddr, uint32_t caddr, uint32_t ccount) "compress %d geom 0x%08x cfg 0x%08x raw 0x%08x comp 0x%08x count 0x%x"
+hpn_delta_column(uint32_t col, uint32_t width, uint32_t addr, uint64_t len) "column %u width 0x%x stream at 0x%08x, %" PRIu64 " bytes"
+hpn_delta_done(int compress, uint32_t rows, uint32_t width, uint32_t bytes, int err) "compress %d rows %u width 0x%x compressed bytes %u err %d"
+
+# hp-neptune-sysctl.c
+hpn_sysctl_otp_power(uint32_t on) "OTP supply %u"
+hpn_sysctl_otp_read(unsigned word, uint32_t v) "OTP word 0x%x = 0x%08x"
+hpn_sysctl_otp_program(unsigned word, uint32_t pdata, uint32_t v) "OTP word 0x%x |= 0x%08x -> 0x%08x"
+hpn_sysctl_ts_write(unsigned reg, uint32_t v) "sensor reg 0x%02x <- 0x%x"
+hpn_sysctl_ts_read(unsigned reg, uint32_t v) "sensor reg 0x%02x -> 0x%x"
+hpn_sysctl_ts_conv(int32_t temp_c, uint32_t v) "conversion done %d C -> 0x%x"
+
+# hp-neptune-faxspi.c
+hpn_faxspi_modem_read(uint8_t reg, uint32_t v) "modem reg 0x%02x -> 0x%02x"
+hpn_faxspi_modem_write(uint8_t reg, uint8_t v) "modem reg 0x%02x <- 0x%02x"
+hpn_faxspi_lsd_read(uint8_t reg, uint32_t v) "LSD reg 0x%02x -> 0x%02x"
+hpn_faxspi_lsd_write(uint8_t reg, uint8_t v) "LSD reg 0x%02x <- 0x%02x"
+hpn_faxspi_lsd_mem(uint16_t addr, uint16_t val, int wr) "LSD memory 0x%04x = 0x%04x (write %d)"
+
+# hp-neptune-micci.c
+hpn_micci2_xfer(int ch, int cs, int addr, int reg, int rd, uint16_t v, int present) "ch%d cs%d addr%d reg 0x%02x rd %d val 0x%04x present %d"
+hpn_dev5_read(unsigned reg, uint16_t v) "dev5 reg 0x%02x -> 0x%04x"
+hpn_dev5_write(unsigned reg, uint16_t v) "dev5 reg 0x%02x <- 0x%04x"
+hpn_dev5_amp(int on, uint16_t volume) "dev5 amplifier on %d volume 0x%04x"
+hpn_dev5_rtc_set(int64_t s) "dev5 RTC set to %" PRId64 " s since 2000-01-01"
+hpn_bolt_read(int cs, unsigned reg, uint16_t v) "bolt cs%d reg 0x%02x -> 0x%04x"
+hpn_bolt_write(int cs, unsigned reg, uint16_t v) "bolt cs%d reg 0x%02x <- 0x%04x"
+
+# hp-neptune-scorpio.c
+hpn_scorpio_read(uint8_t reg, uint8_t val) "reg 0x%02x -> 0x%02x"
+hpn_scorpio_write(uint8_t reg, uint8_t val) "reg 0x%02x <- 0x%02x"
+hpn_scorpio_ram(uint16_t addr, uint16_t val, int wr) "ram[0x%04x] 0x%04x wr=%d"
+hpn_scorpio_mbox(uint8_t cmd, uint8_t reg, uint8_t data) "cmd 0x%02x reg 0x%02x data 0x%02x"
+hpn_scorpio_download(uint8_t cmd, uint32_t addr, uint32_t count, uint8_t sum) "cmd 0x%02x addr 0x%x bytes %u checksum 0x%02x"
+hpn_scorpio_boot(uint32_t n) "DSP running (boot %u)"
+hpn_scorpio_reset(uint32_t n) "chip reset %u"
+hpn_scorpio_newc(uint8_t conf) "NEWC done, CONF 0x%02x"
+hpn_scorpio_line(const char *what, int64_t now) "%s (vclock %" PRId64 ")"
+hpn_scorpio_irq(int level) "irq %d"
+
+# hp-neptune-extint.c
+hpn_extint_latch(int n, uint32_t pending, uint32_t enable) "input %d latched, pending 0x%08x enable 0x%08x"
+hpn_extint_write(uint64_t off, uint32_t val, uint32_t pending, uint32_t enable) "+0x%" PRIx64 " <- 0x%08x: pending 0x%08x enable 0x%08x"
+
+# hp-neptune-scanmotor.c
+hpn_scanmotor_read(const char *blk, unsigned off, uint32_t v) "%s +0x%02x -> 0x%08x"
+hpn_scanmotor_write(const char *blk, unsigned off, uint32_t v) "%s +0x%02x <- 0x%08x"
+hpn_scanmotor_drive(const char *axis, uint16_t v, int64_t pos) "%s drive 0x%04x at %" PRId64 " counts"
+hpn_scanmotor_stop(const char *axis, uint32_t pos) "%s ran into the stop at %u counts"
+hpn_scanmotor_sensor(uint32_t in, uint32_t pend) "inputs 0x%02x pending 0x%02x"
+
+# hp-neptune-scanpipe.c
+hpn_scanpipe_read(const char *blk, int n, unsigned off, uint32_t v) "%s%d +0x%02x -> 0x%08x"
+hpn_scanpipe_write(const char *blk, int n, unsigned off, uint32_t v) "%s%d +0x%02x <- 0x%08x"
+hpn_scanpipe_spc_cmd(int b, uint32_t v, int running, uint32_t remaining) "spc%d command 0x%x (running %d, %u lines left)"
+hpn_scanpipe_spc_start(int b, uint32_t lines, int colour, uint32_t period, uint32_t width) "spc%d start: %u sensor lines, colour %d, period %u, width %u"
+hpn_scanpipe_spc_end(int b, uint32_t lines) "spc%d line count done after %u sensor lines"
+hpn_scanpipe_block(uint32_t n, uint32_t w0) "block %u complete (w0 0x%08x)"
+hpn_scanpipe_desc(uint32_t addr, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t w5) "descriptor 0x%08x: w0 0x%08x planes 0x%08x 0x%08x 0x%08x w5 0x%x"
+hpn_scanpipe_dual(uint32_t w0, uint32_t lines) "two-sided scan: side 2 into the next descriptor (w0 0x%08x), %u sensor lines"
+
+# hp-neptune-scaler.c
+hpn_scaler_read(int i, uint64_t off, uint32_t v) "scaler%d +0x%04"PRIx64" -> 0x%08x"
+hpn_scaler_write(int i, uint64_t off, uint32_t v) "scaler%d +0x%04"PRIx64" <- 0x%08x"
+hpn_scaler_job(int i, uint32_t inw, uint32_t outw, unsigned bpp, uint32_t nin, uint32_t nout, int err) "scaler%d job: %u -> %u px at %u bpp, %u -> %u lines, err %d"
+hpn_scaler_jobx(int i, uint32_t hs, uint32_t vs, uint32_t phase, uint32_t src, uint32_t dst) "scaler%d hscale 0x%x vscale 0x%x phase 0x%x src 0x%08x dst 0x%08x"
+hpn_pd_read(uint64_t off, uint32_t v) "pd +0x%05"PRIx64" -> 0x%08x"
+hpn_pd_write(uint64_t off, uint32_t v) "pd +0x%05"PRIx64" <- 0x%08x"
+hpn_pd_strip(int c, uint32_t src, uint32_t dst, uint32_t n, int last) "pd ch%d strip src 0x%08x dst 0x%08x %u bytes last %d"
+hpn_pd_event(int c, uint32_t ev) "pd ch%d status 0x%x"
+
+# hp-neptune-m3x3.c
+hpn_m3x3_read(uint64_t off, uint32_t v) "m3x3 +0x%04"PRIx64" -> 0x%08x"
+hpn_m3x3_write(uint64_t off, uint32_t v) "m3x3 +0x%04"PRIx64" <- 0x%08x"
+hpn_m3x3_job(uint32_t mode, uint32_t in0, uint32_t out0, uint32_t n) "m3x3 job mode 0x%x in0 0x%08x out0 0x%08x %u bytes"
+hpn_m3x3_done(uint32_t st) "m3x3 done, status 0x%x"
+hpn_scaler_done(int i, uint32_t st) "scaler%d done, status 0x%x"
+
+# hp-neptune-fx.c
+hpn_fx_initram(uint32_t v) "FXInitRam <- 0x%x, ready"
+
+# hp-neptune-tdmp.c
+hpn_tdmp_read(uint64_t off, uint32_t val) "+0x%03" PRIx64 " -> 0x%08x"
+hpn_tdmp_write(uint64_t off, uint32_t val) "+0x%03" PRIx64 " <- 0x%08x"
+hpn_tdmp_start(int ch, uint32_t pc, uint32_t strips) "channel %d start at 0x%08x strip count reg %u"
+hpn_tdmp_end(int ch, uint32_t pc, uint32_t insns, int irq) "channel %d stop at 0x%08x after %u instructions irq %d"
+hpn_tdmp_band_lock(int ch, int on) "channel %d start: band lock %d"
+hpn_tdmp_insn(int ch, uint32_t pc, uint32_t w, uint32_t a1, uint32_t a2) "ch %d 0x%08x: 0x%08x 0x%08x 0x%08x"
+hpn_tdmp_runaway(int ch, uint32_t pc, uint32_t src, uint32_t prev, uint32_t a, uint32_t b, uint32_t mask, uint32_t ctl) "channel %d runaway at 0x%08x: compare source 0x%08x previous insn 0x%08x compare A 0x%08x B 0x%08x mask 0x%08x control 0x%08x"
+
+# hp-neptune-video.c
+hpn_video_top_read(uint64_t off, uint32_t val) "+0x%03" PRIx64 " -> 0x%08x"
+hpn_video_top_write(uint64_t off, uint32_t val) "+0x%03" PRIx64 " <- 0x%08x"
+hpn_video_ch_read(int n, uint64_t off, uint32_t val) "ch%d +0x%03" PRIx64 " -> 0x%08x"
+hpn_video_ch_write(int n, uint64_t off, uint32_t val) "ch%d +0x%03" PRIx64 " <- 0x%08x"
+hpn_video_irq(int n, uint32_t bits, uint32_t irq, uint32_t en) "ch%d raise 0x%x irq 0x%x enable 0x%x"
+hpn_video_start(int n, uint32_t desc, uint32_t lines, uint32_t bpl) "ch%d plane armed desc 0x%08x lines %u bytes/line %u"
+hpn_video_ddma_desc(int k, uint32_t at, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) "colour %d DataDMA desc 0x%08x: 0x%08x 0x%08x 0x%08x 0x%08x"
+hpn_video_strip(int k, uint32_t row, uint32_t x, uint32_t w, uint32_t rows, uint32_t mode, uint32_t clip_l, uint32_t clip_r, int tables) "colour %d strip at row %u x %u: width %u rows %u mode %u clip %u..%u csc tables %d"
+hpn_video_band(int k, uint32_t desc, uint32_t bytes, uint32_t bands, uint32_t rows, uint32_t width) "colour %d band from desc 0x%08x, %u bytes; %u bands, raster %u rows x %u"
+hpn_video_page_end(int k, uint32_t pages, uint32_t all) "colour %d page %u ended; pages ended on all colours %u"
+hpn_video_engine_top(uint32_t n, uint32_t armed) "engine /TOP %u: armed channels 0x%02x"
+hpn_video_page_blank(int k, uint32_t pages, uint32_t all, uint32_t states) "colour %d topped, never started: page %u ends empty; pages ended on all colours %u (channel states 0x%x)"
+hpn_video_page_blank_skip(int k, int by, uint32_t states, uint32_t pages, uint32_t pages_by) "colour %d not ended with colour %d: channel states 0x%x, pages %u / %u"
+hpn_video_page_idle(int k, uint32_t pages, uint32_t all, uint32_t states) "colour %d not on this page since its last page ended: page %u ends empty; pages ended on all colours %u (channel states 0x%x)"
+hpn_video_csc_cfg(uint64_t off, uint32_t val) "CSC +0x%03" PRIx64 " <- 0x%08x"
+hpn_video_csc_node(int i, int j, int l, uint32_t w) "CSC grid table 0 node (%d,%d,%d) = 0x%08x"
+hpn_video_unit_read(int u, uint64_t off, uint32_t val) "unit %d +0x%03" PRIx64 " -> 0x%08x"
+hpn_video_unit_write(int u, uint64_t off, uint32_t val) "unit %d +0x%03" PRIx64 " <- 0x%08x"
+hpn_video_plane_done(int n, int k, uint32_t rows, uint32_t width, int page_end) "ch%d block done: colour %d raster %u rows x %u, page end %d"
+hpn_video_dd_desc(int k, uint32_t at, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t tw, uint32_t trows, uint32_t done, int ok) "colour %d DeltaD desc 0x%08x: 0x%08x 0x%08x next 0x%08x; tags %u bytes x %u rows, %u decoded, ok %d"
+hpn_video_aht(int k, uint32_t cfg0, uint32_t cfg1, uint32_t seed, uint32_t w, uint32_t h, uint32_t shift, uint32_t cell, uint32_t loads, uint32_t changes) "colour %d screen: cfg 0x%08x 0x%08x seed 0x%x: %u x %u shift %u cell %u; load %u, changes %u"
+
+# rf430cl330h.c
+rf430_read(uint16_t addr, uint8_t val) "0x%04x -> 0x%02x"
+rf430_write_reg(uint16_t addr, uint16_t val) "reg 0x%04x <- 0x%04x"

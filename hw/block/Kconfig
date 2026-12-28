@@ -49,3 +49,6 @@ config HD63463
 
 config SUN4V_VDISK
     bool
+
+config HP_NEPTUNE_NAND
+    bool

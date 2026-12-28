@@ -40,6 +40,13 @@ config USB_EHCI_SYSBUS
     bool
     select USB_EHCI
 
+config HP_NEPTUNE_EHCI
+    bool
+    select USB_EHCI_SYSBUS
+
+config HP_NEPTUNE_UDC
+    bool
+
 config USB_XHCI
     bool
     select USB
@@ -156,3 +163,8 @@ config USB_CHIPIDEA
 config ASPEED_UDC
     bool
     select USB
+
+config USB_BCM43143
+    bool
+    default y
+    depends on USB

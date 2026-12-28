@@ -84,3 +84,6 @@ config MC6840
 
 config AM9513
     bool
+
+config HP_NEPTUNE_TIMER
+    bool

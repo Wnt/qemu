@@ -605,3 +605,15 @@ seeq8005_read(unsigned reg, uint16_t val) "reg %u -> 0x%04x"
 seeq8005_write(unsigned reg, uint16_t val) "reg %u <- 0x%04x"
 seeq8005_rx(size_t len, uint16_t next, uint8_t status, uint32_t crc, uint32_t fcs) "frame of %zu bytes in, next at 0x%04x, status 0x%02x, crc 0x%08x fcs 0x%08x"
 seeq8005_tx(size_t len, uint16_t next, uint8_t cmd) "frame of %zu bytes out, next header 0x%04x, command 0x%02x"
+
+# hp-neptune-umac.c
+hpn_umac_read(uint64_t off, uint32_t v) "off 0x%02" PRIx64 " -> 0x%08x"
+hpn_umac_write(uint64_t off, uint32_t v) "off 0x%02" PRIx64 " <- 0x%08x"
+hpn_umac_irq(uint32_t intr, int level) "INTERRUPT 0x%08x level %d"
+hpn_umac_mdio_read(unsigned phy, unsigned reg, unsigned page, uint16_t v) "phy %u reg 0x%02x page 0x%02x -> 0x%04x"
+hpn_umac_mdio_write(unsigned phy, unsigned reg, unsigned page, uint16_t v) "phy %u reg 0x%02x page 0x%02x <- 0x%04x"
+hpn_umac_tx(uint32_t idx, uint32_t addr, unsigned len) "desc %u buf 0x%08x len %u"
+hpn_umac_rx(uint32_t idx, uint32_t addr, unsigned len) "desc %u buf 0x%08x len %u (with FCS)"
+hpn_umac_rx_drop(size_t size, const char *why) "size %zu: %s"
+hpn_umac_link(int nic_up, int phy_link) "nic link %d phy link %d"
+hpn_umac_bridge(uint64_t n, int kind, uint32_t len, unsigned rx_free, unsigned nframes, int64_t next, unsigned flags, int64_t now) "exchange %" PRIu64 " %c len %u rx_free %u -> %u frames, next poll %" PRId64 " flags 0x%x at %" PRId64

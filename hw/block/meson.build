@@ -5,6 +5,7 @@ system_ss.add(files(
 ))
 system_ss.add(when: 'CONFIG_FDC', if_true: files('fdc.c'))
 system_ss.add(when: 'CONFIG_LISA', if_true: files('lisa_fdc.c', 'lisa_profile.c'))
+system_ss.add(when: 'CONFIG_HP_NEPTUNE_NAND', if_true: files('hp-neptune-nand.c'))
 system_ss.add(when: 'CONFIG_FDC_ISA', if_true: files('fdc-isa.c'))
 system_ss.add(when: 'CONFIG_FDC_SYSBUS', if_true: files('fdc-sysbus.c'))
 system_ss.add(when: 'CONFIG_XT_HDC', if_true: files('xt-hdc.c'))

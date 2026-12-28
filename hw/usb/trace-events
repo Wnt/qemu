@@ -396,3 +396,13 @@ aspeed_udc_handle_data(int ep_nr, const char *dir, uint32_t iov, int ep_idx) "ep
 aspeed_udc_ep_data_in(unsigned ep, uint32_t rptr, uint32_t wptr, uint32_t iov) "ep %u, rptr %u, wptr %u, iov %u"
 aspeed_udc_ep_data_out(unsigned ep, uint32_t wptr, uint32_t avail, uint32_t iov) "ep %u, wptr %u, avail %u, iov %u"
 aspeed_udc_ep_ack(unsigned ep) "ep %u"
+
+# hp-neptune-udc.c
+hpn_udc_read(uint64_t off, uint32_t v) "off 0x%04" PRIx64 " -> 0x%08x"
+hpn_udc_write(uint64_t off, uint32_t v) "off 0x%04" PRIx64 " <- 0x%08x"
+hpn_udc_setup(unsigned ep, unsigned bm, unsigned req, unsigned val, unsigned idx, unsigned len) "ep%u bm 0x%02x req 0x%02x value 0x%04x index 0x%04x length %u"
+hpn_udc_out_desc(unsigned ep, uint32_t desc, uint32_t buf, uint32_t len, uint32_t st) "OUT ep%u desc 0x%08x buf 0x%08x len %u status was 0x%08x"
+hpn_udc_in_desc(unsigned ep, uint32_t desc, uint32_t buf, uint32_t len, uint32_t st) "IN ep%u desc 0x%08x buf 0x%08x len %u status was 0x%08x"
+hpn_udc_bna(int in, unsigned ep, uint32_t desc, uint32_t st) "in %d ep%u desc 0x%08x not host-ready (0x%08x)"
+hpn_udc_ctl(const char *what, unsigned v) "%s %u"
+hpn_udc_cmd(uint64_t n, int cmd, unsigned ep, uint32_t len, int64_t next, int64_t now) "exchange %" PRIu64 " cmd %c ep%u len %u next %" PRId64 " at %" PRId64

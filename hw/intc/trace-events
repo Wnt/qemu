@@ -364,3 +364,9 @@ loongarch_extioi_writew(uint64_t addr, uint64_t val) "addr: 0x%"PRIx64 "val: 0x%
 # riscv_aplic.c
 riscv_aplic_read(uint64_t offset, unsigned size, uint64_t value) "offset: 0x%" PRIx64 ", size: %u, value: 0x%" PRIx64
 riscv_aplic_write(uint64_t offset, unsigned size, uint64_t value) "offset: 0x%" PRIx64 ", size: %u, value: 0x%" PRIx64
+
+# hp-neptune-intc.c
+hpn_intc_read(uint64_t off, uint32_t v) "off 0x%03" PRIx64 " -> 0x%08x"
+hpn_intc_write(uint64_t off, uint32_t v) "off 0x%03" PRIx64 " <- 0x%08x"
+hpn_intc_input(int line, int level) "line %d level %d"
+hpn_intc_update(uint32_t p0, uint32_t p1, uint32_t e0, uint32_t e1, int irq, int fiq) "pending 0x%08x_%08x enable 0x%08x_%08x -> irq line %d fiq line %d"

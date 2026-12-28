@@ -813,3 +813,43 @@ config AXIADO_EVK
     default y
     depends on TCG && ARM
     select AXIADO_SOC
+
+config HP_NEPTUNE_IO
+    bool
+    depends on TCG && ARM
+
+config HP_NEPTUNE
+    bool
+    default y
+    depends on TCG && ARM
+    select HP_NEPTUNE_IO
+    select HP_NEPTUNE_INTC
+    select HP_NEPTUNE_TIMER
+    select HP_NEPTUNE_UART
+    select HP_NEPTUNE_NAND
+    select HP_NEPTUNE_I2C
+    select HP_NEPTUNE_UMAC
+    select HP_NEPTUNE_PANEL
+    select HP_NEPTUNE_EHCI
+    select HP_NEPTUNE_UDC
+    select HP_NEPTUNE_LCD
+    select HP_NEPTUNE_MOVE
+    select HP_NEPTUNE_DELTA
+    select HP_NEPTUNE_SYSCTL
+    select HP_NEPTUNE_FAXSPI
+    select HP_NEPTUNE_GPIO
+    select RF430CL330H
+    select HP_NEPTUNE_MICCI
+    select HP_NEPTUNE_SCANMOTOR
+    select HP_NEPTUNE_SCANPIPE
+    select HP_NEPTUNE_SCALER
+    select HP_NEPTUNE_PD
+    select HP_NEPTUNE_M3X3
+    select HP_NEPTUNE_FX
+    select HP_NEPTUNE_GRAFIT
+    select HP_NEPTUNE_FLATE
+    select HP_NEPTUNE_TDMP
+    select HP_NEPTUNE_VIDEO
+    select HP_NEPTUNE_L2C
+    select HP_NEPTUNE_MEMPROT
+    select HP_NEPTUNE_OPAL

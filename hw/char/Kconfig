@@ -114,3 +114,6 @@ config SUN_BPP
 
 config UPD7201
     bool
+
+config HP_NEPTUNE_UART
+    bool

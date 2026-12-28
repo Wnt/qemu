@@ -65,3 +65,11 @@ imx_i2c_write(const char *id, const char *reg, uint64_t ofs, uint64_t value) "%s
 # ppc4xx_i2c.c
 ppc4xx_i2c_read(uint64_t addr, uint64_t val) "0x%02"PRIx64" -> 0x%02"PRIx64
 ppc4xx_i2c_write(uint64_t addr, uint64_t val) "0x%02"PRIx64" <- 0x%02"PRIx64
+
+# hp-neptune-i2c.c
+hpn_i2c_read(uint64_t off, uint32_t v) "off 0x%02" PRIx64 " -> 0x%08x"
+hpn_i2c_write(uint64_t off, uint32_t v) "off 0x%02" PRIx64 " <- 0x%08x"
+hpn_i2c_xfer(uint8_t dev, bool rd, bool a16, unsigned len, uint32_t cmd, uint32_t data2, uint32_t st) "dev 0x%02x rd %d a16 %d len %u cmd 0x%08x data2 0x%08x status 0x%x"
+hpn_eeprom_read(uint32_t addr, uint8_t v) "0x%04x -> 0x%02x"
+hpn_eeprom_write(uint32_t addr, uint8_t v) "0x%04x <- 0x%02x"
+hpn_eeprom_commit(uint32_t lo, uint32_t hi) "0x%04x..0x%04x"

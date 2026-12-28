@@ -57,3 +57,7 @@ allwinner_gpio_set(const char *port, int line, int level) "[%s:%d] <- %d"
 allwinner_gpio_read(const char *reg, uint32_t value) "[%s] -> 0x%" PRIx32
 allwinner_gpio_write(const char *reg, uint32_t value) "[%s] <- 0x%" PRIx32
 allwinner_gpio_out_pin(const char *reg, uint32_t pin, uint32_t value) "[%s.%d] <- 0x%" PRIx32
+
+# hp-neptune-gpio.c
+hpn_gpio_read(uint64_t off, uint32_t val) "+0x%" PRIx64 " -> 0x%x"
+hpn_gpio_write(uint64_t off, uint32_t val) "+0x%" PRIx64 " = 0x%x"

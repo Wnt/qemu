@@ -21,6 +21,8 @@ system_ss.add(when: 'CONFIG_USB_EHCI', if_true: files('hcd-ehci.c'))
 system_ss.add(when: 'CONFIG_USB_EHCI_PCI', if_true: files('hcd-ehci-pci.c'))
 system_ss.add(when: 'CONFIG_USB_NEC_PCI', if_true: files('hcd-nec-usb-pci.c'))
 system_ss.add(when: 'CONFIG_USB_EHCI_SYSBUS', if_true: files('hcd-ehci-sysbus.c'))
+system_ss.add(when: 'CONFIG_HP_NEPTUNE_EHCI', if_true: files('hp-neptune-ehci.c'))
+system_ss.add(when: 'CONFIG_HP_NEPTUNE_UDC', if_true: files('hp-neptune-udc.c'))
 system_ss.add(when: 'CONFIG_USB_XHCI', if_true: files('hcd-xhci.c'))
 system_ss.add(when: 'CONFIG_USB_XHCI_PCI', if_true: files('hcd-xhci-pci.c'))
 system_ss.add(when: 'CONFIG_USB_XHCI_SYSBUS', if_true: files('hcd-xhci-sysbus.c'))
@@ -94,3 +96,4 @@ endif
 system_ss.add(when: ['CONFIG_USB', 'CONFIG_XEN_BUS', libusb], if_true: files('xen-usb.c'))
 
 modules += { 'hw-usb': hw_usb_modules }
+system_ss.add(when: 'CONFIG_USB_BCM43143', if_true: files('dev-bcm43143.c'))

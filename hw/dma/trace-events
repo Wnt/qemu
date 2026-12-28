@@ -56,3 +56,10 @@ k230_gsdma_read(uint64_t addr, unsigned int size, uint64_t data) "K230 GSDMA rea
 k230_gsdma_write(uint64_t addr, unsigned int size, uint64_t data) "K230 GSDMA write: [0x%"PRIx64"] size %u <- 0x%"PRIx64
 k230_gsdma_read_sdma_llt(uint64_t addr, uint32_t cfg, uint32_t src_addr, uint32_t line_size, uint32_t line_cfg, uint32_t dst_addr, uint32_t next_llt_addr) "K230 GSDMA read SDMA LLT: addr=0x%"PRIx64" cfg=0x%"PRIx32" src=0x%"PRIx32" line_size=0x%"PRIx32" line_cfg=0x%"PRIx32" dst=0x%"PRIx32" next=0x%"PRIx32
 k230_gsdma_read_sdma_llt_failed(uint64_t addr) "K230 GSDMA read SDMA LLT failed: addr=0x%"PRIx64
+
+# hp-neptune-move.c
+hp_neptune_move_read(uint64_t addr, uint32_t val) "+0x%02" PRIx64 " -> 0x%08" PRIx32
+hp_neptune_move_write(uint64_t addr, uint32_t val) "+0x%02" PRIx64 " <- 0x%08" PRIx32
+hp_neptune_move_start(const char *op, uint32_t src, uint32_t dst, uint32_t len, uint8_t pattern, uint64_t ns) "%s src 0x%08" PRIx32 " dst 0x%08" PRIx32 " len 0x%" PRIx32 " byte 0x%02x, done in %" PRIu64 " ns"
+hp_neptune_move_done(uint32_t dst, uint32_t len, uint32_t is) "dst 0x%08" PRIx32 " len 0x%" PRIx32 " IS 0x%" PRIx32
+hp_neptune_move_abort(uint32_t dst, uint32_t len) "dst 0x%08" PRIx32 " len 0x%" PRIx32

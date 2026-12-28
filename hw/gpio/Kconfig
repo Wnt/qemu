@@ -39,3 +39,6 @@ config CADENCE_GPIO
 
 config ALLWINNER_GPIO
     bool
+
+config HP_NEPTUNE_GPIO
+    bool

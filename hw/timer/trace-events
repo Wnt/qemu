@@ -140,3 +140,9 @@ am9513_command(uint8_t cmd) "command 0x%02x"
 am9513_data(int pointer, uint16_t val) "register 0x%02x <- 0x%04x"
 am9513_mode(int counter, uint16_t val) "counter %d mode 0x%04x"
 am9513_terminal_count(int counter) "counter %d"
+
+# hp-neptune-timer.c
+hpn_timer_read(unsigned idx, uint64_t reg, uint32_t v) "timer %u reg 0x%02" PRIx64 " -> 0x%08x"
+hpn_timer_write(unsigned idx, uint64_t reg, uint32_t v) "timer %u reg 0x%02" PRIx64 " <- 0x%08x"
+hpn_timer_expire(int idx, uint32_t load, uint32_t ctrl) "timer %d expired load 0x%x ctrl 0x%x"
+hpn_timer_reset_request(int idx, uint32_t load, uint32_t ctrl) "timer %d RESET REQUEST load 0x%x ctrl 0x%x"

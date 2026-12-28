@@ -317,3 +317,63 @@ config GALLERY_HID
     bool
     default y if PCI_DEVICES
     depends on PCI
+
+config HP_NEPTUNE_PANEL
+    bool
+
+config HP_NEPTUNE_DELTA
+    bool
+
+config HP_NEPTUNE_SYSCTL
+    bool
+
+config HP_NEPTUNE_FAXSPI
+    bool
+
+config HP_NEPTUNE_MICCI
+    bool
+
+config HP_NEPTUNE_SCANMOTOR
+    bool
+
+config HP_NEPTUNE_SCANPIPE
+    bool
+
+config HP_NEPTUNE_SCALER
+    bool
+
+config HP_NEPTUNE_PD
+    bool
+
+config HP_NEPTUNE_M3X3
+    bool
+
+config HP_NEPTUNE_FX
+    bool
+
+config HP_NEPTUNE_TDMP
+    bool
+
+config HP_NEPTUNE_VIDEO
+    bool
+    select HP_NEPTUNE_DELTA
+    select HP_NEPTUNE_OPAL
+
+config HP_NEPTUNE_L2C
+    bool
+
+config HP_NEPTUNE_MEMPROT
+    bool
+
+config HP_NEPTUNE_OPAL
+    bool
+
+config HP_NEPTUNE_GRAFIT
+    bool
+
+config HP_NEPTUNE_FLATE
+    bool
+
+config RF430CL330H
+    bool
+    depends on I2C

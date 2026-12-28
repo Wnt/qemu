@@ -158,3 +158,10 @@ sab82532_break(char channel) "channel %c break"
 # upd7201.c
 upd7201_read(int reg, uint8_t val) "reg %d -> 0x%02x"
 upd7201_write(int reg, uint8_t val) "reg %d <- 0x%02x"
+
+# hp-neptune-uart.c
+hpn_uart_read(uint64_t off, uint32_t v) "off 0x%02" PRIx64 " -> 0x%08x"
+hpn_uart_write(uint64_t off, uint32_t v) "off 0x%02" PRIx64 " <- 0x%08x"
+hpn_uart_rx(uint8_t c) "rx 0x%02x"
+hpn_uart_exchange(uint32_t n, uint32_t tx, uint32_t rx) "bridge exchange %u: %u bytes out, %u bytes back"
+hpn_uart_timed(char kind, int64_t now, uint32_t rx, int64_t next, int64_t top) "timed exchange '%c' at %" PRId64 " ns: %u bytes back, next poll %" PRId64 ", engine /TOP %" PRId64
