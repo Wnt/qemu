@@ -137,6 +137,17 @@ static void i8259_update_irq(I8259CommonState *cs)
     }
 }
 
+static bool kh_i8259_lenient_cascade(void)
+{
+    static int lenient = -1;
+
+    if (lenient < 0) {
+        const char *v = getenv("KH_I8259_LENIENT_CASCADE");
+        lenient = (v && v[0] == '1') ? 1 : 0;
+    }
+    return lenient == 1;
+}
+
 /* set irq level. If an edge is detected, then the IRR is set to 1 */
 static void i8259_set_irq(void *opaque, int irq, int level)
 {
@@ -145,7 +156,17 @@ static void i8259_set_irq(void *opaque, int irq, int level)
 
     trace_i8259_set_irq(cs->master, irq, level);
 
-    if (cs->ltim || (cs->elcr & mask)) {
+    /*
+     * KH_I8259_LENIENT_CASCADE=1: treat the master's cascade input as
+     * level-triggered.  With the edge latch, a slave request that is masked
+     * at the slave between the master latching the edge and the INTA turns
+     * into a spurious IRQ15 -- which Rhapsody's Mach kernel neither EOIs on
+     * the master nor tolerates in its PS/2 mouse driver.  Following the slave
+     * INT line instead means the master only ever offers IRQ2 while the slave
+     * really has something to hand over.
+     */
+    if (cs->ltim || (cs->elcr & mask) ||
+        (cs->master && irq == 2 && kh_i8259_lenient_cascade())) {
         /* level triggered */
         if (level) {
             cs->irr |= mask;
@@ -225,6 +246,22 @@ int pic_read_irq(I8259PICState *s)
             }
             intno = scs->irq_base + irq2;
             i8259_intack(pcs, irq);
+            if (irq2 == 7 && !(scs->isr & 0x80) &&
+                kh_i8259_lenient_cascade()) {
+                /*
+                 * The slave had nothing to offer (its request was masked
+                 * between the master latching the cascade edge and this
+                 * INTA), so this is a spurious IRQ15.  A real 8259 leaves
+                 * the master's ISR2 in service and expects the guest to EOI
+                 * the master; NeXT-lineage Mach kernels (Rhapsody 5.1 DR2,
+                 * NeXTSTEP 3.3 for Intel) never do, and every later slave
+                 * interrupt (IDE 14/15) is then blocked for good -- "hc0:
+                 * interrupt timeout ... Resetting drives".  Take the cascade
+                 * back out of service instead of trusting the guest.
+                 */
+                pcs->isr &= ~(1 << 2);
+                i8259_update_irq(pcs);
+            }
             /*
              * The slave's INT drops during the acknowledge and rises again
              * if it still has a request to make, so the master sees a new
