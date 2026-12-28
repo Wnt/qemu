@@ -40,6 +40,8 @@ int hreg_store_msr(CPUPPCState *env, target_ulong value, int alter_hv);
 static inline void check_tlb_flush(CPUPPCState *env, bool global) { }
 #else
 void check_tlb_flush(CPUPPCState *env, bool global);
+/* The CPU keeps the translations of other address spaces: sr_bank */
+bool ppc_sr_banks(CPUPPCState *env);
 #endif
 
 #endif /* HELPER_REGS_H */

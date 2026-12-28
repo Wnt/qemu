@@ -1373,6 +1373,22 @@ struct CPUArchState {
     uint32_t tlbie_pages_nb; /* > TLBIE_PAGES_MAX: too many, flush all */
     target_ulong tlbie_pages[TLBIE_PAGES_MAX];
 #endif
+#define TLB_NEED_SR_SWITCH     0x8 /* 32-bit hash: segment registers changed */
+#define TLB_NEED_PAGE_FLUSH    0x10 /* 32-bit hash: tlbie_ea[] is waiting */
+    /*
+     * 32-bit hash MMU translation banks (check_tlb_flush): the segment
+     * registers that the active and the saved translations were made with.
+     */
+    struct {
+        uint32_t sr[TLB_NB_BANKS + 1][16]; /* the last one is the active one */
+        uint32_t used[TLB_NB_BANKS];       /* 0: never */
+        uint32_t clock;
+        bool active_known;
+        /* A translation was made between mtsr and the synchronizing event. */
+        bool tainted;
+        unsigned tlbie_n;
+        uint32_t tlbie_ea[8];
+    } sr_bank;
 #endif
 
     /* Other registers */

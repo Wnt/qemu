@@ -128,16 +128,17 @@ static void tlb_window_reset(CPUTLBDesc *desc, int64_t ns,
 
 static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
 {
-    CPUJumpCache *jc = cpu->tb_jmp_cache;
-    int i, i0;
+    int i0 = tb_jmp_cache_hash_page(page_addr);
 
-    if (unlikely(!jc)) {
-        return;
-    }
+    for (int b = -1; b < TLB_NB_BANKS; b++) {
+        CPUJumpCache *jc = b < 0 ? cpu->tb_jmp_cache : cpu->tb_jmp_bank[b];
 
-    i0 = tb_jmp_cache_hash_page(page_addr);
-    for (i = 0; i < TB_JMP_PAGE_SIZE; i++) {
-        qatomic_set(&jc->array[i0 + i].tb, NULL);
+        if (!jc) {
+            continue;
+        }
+        for (int i = 0; i < TB_JMP_PAGE_SIZE; i++) {
+            qatomic_set(&jc->array[i0 + i].tb, NULL);
+        }
     }
 }
 
@@ -491,6 +492,59 @@ void tlb_flush_private_by_mmuidx(CPUState *cpu, MMUIdxMap idxmap)
     qemu_spin_unlock(&c->lock);
 }
 
+void tlb_bank_swap(CPUState *cpu, int bank)
+{
+    CPUTLBCommon *c = &cpu->neg.tlb.c;
+    CPUJumpCache *jc;
+
+    assert_cpu_is_self(cpu);
+    if (unlikely(!cpu->tb_jmp_bank[0])) {
+        for (int b = 0; b < TLB_NB_BANKS; b++) {
+            cpu->tb_jmp_bank[b] = g_new0(CPUJumpCache, 1);
+        }
+    }
+
+    qemu_spin_lock(&c->lock);
+    for (int i = 0; i < TLB_BANK_WIDTH; i++) {
+        int j = TLB_BANK_IDX(bank) + i;
+        MMUIdxMap differ = ((c->dirty >> i) ^ (c->dirty >> j)) & 1;
+        MMUIdxMap differ_p = ((c->dirty_private >> i) ^
+                              (c->dirty_private >> j)) & 1;
+        CPUTLBDesc d = cpu->neg.tlb.d[i];
+        CPUTLBDescFast f = *cpu_tlb_fast(cpu, i);
+
+        cpu->neg.tlb.d[i] = cpu->neg.tlb.d[j];
+        cpu->neg.tlb.d[j] = d;
+        *cpu_tlb_fast(cpu, i) = *cpu_tlb_fast(cpu, j);
+        *cpu_tlb_fast(cpu, j) = f;
+        c->dirty ^= (differ << i) | (differ << j);
+        c->dirty_private ^= (differ_p << i) | (differ_p << j);
+    }
+    qemu_spin_unlock(&c->lock);
+
+    jc = cpu->tb_jmp_cache;
+    cpu->tb_jmp_cache = cpu->tb_jmp_bank[bank];
+    cpu->tb_jmp_bank[bank] = jc;
+}
+
+void tlb_bank_flush_active(CPUState *cpu)
+{
+    CPUTLBCommon *c = &cpu->neg.tlb.c;
+    int64_t now = get_clock_realtime();
+    MMUIdxMap work;
+
+    assert_cpu_is_self(cpu);
+    qemu_spin_lock(&c->lock);
+    work = c->dirty & ((1 << TLB_BANK_WIDTH) - 1);
+    c->dirty &= ~work;
+    c->dirty_private &= ~work;
+    for (; work != 0; work &= work - 1) {
+        tlb_flush_one_mmuidx_locked(cpu, ctz32(work), now);
+    }
+    qemu_spin_unlock(&c->lock);
+    tcg_flush_one_jmp_cache(cpu->tb_jmp_cache);
+}
+
 void tlb_flush(CPUState *cpu)
 {
     tlb_flush_by_mmuidx(cpu, ALL_MMUIDX_BITS);
@@ -619,6 +673,37 @@ static void tlb_flush_page_by_mmuidx_async_0(CPUState *cpu,
     } else {
         tb_jmp_cache_clear_page(cpu, addr - TARGET_PAGE_SIZE);
         tb_jmp_cache_clear_page(cpu, addr);
+    }
+}
+
+void tlb_flush_page_all_segments(CPUState *cpu, vaddr ea)
+{
+    MMUIdxMap work;
+
+    assert_cpu_is_self(cpu);
+    ea &= TARGET_PAGE_MASK & 0x0fffffff;
+
+    qemu_spin_lock(&cpu->neg.tlb.c.lock);
+    for (work = cpu->neg.tlb.c.dirty; work != 0; work &= work - 1) {
+        for (vaddr seg = 0; seg < 16; seg++) {
+            tlb_flush_page_locked(cpu, ctz32(work), seg << 28 | ea);
+        }
+    }
+    qemu_spin_unlock(&cpu->neg.tlb.c.lock);
+
+    /* A TB may begin on the page before; the slot depends on the segment. */
+    for (vaddr seg = 0; seg < 16; seg++) {
+        vaddr page = seg << 28 | ea;
+
+        if (seg == 0 ||
+            tb_jmp_cache_hash_page(page) != tb_jmp_cache_hash_page(ea)) {
+            tb_jmp_cache_clear_page(cpu, page);
+        }
+        page = (uint32_t)(page - TARGET_PAGE_SIZE);
+        if (seg == 0 || tb_jmp_cache_hash_page(page) !=
+            tb_jmp_cache_hash_page((uint32_t)(ea - TARGET_PAGE_SIZE))) {
+            tb_jmp_cache_clear_page(cpu, page);
+        }
     }
 }
 
@@ -1023,6 +1108,11 @@ void tlb_reset_dirty(CPUState *cpu, uintptr_t start, uintptr_t length)
         unsigned int n = tlb_n_entries(fast);
         unsigned int i;
 
+        /* Nothing was added since the last flush: there is nothing to walk. */
+        if (!((cpu->neg.tlb.c.dirty >> mmu_idx) & 1)) {
+            continue;
+        }
+
         for (i = 0; i < n; i++) {
             tlb_reset_dirty_range_locked(&desc->fulltlb[i], &fast->table[i],
                                          start, length);
@@ -1050,16 +1140,21 @@ static inline void tlb_set_dirty1_locked(CPUTLBEntry *tlb_entry,
 static void tlb_set_dirty(CPUState *cpu, vaddr addr)
 {
     int mmu_idx;
+    /*
+     * In a saved bank the same virtual page may be another physical page, one
+     * that is still clean.
+     */
+    int n = cpu->tb_jmp_bank[0] ? TLB_BANK_IDX(0) : NB_MMU_MODES;
 
     assert_cpu_is_self_or_stopped(cpu);
 
     addr &= TARGET_PAGE_MASK;
     qemu_spin_lock(&cpu->neg.tlb.c.lock);
-    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+    for (mmu_idx = 0; mmu_idx < n; mmu_idx++) {
         tlb_set_dirty1_locked(tlb_entry(cpu, mmu_idx, addr), addr);
     }
 
-    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+    for (mmu_idx = 0; mmu_idx < n; mmu_idx++) {
         int k;
         for (k = 0; k < CPU_VTLB_SIZE; k++) {
             tlb_set_dirty1_locked(&cpu->neg.tlb.d[mmu_idx].vtable[k], addr);

@@ -410,12 +410,93 @@ void store_40x_sler(CPUPPCState *env, uint32_t val)
     env->spr[SPR_405_SLER] = val;
 }
 
+bool ppc_sr_banks(CPUPPCState *env)
+{
+    /*
+     * G3 and G4, one CPU. The 601 and 604 systems count on a flush right at
+     * the mtsr, and with more CPUs a tlbie has to reach the others.
+     */
+    return env->mmu_model == POWERPC_MMU_32B &&
+           (env->excp_model == POWERPC_EXCP_7xx ||
+            env->excp_model == POWERPC_EXCP_74xx) &&
+           !CPU_NEXT(first_cpu);
+}
+
+/*
+ * The segment registers name another address space. The 32-bit hash MMU has no
+ * address space number, but the registers themselves are one: keep the old
+ * translations in a bank under the old values, and bring back the bank that
+ * was made with the new values, if there is one. Mac OS X changes them on every
+ * entry to and exit from the kernel.
+ */
+static void sr_bank_switch(CPUPPCState *env)
+{
+    CPUState *cs = env_cpu(env);
+    uint32_t *active = env->sr_bank.sr[TLB_NB_BANKS];
+    uint32_t now[16];
+    int b, pick = 0;
+
+    for (b = 0; b < 16; b++) {
+        now[b] = env->sr[b];
+    }
+    if (!env->sr_bank.active_known || env->sr_bank.tainted) {
+        /* Nobody can say what these were made with. */
+        tlb_bank_flush_active(cs);
+        env->sr_bank.tainted = false;
+    } else if (!memcmp(active, now, sizeof(now))) {
+        return;
+    }
+    for (b = 0; b < TLB_NB_BANKS; b++) {
+        if (env->sr_bank.used[b] &&
+            !memcmp(env->sr_bank.sr[b], now, sizeof(now))) {
+            pick = b;
+            break;
+        }
+        if (env->sr_bank.used[b] < env->sr_bank.used[pick]) {
+            pick = b;
+        }
+    }
+    tlb_bank_swap(cs, pick);
+    if (b == TLB_NB_BANKS) {
+        /* The oldest one makes room. */
+        tlb_bank_flush_active(cs);
+    }
+    if (env->sr_bank.active_known) {
+        memcpy(env->sr_bank.sr[pick], active, sizeof(now));
+        env->sr_bank.used[pick] = ++env->sr_bank.clock;
+    } else {
+        env->sr_bank.used[pick] = 0;
+    }
+    memcpy(active, now, sizeof(now));
+    env->sr_bank.active_known = true;
+}
+
 void check_tlb_flush(CPUPPCState *env, bool global)
 {
     CPUState *cs = env_cpu(env);
     uint32_t need = env->tlb_need_flush;
     uint32_t keep = need & TLB_NEED_GLOBAL_FLUSH ?
                     need & (TLB_NEED_GLOBAL_FLUSH | TLB_NEED_PAGES_FLUSH) : 0;
+
+    if (ppc_sr_banks(env)) {
+        /*
+         * TLB_NEED_GLOBAL_FLUSH is not looked at: every tlbie sets it, for the
+         * other CPUs, and there are none.
+         */
+        env->tlb_need_flush = 0;
+        if (need & TLB_NEED_LOCAL_FLUSH) {
+            tlb_flush(cs); /* all banks */
+        } else if (need & TLB_NEED_PAGE_FLUSH) {
+            for (unsigned i = 0; i < env->sr_bank.tlbie_n; i++) {
+                tlb_flush_page_all_segments(cs, env->sr_bank.tlbie_ea[i]);
+            }
+        }
+        env->sr_bank.tlbie_n = 0;
+        if (need & TLB_NEED_SR_SWITCH) {
+            sr_bank_switch(env);
+        }
+        return;
+    }
 
 #if defined(TARGET_PPC64)
     /* tlbie on the 970: only the translations of the pages it names */

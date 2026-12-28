@@ -1169,4 +1169,7 @@ void tcg_exec_unrealizefn(CPUState *cpu)
 
     tlb_destroy(cpu);
     g_free_rcu(cpu->tb_jmp_cache, rcu);
+    for (int b = 0; b < TLB_NB_BANKS && cpu->tb_jmp_bank[b]; b++) {
+        g_free_rcu(cpu->tb_jmp_bank[b], rcu);
+    }
 }

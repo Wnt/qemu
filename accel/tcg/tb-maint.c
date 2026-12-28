@@ -910,6 +910,12 @@ static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
             if (qatomic_read(&jc->array[h].tb) == tb) {
                 qatomic_set(&jc->array[h].tb, NULL);
             }
+            for (int b = 0; b < TLB_NB_BANKS && cpu->tb_jmp_bank[b]; b++) {
+                jc = cpu->tb_jmp_bank[b];
+                if (qatomic_read(&jc->array[h].tb) == tb) {
+                    qatomic_set(&jc->array[h].tb, NULL);
+                }
+            }
         }
     }
 }

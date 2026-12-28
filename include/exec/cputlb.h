@@ -149,6 +149,22 @@ void tlb_flush_all_cpus_synced(CPUState *src_cpu);
 void tlb_flush_page_by_mmuidx(CPUState *cpu, vaddr addr,
                               MMUIdxMap idxmap);
 
+/*
+ * Translation banks: a target whose MMU has no address space number may keep
+ * the translations of other address spaces instead of flushing them on every
+ * switch. A bank is the pair of mmu_idx 0 and 1 plus a jump cache. Saved banks
+ * live in mmu_idx slots the target does not use for accesses, so every
+ * operation that walks all mmu_idx reaches them too.
+ */
+#define TLB_BANK_WIDTH 2
+#define TLB_BANK_IDX(b) (NB_MMU_MODES - (TLB_NB_BANKS - (b)) * TLB_BANK_WIDTH)
+/* Exchange the active translations with those of saved bank @bank. */
+void tlb_bank_swap(CPUState *cpu, int bank);
+/* Drop the active translations of mmu_idx 0 and 1, and the jump cache. */
+void tlb_bank_flush_active(CPUState *cpu);
+/* Drop one page, given by its low 28 address bits, in all segments and banks. */
+void tlb_flush_page_all_segments(CPUState *cpu, vaddr ea);
+
 /**
  * tlb_flush_page_by_mmuidx_all_cpus_synced:
  * @cpu: Originating CPU of the flush

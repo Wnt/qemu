@@ -18,6 +18,9 @@
  */
 
 #include "qemu/osdep.h"
+#ifdef __SSE4_1__
+#include <smmintrin.h>
+#endif
 #include "cpu.h"
 #include "internal.h"
 #include "qemu/host-utils.h"
@@ -1238,6 +1241,17 @@ void HELPER(VMODUQ)(ppc_avr_t *t, ppc_avr_t *a, ppc_avr_t *b)
 
 void HELPER(VPERM)(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b, ppc_avr_t *c)
 {
+#if defined(__SSE4_1__) && !HOST_BIG_ENDIAN
+    /* VsrB(i) is u8[15 - i]: invert the 4-bit index, then two byte shuffles. */
+    __m128i sel = _mm_loadu_si128((const __m128i *)c);
+    __m128i idx = _mm_andnot_si128(sel, _mm_set1_epi8(0x0f));
+    __m128i va = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)a), idx);
+    __m128i vb = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)b), idx);
+    /* selector bit 0x10 picks b; blendv looks at bit 7 of every byte */
+    _mm_storeu_si128((__m128i *)r,
+                     _mm_blendv_epi8(va, vb, _mm_slli_epi16(sel, 3)));
+    return;
+#endif
     ppc_avr_t result;
     int i;
 
@@ -1668,52 +1682,52 @@ void ppc_vfparith_ref(void *opaque, uint32_t desc, VFParithBuf *buf)
 
     switch (desc & VFPARITH_OP_MASK) {
     case VFPARITH_ADD:
-        helper_vaddfp(env, r, a, b);
+        HELPER(vaddfp)(env, r, a, b);
         break;
     case VFPARITH_SUB:
-        helper_vsubfp(env, r, a, b);
+        HELPER(vsubfp)(env, r, a, b);
         break;
     case VFPARITH_MADD:
-        helper_vmaddfp(env, r, a, b, c);
+        HELPER(vmaddfp)(env, r, a, b, c);
         break;
     case VFPARITH_NMSUB:
-        helper_vnmsubfp(env, r, a, b, c);
+        HELPER(vnmsubfp)(env, r, a, b, c);
         break;
     case VFPARITH_RE:
-        helper_vrefp(env, r, b);
+        HELPER(vrefp)(env, r, b);
         break;
     case VFPARITH_RSQRT:
-        helper_vrsqrtefp(env, r, b);
+        HELPER(vrsqrtefp)(env, r, b);
         break;
     case VFPARITH_MAX:
-        helper_vmaxfp(env, r, a, b);
+        HELPER(vmaxfp)(env, r, a, b);
         break;
     case VFPARITH_MIN:
-        helper_vminfp(env, r, a, b);
+        HELPER(vminfp)(env, r, a, b);
         break;
     case VFPARITH_RIN:
-        helper_vrfin(env, r, b);
+        HELPER(vrfin)(env, r, b);
         break;
     case VFPARITH_RIZ:
-        helper_vrfiz(env, r, b);
+        HELPER(vrfiz)(env, r, b);
         break;
     case VFPARITH_RIP:
-        helper_vrfip(env, r, b);
+        HELPER(vrfip)(env, r, b);
         break;
     case VFPARITH_RIM:
-        helper_vrfim(env, r, b);
+        HELPER(vrfim)(env, r, b);
         break;
     case VFPARITH_CMPEQ:
-        helper_vcmpeqfp(env, r, a, b);
+        HELPER(vcmpeqfp)(env, r, a, b);
         break;
     case VFPARITH_CMPGE:
-        helper_vcmpgefp(env, r, a, b);
+        HELPER(vcmpgefp)(env, r, a, b);
         break;
     case VFPARITH_CMPGT:
-        helper_vcmpgtfp(env, r, a, b);
+        HELPER(vcmpgtfp)(env, r, a, b);
         break;
     case VFPARITH_CMPB:
-        helper_vcmpbfp(env, r, a, b);
+        HELPER(vcmpbfp)(env, r, a, b);
         break;
     default:
         g_assert_not_reached();

@@ -300,6 +300,9 @@ static int cpu_post_load(void *opaque, int version_id)
 
     post_load_update_msr(env);
 
+    /* The translations are flushed; the names of the banks go with them. */
+    memset(&env->sr_bank, 0, sizeof(env->sr_bank));
+
     if (tcg_enabled()) {
         /* Re-set breaks based on regs */
 #if defined(TARGET_PPC64)

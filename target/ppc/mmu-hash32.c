@@ -424,6 +424,9 @@ bool ppc_hash32_xlate(PowerPCCPU *cpu, vaddr eaddr, MMUAccessType access_type,
 
     /* 3. Look up the Segment Register */
     sr = env->sr[eaddr >> 28];
+    if (env->tlb_need_flush & TLB_NEED_SR_SWITCH) {
+        env->sr_bank.tainted = true;
+    }
 
     /* 4. Handle direct store segments */
     if (sr & SR32_T) {

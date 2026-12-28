@@ -40,4 +40,6 @@ typedef struct CPUJumpCache {
     } array[TB_JMP_CACHE_SIZE];
 } CPUJumpCache;
 
+void tcg_flush_one_jmp_cache(CPUJumpCache *jc);
+
 #endif /* ACCEL_TCG_TB_JMP_CACHE_H */

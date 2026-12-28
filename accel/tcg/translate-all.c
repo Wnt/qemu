@@ -621,6 +621,21 @@ void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr)
 #endif /* CONFIG_USER_ONLY */
 
 /*
+ * Retire every entry at once.  Walk the array only when the counter
+ * wraps, so that entries from an earlier lap cannot match again.
+ */
+void tcg_flush_one_jmp_cache(CPUJumpCache *jc)
+{
+    if (unlikely(qatomic_inc_fetch(&jc->gen) == 0)) {
+        for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
+            qatomic_set(&jc->array[i].tb, NULL);
+            jc->array[i].gen = 0;
+        }
+        qatomic_set(&jc->gen, 1);
+    }
+}
+
+/*
  * Called by generic code at e.g. cpu reset after cpu creation,
  * therefore we must be prepared to allocate the jump cache.
  */
@@ -633,16 +648,9 @@ void tcg_flush_jmp_cache(CPUState *cpu)
         return;
     }
 
-    /*
-     * Retire every entry at once.  Walk the array only when the counter
-     * wraps, so that entries from an earlier lap cannot match again.
-     */
-    if (unlikely(qatomic_inc_fetch(&jc->gen) == 0)) {
-        for (int i = 0; i < TB_JMP_CACHE_SIZE; i++) {
-            qatomic_set(&jc->array[i].tb, NULL);
-            jc->array[i].gen = 0;
-        }
-        qatomic_set(&jc->gen, 1);
+    tcg_flush_one_jmp_cache(jc);
+    for (int b = 0; b < TLB_NB_BANKS && cpu->tb_jmp_bank[b]; b++) {
+        tcg_flush_one_jmp_cache(cpu->tb_jmp_bank[b]);
     }
 }
 

@@ -549,6 +549,12 @@ struct CPUState {
     MemoryRegion *memory;
 
     struct CPUJumpCache *tb_jmp_cache;
+    /*
+     * Jump caches of the saved translation banks, see tlb_bank_swap().
+     * tb_jmp_cache is the active one; a saved one follows its bank.
+     */
+#define TLB_NB_BANKS 7
+    struct CPUJumpCache *tb_jmp_bank[TLB_NB_BANKS];
 
     GArray *gdb_regs;
     int gdb_num_regs;

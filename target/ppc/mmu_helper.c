@@ -320,7 +320,8 @@ void ppc_tlb_invalidate_all(CPUPPCState *env)
         booke206_flush_tlb(env, -1, 0);
         break;
     case POWERPC_MMU_32B:
-        env->tlb_need_flush = 0;
+        env->tlb_need_flush &= TLB_NEED_SR_SWITCH;
+        env->sr_bank.tlbie_n = 0;
         tlb_flush(env_cpu(env));
         break;
     default:
@@ -396,8 +397,17 @@ void ppc_tlb_invalidate_one(CPUPPCState *env, target_ulong addr)
          * the geometry of their TLBs and some OSes take that into
          * account, we just mark the TLB to be flushed later (context
          * synchronizing event or sync instruction on 32-bit).
+         *
+         * A few pages are flushed one by one, in every segment. A longer run
+         * of tlbie is an OS walking the congruence classes to empty the TLB.
          */
-        env->tlb_need_flush |= TLB_NEED_LOCAL_FLUSH;
+        if (ppc_sr_banks(env) &&
+            env->sr_bank.tlbie_n < ARRAY_SIZE(env->sr_bank.tlbie_ea)) {
+            env->sr_bank.tlbie_ea[env->sr_bank.tlbie_n++] = addr;
+            env->tlb_need_flush |= TLB_NEED_PAGE_FLUSH;
+        } else {
+            env->tlb_need_flush |= TLB_NEED_LOCAL_FLUSH;
+        }
         break;
     default:
         /* Should never reach here with other MMU models */
@@ -477,7 +487,11 @@ void HELPER(store_sr)(CPUPPCState *env, target_ulong srnum, target_ulong value)
             }
         }
 #else
-        tlb_flush(env_cpu(env));
+        if (ppc_sr_banks(env)) {
+            env->tlb_need_flush |= TLB_NEED_SR_SWITCH;
+        } else {
+            tlb_flush(env_cpu(env));
+        }
 #endif
     }
 }
