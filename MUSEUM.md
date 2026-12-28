@@ -24,6 +24,9 @@ The museum commits do these things:
   code that is kept when the guest changes address space.
 - **Devices**: a Matrox MGA G200 for AIX 4.3 (`-vga mga`), and the Screamer
   sound chip on `mac99`.
+- **HP Color LaserJet MFP M477** (`-M hp-neptune`): the printer's own SoC, with
+  panel, scanner, fax modem and print pipeline. It needs a firmware that this
+  tree does not have.
 - **Hooks in TCG** for a board that models its bus and caches cycle by cycle.
   They do nothing unless a machine asks for them.
 
@@ -35,6 +38,11 @@ The museum commits do these things:
 - From the G5 branch: the ATI R350 card, CD audio, the changes to USB OHCI,
   9pfs, audio, the user interface, networking and the parts for macOS and
   Windows hosts. LEMU or QEMU has its own version of most of them.
+
+- From the printer: its firmware, the delta-row codec
+  (`hw/misc/hp-neptune-delta-codec.c.inc`), the list of busy-wait loops and the
+  tests that replay the firmware's drivers. A build that has the codec puts it
+  in that place.
 
 ## Building
 
