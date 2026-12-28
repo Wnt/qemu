@@ -729,6 +729,12 @@ void qemu_flush_or_purge_queued_packets(NetClientState *nc, bool purge)
     } else if (purge) {
         /* Unable to empty the queue, purge remaining packets */
         qemu_net_queue_purge(nc->incoming_queue, nc->peer);
+        /*
+         * The flush above disabled a receiver that had no room.  Nothing waits
+         * for it any more, and a loadvm may now give it a state with room, in
+         * which the guest has no reason to announce buffers.
+         */
+        nc->receive_disabled = 0;
     }
 }
 
