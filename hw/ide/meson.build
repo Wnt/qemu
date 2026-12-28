@@ -20,3 +20,4 @@ system_ss.add(when: 'CONFIG_IDE_82468GX',
 system_ss.add(when: 'CONFIG_IDE_SII3112', if_true: files('sii3112.c'))
 system_ss.add(when: 'CONFIG_IDE_VIA', if_true: files('via.c'))
 system_ss.add(when: 'CONFIG_PC87560', if_true: files('pc87560-ide.c'))
+system_ss.add(when: 'CONFIG_IDE_K2_SATA', if_true: files('k2-sata.c'))

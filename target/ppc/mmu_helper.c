@@ -295,6 +295,7 @@ void ppc_tlb_invalidate_all(CPUPPCState *env)
 #if defined(TARGET_PPC64)
     if (mmu_is_64bit(env->mmu_model)) {
         env->tlb_need_flush = 0;
+        env->tlbie_pages_nb = 0;
         tlb_flush(env_cpu(env));
     } else
 #endif /* defined(TARGET_PPC64) */
@@ -343,7 +344,16 @@ void ppc_tlb_invalidate_one(CPUPPCState *env, target_ulong addr)
 #if !defined(FLUSH_ALL_TLBS)
     addr &= TARGET_PAGE_MASK;
 #if defined(TARGET_PPC64)
-    if (mmu_is_64bit(env->mmu_model)) {
+    if (env->mmu_model == POWERPC_MMU_64B) {
+        /* Before ISA 2.06 RB holds the low 48 bits of the virtual address */
+        if (env->tlbie_pages_nb < TLBIE_PAGES_MAX) {
+            env->tlbie_pages[env->tlbie_pages_nb] = addr;
+        }
+        if (env->tlbie_pages_nb <= TLBIE_PAGES_MAX) {
+            env->tlbie_pages_nb++;
+        }
+        env->tlb_need_flush |= TLB_NEED_PAGES_FLUSH;
+    } else if (mmu_is_64bit(env->mmu_model)) {
         /* tlbie invalidate TLBs for all segments */
         /*
          * XXX: given the fact that there are too many segments to invalidate,
@@ -406,7 +416,19 @@ target_ulong HELPER(load_sr)(CPUPPCState *env, target_ulong sr_num)
 {
 #if defined(TARGET_PPC64)
     if (mmu_is_64bit(env->mmu_model)) {
-        /* XXX */
+        PowerPCCPU *cpu = env_archcpu(env);
+        uint64_t esid = ((uint64_t)(sr_num & 0xf) << 28) | SLB_ESID_V;
+        int n;
+
+        /* The SLB entry for that segment, in the format helper_store_sr takes */
+        for (n = 0; n < cpu->hash64_opts->slb_size; n++) {
+            ppc_slb_t *slb = &env->slb[n];
+
+            if (slb->esid == esid) {
+                return ((slb->vsid >> SLB_VSID_SHIFT) & 0xfffffff) |
+                       (((slb->vsid >> 8) & 0xf) << 27);
+            }
+        }
         return 0;
     }
 #endif
@@ -431,6 +453,10 @@ void HELPER(store_sr)(CPUPPCState *env, target_ulong srnum, target_ulong value)
         /* flags = flags */
         vsid |= ((value >> 27) & 0xf) << 8;
 
+        /* The TLB is not tagged by VSID, drop translations of the old one */
+        if (env->slb[srnum].esid != esid || env->slb[srnum].vsid != vsid) {
+            env->tlb_need_flush |= TLB_NEED_LOCAL_FLUSH;
+        }
         ppc_store_slb(cpu, srnum, esid, vsid);
     } else
 #endif

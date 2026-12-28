@@ -116,6 +116,9 @@ static void tcg_register_jit_int(const void *buf, size_t size,
 
 /* Forward declarations for functions declared and used in tcg-target.c.inc. */
 static void tcg_out_tb_start(TCGContext *s);
+#ifdef TCG_TARGET_NEED_OOL
+static int tcg_out_ool_finalize(TCGContext *s);
+#endif
 static void tcg_out_ld(TCGContext *s, TCGType type, TCGReg ret, TCGReg arg1,
                        intptr_t arg2);
 static bool tcg_out_mov(TCGContext *s, TCGType type, TCGReg ret, TCGReg arg);
@@ -412,6 +415,13 @@ static uintptr_t G_GNUC_UNUSED get_jmp_target_addr(TCGContext *s, int which)
      * of any pc-relative addressing mode.
      */
     return (uintptr_t)tcg_splitwx_to_rx(&s->gen_tb->jmp_target_addr[which]);
+}
+
+/* The vector registers the allocator may use */
+int tcg_vector_regs(void)
+{
+    return ctpop64(tcg_target_available_regs[TCG_TYPE_V128] &
+                   ~tcg_ctx->reserved_regs);
 }
 
 static int __attribute__((unused))
@@ -839,6 +849,7 @@ static int tcg_out_pool_finalize(TCGContext *s)
 #define C_O0_I2(I1, I2)                 C_PFX2(c_o0_i2_, I1, I2),
 #define C_O0_I3(I1, I2, I3)             C_PFX3(c_o0_i3_, I1, I2, I3),
 #define C_O0_I4(I1, I2, I3, I4)         C_PFX4(c_o0_i4_, I1, I2, I3, I4),
+#define C_O0_I5(I1, I2, I3, I4, I5)     C_PFX5(c_o0_i5_, I1, I2, I3, I4, I5),
 
 #define C_O1_I1(O1, I1)                 C_PFX2(c_o1_i1_, O1, I1),
 #define C_O1_I2(O1, I1, I2)             C_PFX3(c_o1_i2_, O1, I1, I2),
@@ -867,6 +878,7 @@ static TCGConstraintSetIndex tcg_target_op_def(TCGOpcode, TCGType, unsigned);
 #undef C_O0_I2
 #undef C_O0_I3
 #undef C_O0_I4
+#undef C_O0_I5
 #undef C_O1_I1
 #undef C_O1_I2
 #undef C_O1_I3
@@ -891,6 +903,7 @@ typedef struct TCGConstraintSet {
 #define C_O0_I2(I1, I2)                 { 0, 2, { #I1, #I2 } },
 #define C_O0_I3(I1, I2, I3)             { 0, 3, { #I1, #I2, #I3 } },
 #define C_O0_I4(I1, I2, I3, I4)         { 0, 4, { #I1, #I2, #I3, #I4 } },
+#define C_O0_I5(I1, I2, I3, I4, I5)     { 0, 5, { #I1, #I2, #I3, #I4, #I5 } },
 
 #define C_O1_I1(O1, I1)                 { 1, 1, { #O1, #I1 } },
 #define C_O1_I2(O1, I1, I2)             { 1, 2, { #O1, #I1, #I2 } },
@@ -915,6 +928,7 @@ static const TCGConstraintSet constraint_sets[] = {
 #undef C_O0_I2
 #undef C_O0_I3
 #undef C_O0_I4
+#undef C_O0_I5
 #undef C_O1_I1
 #undef C_O1_I2
 #undef C_O1_I3
@@ -934,6 +948,7 @@ static const TCGConstraintSet constraint_sets[] = {
 #define C_O0_I2(I1, I2)                 C_PFX2(c_o0_i2_, I1, I2)
 #define C_O0_I3(I1, I2, I3)             C_PFX3(c_o0_i3_, I1, I2, I3)
 #define C_O0_I4(I1, I2, I3, I4)         C_PFX4(c_o0_i4_, I1, I2, I3, I4)
+#define C_O0_I5(I1, I2, I3, I4, I5)     C_PFX5(c_o0_i5_, I1, I2, I3, I4, I5)
 
 #define C_O1_I1(O1, I1)                 C_PFX2(c_o1_i1_, O1, I1)
 #define C_O1_I2(O1, I1, I2)             C_PFX3(c_o1_i2_, O1, I1, I2)
@@ -1100,6 +1115,10 @@ typedef struct TCGOutOpLea {
     void (*out)(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1,
                 TCGReg a2, unsigned sh, tcg_target_long imm);
 } TCGOutOpLea;
+
+static TCGReg tcg_reg_alloc(TCGContext *s, TCGRegSet required_regs,
+                            TCGRegSet allocated_regs,
+                            TCGRegSet preferred_regs, bool rev);
 
 #include "tcg-target.c.inc"
 
@@ -2480,6 +2499,35 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
         return has_type && TCG_TARGET_HAS_bitsel_vec;
     case INDEX_op_cmpsel_vec:
         return has_type && TCG_TARGET_HAS_cmpsel_vec;
+    case INDEX_op_fparith_vec:
+        return type == TCG_TYPE_V64 && has_type && TCG_TARGET_HAS_fparith_vec;
+    case INDEX_op_vfparith_vec:
+        return type == TCG_TYPE_V128 && has_type &&
+               TCG_TARGET_HAS_vfparith_vec;
+    case INDEX_op_perm2_vec:
+        return type == TCG_TYPE_V128 && has_type && TCG_TARGET_HAS_perm2_vec;
+    case INDEX_op_dot2s_vec:
+    case INDEX_op_dot2u_vec:
+        return has_type && TCG_TARGET_HAS_dot2_vec;
+    case INDEX_op_mulhrs_vec:
+        return has_type && TCG_TARGET_HAS_mulhrs_vec;
+    case INDEX_op_zipl_vec:
+    case INDEX_op_ziph_vec:
+        return has_type && TCG_TARGET_HAS_zip_vec;
+    case INDEX_op_extract2_vec:
+        return type == TCG_TYPE_V128 && has_type &&
+               TCG_TARGET_HAS_extract2_vec;
+    case INDEX_op_qemu_ld_vec:
+    case INDEX_op_qemu_st_vec:
+        return type == TCG_TYPE_V128 && has_type &&
+               TCG_TARGET_HAS_qemu_ldst_vec;
+    case INDEX_op_f32to64_vec:
+    case INDEX_op_f64to32_vec:
+        return type == TCG_TYPE_V64 && has_type && TCG_TARGET_HAS_fcvt_vec;
+    case INDEX_op_qemu_ld_anc_vec:
+    case INDEX_op_qemu_st_anc_vec:
+        return type == TCG_TYPE_V64 && has_type &&
+               TCG_TARGET_HAS_qemu_anc_vec;
 
     default:
         if (op < INDEX_op_last_generic) {
@@ -2946,6 +2994,8 @@ void tcg_dump_ops(TCGContext *s, FILE *f, bool have_prefs)
             case INDEX_op_qemu_st:
             case INDEX_op_qemu_ld2:
             case INDEX_op_qemu_st2:
+            case INDEX_op_qemu_ld_vec:
+            case INDEX_op_qemu_st_vec:
                 {
                     const char *s_al, *s_tlb, *s_op, *s_at;
                     MemOpIdx oi = op->args[k++];
@@ -6924,6 +6974,12 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
     if (i < 0) {
         return i;
     }
+#ifdef TCG_TARGET_NEED_OOL
+    i = tcg_out_ool_finalize(s);
+    if (i < 0) {
+        return i;
+    }
+#endif
     i = tcg_out_pool_finalize(s);
     if (i < 0) {
         return i;

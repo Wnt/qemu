@@ -880,6 +880,7 @@ enum {
     HFLAGS_PMC_OTHER = 18, /* PMC other than PMC5-6 is enabled */
     HFLAGS_INSN_CNT = 19, /* PMU instruction count enabled */
     HFLAGS_BHRB_ENABLE = 20, /* Summary flag for enabling BHRB */
+    HFLAGS_FP_FAST = 21, /* inline host FP: FPSCR enables, NI and RN zero */
     HFLAGS_VSX = 23, /* MSR_VSX if cpu has VSX */
     HFLAGS_VR = 25,  /* MSR_VR if cpu has VRE */
 
@@ -1316,6 +1317,21 @@ struct CPUArchState {
                            /* used to speed-up TLB assist handlers */
 
     target_ulong nip;      /* next instruction pointer */
+    /*
+     * The registers the generated code reaches most often, at small
+     * offsets from env.
+     */
+    target_ulong fpscr;     /* Floating point status and control register */
+    /* Vector status and control register, minus VSCR_SAT */
+    uint32_t vscr;
+    /* VSX registers (including FP and AVR) */
+    ppc_vsr_t vsr[64] QEMU_ALIGNED(16);
+    /* Non-zero if and only if VSCR_SAT should be set */
+    ppc_vsr_t vscr_sat QEMU_ALIGNED(16);
+    /* Constant: ones in the high doubleword, zeros in the low one */
+    ppc_vsr_t vmx_lanes QEMU_ALIGNED(16);
+    /* Constant: FPSCR bits by the status of an inline FP op, exact, relaxed */
+    uint32_t fparith_fpscr[2][32];
 
     /* when a memory exception occurs, the access type is stored here */
     int access_type;
@@ -1351,6 +1367,12 @@ struct CPUArchState {
     uint32_t tlb_need_flush; /* Delayed flush needed */
 #define TLB_NEED_LOCAL_FLUSH   0x1
 #define TLB_NEED_GLOBAL_FLUSH  0x2
+#define TLB_NEED_PAGES_FLUSH   0x4 /* the tlbie pages below */
+#if defined(TARGET_PPC64)
+#define TLBIE_PAGES_MAX        16
+    uint32_t tlbie_pages_nb; /* > TLBIE_PAGES_MAX: too many, flush all */
+    target_ulong tlbie_pages[TLBIE_PAGES_MAX];
+#endif
 #endif
 
     /* Other registers */
@@ -1359,19 +1381,12 @@ struct CPUArchState {
     /* Composite status for PMC[1-6] enabled and counting insns or cycles. */
     uint8_t pmc_ins_cnt;
     uint8_t pmc_cyc_cnt;
-    /* Vector status and control register, minus VSCR_SAT */
-    uint32_t vscr;
-    /* VSX registers (including FP and AVR) */
-    ppc_vsr_t vsr[64] QEMU_ALIGNED(16);
-    /* Non-zero if and only if VSCR_SAT should be set */
-    ppc_vsr_t vscr_sat QEMU_ALIGNED(16);
     /* SPE registers */
     uint64_t spe_acc;
     uint32_t spe_fscr;
     /* SPE and Altivec share status as they'll never be used simultaneously */
     float_status vec_status;
     float_status fp_status; /* Floating point execution context */
-    target_ulong fpscr;     /* Floating point status and control register */
     /* an enabled invalid operation or zero divide keeps the target FPR */
     bool fp_keep_target;
 
@@ -1675,6 +1690,7 @@ int ppc32_cpu_write_elf32_note(WriteCoreDumpFunction f, CPUState *cs,
                                int cpuid, DumpState *s);
 #ifndef CONFIG_USER_ONLY
 void ppc_maybe_interrupt(CPUPPCState *env);
+bool ppc_970_nap_wakeup(CPUPPCState *env);
 void ppc_cpu_do_interrupt(CPUState *cpu);
 bool ppc_cpu_exec_interrupt(CPUState *cpu, int int_req);
 void ppc_cpu_do_system_reset(CPUState *cs);

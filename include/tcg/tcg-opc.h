@@ -188,6 +188,34 @@ DEF(cmp_vec, 1, 2, 1, TCG_OPF_VECTOR)
 DEF(bitsel_vec, 1, 3, 0, TCG_OPF_VECTOR)
 DEF(cmpsel_vec, 1, 4, 1, TCG_OPF_VECTOR)
 
+/* r, status = scalar host floating point; see tcg_gen_fparith_vec() */
+DEF(fparith_vec, 2, 4, 3, TCG_OPF_VECTOR)
+/* r = 4 x single on the host; see tcg_gen_vfparith_vec() */
+DEF(vfparith_vec, 1, 3, 1, TCG_OPF_VECTOR)
+/* r = bytes of a:b selected by idx; see tcg_gen_perm2_vec() */
+DEF(perm2_vec, 1, 3, 0, TCG_OPF_VECTOR)
+/* r = sum of the products of the halves of each element of a and b */
+DEF(dot2s_vec, 1, 2, 0, TCG_OPF_VECTOR)
+DEF(dot2u_vec, 1, 2, 0, TCG_OPF_VECTOR)
+/* r = signed high half of a * b, rounded; see tcg_gen_mulhrs_vec() */
+DEF(mulhrs_vec, 1, 2, 0, TCG_OPF_VECTOR)
+/* r = interleaved low or high halves of a and b; see tcg_gen_zip_vec() */
+DEF(zipl_vec, 1, 2, 0, TCG_OPF_VECTOR)
+DEF(ziph_vec, 1, 2, 0, TCG_OPF_VECTOR)
+/* r = bytes ofs .. ofs + 15 of ah:al; see tcg_gen_extract2_vec() */
+DEF(extract2_vec, 1, 2, 1, TCG_OPF_VECTOR)
+/* MO_128 guest memory <-> V128; see tcg_gen_qemu_ld_vec_chk() */
+DEF(qemu_ld_vec, 1, 1, 1,
+    TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_VECTOR)
+DEF(qemu_st_vec, 0, 2, 1,
+    TCG_OPF_CALL_CLOBBER | TCG_OPF_SIDE_EFFECTS | TCG_OPF_VECTOR)
+/* single <-> double; see tcg_gen_f32to64_vec() */
+DEF(f32to64_vec, 1, 1, 0, TCG_OPF_VECTOR)
+DEF(f64to32_vec, 1, 1, 1, TCG_OPF_VECTOR)
+/* guest memory through an anchor; see tcg_gen_qemu_anchor() */
+DEF(qemu_ld_anc_vec, 1, 4, 2, TCG_OPF_SIDE_EFFECTS | TCG_OPF_VECTOR)
+DEF(qemu_st_anc_vec, 0, 5, 2, TCG_OPF_SIDE_EFFECTS | TCG_OPF_VECTOR)
+
 DEF(last_generic, 0, 0, 0, TCG_OPF_NOT_PRESENT)
 
 #include "tcg-target-opc.h.inc"

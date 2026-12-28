@@ -766,6 +766,171 @@ void tcg_gen_bitsel_vec(unsigned vece, TCGv_vec r, TCGv_vec a,
     }
 }
 
+FParithRef tcg_fparith_ref;
+
+void tcg_set_fparith_ref(FParithRef fn)
+{
+    tcg_fparith_ref = fn;
+}
+
+bool tcg_can_emit_fparith(void)
+{
+    return tcg_op_supported(INDEX_op_fparith_vec, TCG_TYPE_V64, 0);
+}
+
+void tcg_gen_fparith_vec(unsigned desc, TCGv_vec r, TCGv_i64 so,
+                         TCGv_vec a, TCGv_vec c, TCGv_vec b, TCGv_i64 si,
+                         int32_t tbl, uint32_t mask)
+{
+    TCGOp *op;
+
+    tcg_debug_assert(tcgv_vec_temp(r)->base_type == TCG_TYPE_V64);
+    tcg_debug_assert((desc & FPARITH_OP_MASK) <= FPARITH_RSP);
+    tcg_debug_assert(tcg_fparith_ref);
+    op = tcg_emit_op(INDEX_op_fparith_vec, 9);
+    TCGOP_TYPE(op) = TCG_TYPE_V64;
+    TCGOP_VECE(op) = MO_64;
+    op->args[0] = tcgv_vec_arg(r);
+    op->args[1] = tcgv_i64_arg(so);
+    op->args[2] = tcgv_vec_arg(a);
+    op->args[3] = tcgv_vec_arg(c);
+    op->args[4] = tcgv_vec_arg(b);
+    op->args[5] = tcgv_i64_arg(si);
+    op->args[6] = desc;
+    op->args[7] = tbl;
+    op->args[8] = mask;
+}
+
+FCvt32to64Ref tcg_fcvt_to64_ref;
+FCvt64to32Ref tcg_fcvt_to32_ref;
+
+void tcg_set_fcvt_ref(FCvt32to64Ref to64, FCvt64to32Ref to32)
+{
+    tcg_fcvt_to64_ref = to64;
+    tcg_fcvt_to32_ref = to32;
+}
+
+bool tcg_can_emit_fcvt(void)
+{
+    return tcg_op_supported(INDEX_op_f32to64_vec, TCG_TYPE_V64, 0);
+}
+
+void tcg_gen_f32to64_vec(TCGv_vec r, TCGv_i32 s)
+{
+    TCGOp *op;
+
+    tcg_debug_assert(tcgv_vec_temp(r)->base_type == TCG_TYPE_V64);
+    tcg_debug_assert(tcg_fcvt_to64_ref);
+    op = tcg_emit_op(INDEX_op_f32to64_vec, 2);
+    TCGOP_TYPE(op) = TCG_TYPE_V64;
+    TCGOP_VECE(op) = MO_64;
+    op->args[0] = tcgv_vec_arg(r);
+    op->args[1] = tcgv_i32_arg(s);
+}
+
+void tcg_gen_f64to32_vec(TCGv_i32 r, TCGv_vec d, bool sgl)
+{
+    TCGOp *op;
+
+    tcg_debug_assert(tcgv_vec_temp(d)->base_type == TCG_TYPE_V64);
+    tcg_debug_assert(tcg_fcvt_to32_ref);
+    op = tcg_emit_op(INDEX_op_f64to32_vec, 3);
+    TCGOP_TYPE(op) = TCG_TYPE_V64;
+    TCGOP_VECE(op) = MO_64;
+    op->args[0] = tcgv_i32_arg(r);
+    op->args[1] = tcgv_vec_arg(d);
+    op->args[2] = sgl;
+}
+
+bool tcg_can_emit_perm2(void)
+{
+    return TCG_TARGET_HAS_v128
+           && tcg_can_emit_vec_op(INDEX_op_perm2_vec, TCG_TYPE_V128, MO_8);
+}
+
+void tcg_gen_perm2_vec(TCGv_vec r, TCGv_vec a, TCGv_vec b, TCGv_vec idx)
+{
+    TCGArg ri = tcgv_vec_arg(r), ai = tcgv_vec_arg(a);
+    TCGArg bi = tcgv_vec_arg(b), ii = tcgv_vec_arg(idx);
+    int can = tcg_can_emit_vec_op(INDEX_op_perm2_vec, TCG_TYPE_V128, MO_8);
+
+    tcg_debug_assert(tcgv_vec_temp(r)->base_type == TCG_TYPE_V128);
+    if (can > 0) {
+        vec_gen_4(INDEX_op_perm2_vec, TCG_TYPE_V128, MO_8, ri, ai, bi, ii);
+    } else {
+        const TCGOpcode *hold_list = tcg_swap_vecop_list(NULL);
+
+        tcg_debug_assert(can < 0);
+        tcg_expand_vec_op(INDEX_op_perm2_vec, TCG_TYPE_V128, MO_8,
+                          ri, ai, bi, ii);
+        tcg_swap_vecop_list(hold_list);
+    }
+}
+
+void tcg_gen_dot2s_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGv_vec b)
+{
+    do_op3_nofail(vece, r, a, b, INDEX_op_dot2s_vec);
+}
+
+void tcg_gen_dot2u_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGv_vec b)
+{
+    do_op3_nofail(vece, r, a, b, INDEX_op_dot2u_vec);
+}
+
+void tcg_gen_mulhrs_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGv_vec b)
+{
+    do_op3_nofail(vece, r, a, b, INDEX_op_mulhrs_vec);
+}
+
+void tcg_gen_zip_vec(unsigned vece, TCGv_vec r, TCGv_vec a, TCGv_vec b,
+                     bool hi)
+{
+    do_op3_nofail(vece, r, a, b, hi ? INDEX_op_ziph_vec : INDEX_op_zipl_vec);
+}
+
+bool tcg_can_emit_extract2_vec(void)
+{
+    return tcg_op_supported(INDEX_op_extract2_vec, TCG_TYPE_V128, 0);
+}
+
+void tcg_gen_extract2_vec(TCGv_vec r, TCGv_vec al, TCGv_vec ah,
+                          unsigned ofs)
+{
+    tcg_debug_assert(ofs > 0 && ofs < 16);
+    vec_gen_4(INDEX_op_extract2_vec, TCG_TYPE_V128, MO_8, tcgv_vec_arg(r),
+              tcgv_vec_arg(al), tcgv_vec_arg(ah), ofs);
+}
+
+VFParithRef tcg_vfparith_ref;
+
+void tcg_set_vfparith_ref(VFParithRef fn)
+{
+    tcg_vfparith_ref = fn;
+}
+
+bool tcg_can_emit_vfparith(void)
+{
+    return tcg_op_supported(INDEX_op_vfparith_vec, TCG_TYPE_V128, 0);
+}
+
+void tcg_gen_vfparith_vec(unsigned desc, TCGv_vec r,
+                          TCGv_vec a, TCGv_vec b, TCGv_vec c)
+{
+    TCGOp *op;
+
+    tcg_debug_assert(tcgv_vec_temp(r)->base_type == TCG_TYPE_V128);
+    tcg_debug_assert((desc & VFPARITH_OP_MASK) <= VFPARITH_CTU_SAT);
+    tcg_debug_assert(tcg_vfparith_ref);
+    op = tcg_emit_op(INDEX_op_vfparith_vec, 5);
+    TCGOP_TYPE(op) = TCG_TYPE_V128;
+    TCGOP_VECE(op) = MO_32;
+    op->args[0] = tcgv_vec_arg(r);
+    op->args[1] = tcgv_vec_arg(a);
+    op->args[2] = tcgv_vec_arg(b);
+    op->args[3] = tcgv_vec_arg(c);
+    op->args[4] = desc;
+}
+
 void tcg_gen_cmpsel_vec(TCGCond cond, unsigned vece, TCGv_vec r,
                         TCGv_vec a, TCGv_vec b, TCGv_vec c, TCGv_vec d)
 {

@@ -30,6 +30,7 @@
 #include "qapi/error.h"
 #include "qemu/guest-random.h"
 #include "tcg/tcg-gvec-desc.h"
+#include "tcg/tcg-op-common.h"
 
 #include "helper_regs.h"
 /*****************************************************************************/
@@ -1253,6 +1254,56 @@ void HELPER(VPERM)(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b, ppc_avr_t *c)
     *r = result;
 }
 
+/* vperm as a table lookup in host byte order: table b:a, index 31 - s */
+#if defined(__aarch64__) && !HOST_BIG_ENDIAN
+#include <arm_neon.h>
+#elif defined(__x86_64__)
+#include <tmmintrin.h>
+#include "host/cpuinfo.h"
+
+static void __attribute__((target("ssse3")))
+vperm_ssse3(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b, ppc_avr_t *c)
+{
+    __m128i i = _mm_andnot_si128(_mm_loadu_si128((__m128i *)c),
+                                 _mm_set1_epi8(31));
+    __m128i m = _mm_cmpeq_epi8(_mm_and_si128(i, _mm_set1_epi8(16)),
+                               _mm_set1_epi8(16));
+    __m128i ta = _mm_shuffle_epi8(_mm_loadu_si128((__m128i *)a), i);
+    __m128i tb = _mm_shuffle_epi8(_mm_loadu_si128((__m128i *)b), i);
+
+    _mm_storeu_si128((__m128i *)r, _mm_or_si128(_mm_and_si128(m, ta),
+                                                _mm_andnot_si128(m, tb)));
+}
+#endif
+
+void HELPER(VPERMN)(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b, ppc_avr_t *c)
+{
+#if HOST_BIG_ENDIAN
+    HELPER(VPERM)(r, a, b, c);
+#elif defined(__aarch64__)
+    uint8x16x2_t t = { { vld1q_u8(b->u8), vld1q_u8(a->u8) } };
+
+    vst1q_u8(r->u8, vqtbl2q_u8(t, vbicq_u8(vdupq_n_u8(31),
+                                           vld1q_u8(c->u8))));
+#else
+    uint8_t t[32];
+    ppc_avr_t result;
+
+#if defined(__x86_64__)
+    if (cpuinfo & CPUINFO_AVX1) {
+        vperm_ssse3(r, a, b, c);
+        return;
+    }
+#endif
+    memcpy(t, b->u8, 16);
+    memcpy(t + 16, a->u8, 16);
+    for (int i = 0; i < 16; i++) {
+        result.u8[i] = t[~c->u8[i] & 31];
+    }
+    *r = result;
+#endif
+}
+
 void HELPER(VPERMR)(ppc_avr_t *r, ppc_avr_t *a, ppc_avr_t *b, ppc_avr_t *c)
 {
     ppc_avr_t result;
@@ -1605,6 +1656,67 @@ void HELPER(vlogefp)(CPUPPCState *env, ppc_avr_t *r, ppc_avr_t *b)
 
     for (i = 0; i < ARRAY_SIZE(r->f32); i++) {
         r->f32[i] = float32_log2(b->f32[i], &env->vec_status);
+    }
+}
+
+/* The helper result of a vfparith_vec op (vmx-impl.c.inc) */
+void ppc_vfparith_ref(void *opaque, uint32_t desc, VFParithBuf *buf)
+{
+    CPUPPCState *env = opaque;
+    ppc_avr_t *r = (ppc_avr_t *)buf->r, *a = (ppc_avr_t *)buf->a;
+    ppc_avr_t *b = (ppc_avr_t *)buf->b, *c = (ppc_avr_t *)buf->c;
+
+    switch (desc & VFPARITH_OP_MASK) {
+    case VFPARITH_ADD:
+        helper_vaddfp(env, r, a, b);
+        break;
+    case VFPARITH_SUB:
+        helper_vsubfp(env, r, a, b);
+        break;
+    case VFPARITH_MADD:
+        helper_vmaddfp(env, r, a, b, c);
+        break;
+    case VFPARITH_NMSUB:
+        helper_vnmsubfp(env, r, a, b, c);
+        break;
+    case VFPARITH_RE:
+        helper_vrefp(env, r, b);
+        break;
+    case VFPARITH_RSQRT:
+        helper_vrsqrtefp(env, r, b);
+        break;
+    case VFPARITH_MAX:
+        helper_vmaxfp(env, r, a, b);
+        break;
+    case VFPARITH_MIN:
+        helper_vminfp(env, r, a, b);
+        break;
+    case VFPARITH_RIN:
+        helper_vrfin(env, r, b);
+        break;
+    case VFPARITH_RIZ:
+        helper_vrfiz(env, r, b);
+        break;
+    case VFPARITH_RIP:
+        helper_vrfip(env, r, b);
+        break;
+    case VFPARITH_RIM:
+        helper_vrfim(env, r, b);
+        break;
+    case VFPARITH_CMPEQ:
+        helper_vcmpeqfp(env, r, a, b);
+        break;
+    case VFPARITH_CMPGE:
+        helper_vcmpgefp(env, r, a, b);
+        break;
+    case VFPARITH_CMPGT:
+        helper_vcmpgtfp(env, r, a, b);
+        break;
+    case VFPARITH_CMPB:
+        helper_vcmpbfp(env, r, a, b);
+        break;
+    default:
+        g_assert_not_reached();
     }
 }
 

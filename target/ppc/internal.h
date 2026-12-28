@@ -350,4 +350,11 @@ size_t ppc_get_note_size(const CPUState *cs, int class, int machine,
                          int nr_cpus);
 #endif
 
+typedef struct FParithResult FParithResult;
+FParithResult ppc_fparith_ref(void *env, uint64_t a, uint64_t c,
+                              uint64_t b, uint32_t desc, uint64_t fpscr);
+void ppc_fparith_fpscr_init(CPUPPCState *env);
+typedef struct VFParithBuf VFParithBuf;
+void ppc_vfparith_ref(void *env, uint32_t desc, VFParithBuf *buf);
+
 #endif /* PPC_INTERNAL_H */

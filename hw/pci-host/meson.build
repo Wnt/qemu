@@ -21,7 +21,7 @@ pci_ss.add(when: 'CONFIG_RAVEN_PCI', if_true: files('raven.c'))
 pci_ss.add(when: 'CONFIG_MPC105_PCI', if_true: files('mpc105.c'))
 pci_ss.add(when: 'CONFIG_GRACKLE_PCI', if_true: files('grackle.c'))
 # NewWorld PowerMac
-pci_ss.add(when: 'CONFIG_UNIN_PCI', if_true: files('uninorth.c'))
+pci_ss.add(when: 'CONFIG_UNIN_PCI', if_true: files('uninorth.c', 'u3_dart.c'))
 # PowerPC E500 boards
 pci_ss.add(when: 'CONFIG_PPCE500_PCI', if_true: files('ppce500.c'))
 # AmigaOne

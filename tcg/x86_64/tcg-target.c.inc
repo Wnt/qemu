@@ -71,9 +71,6 @@ static const int tcg_target_reg_alloc_order[] = {
     TCG_REG_XMM3,
     TCG_REG_XMM4,
     TCG_REG_XMM5,
-#ifndef _WIN64
-    /* The Win64 ABI has xmm6-xmm15 as caller-saves, and we do not save
-       any of them.  Therefore only allow xmm0-xmm5 to be allocated.  */
     TCG_REG_XMM6,
     TCG_REG_XMM7,
     TCG_REG_XMM8,
@@ -84,7 +81,6 @@ static const int tcg_target_reg_alloc_order[] = {
     TCG_REG_XMM13,
     TCG_REG_XMM14,
     TCG_REG_XMM15,
-#endif
 };
 
 #define TCG_TMP_VEC  TCG_REG_XMM5
@@ -328,6 +324,9 @@ static bool tcg_target_const_match(int64_t val, int ct,
 #define OPC_PMOVZXWD    (0x33 | P_EXT38 | P_DATA16)
 #define OPC_PMOVZXDQ    (0x35 | P_EXT38 | P_DATA16)
 #define OPC_PMULLW      (0xd5 | P_EXT | P_DATA16)
+#define OPC_PMADDWD     (0xf5 | P_EXT | P_DATA16)
+#define OPC_PMULHRSW    (0x0b | P_EXT38 | P_DATA16)
+#define OPC_PALIGNR     (0x0f | P_EXT3A | P_DATA16)
 #define OPC_PMULLD      (0x40 | P_EXT38 | P_DATA16)
 #define OPC_VPMULLQ     (0x40 | P_EXT38 | P_DATA16 | P_VEXW | P_EVEX)
 #define OPC_POR         (0xeb | P_EXT | P_DATA16)
@@ -1856,11 +1855,27 @@ static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
 {
     MemOp opc = get_memop(l->oi);
     tcg_insn_unit **label_ptr = &l->label_ptr[0];
+    TCGLabelQemuLdst v;
 
     /* resolve label address */
     tcg_patch32(label_ptr[0], s->code_ptr - label_ptr[0] - 4);
     if (label_ptr[1]) {
         tcg_patch32(label_ptr[1], s->code_ptr - label_ptr[1] - 4);
+    }
+
+    if (l->type == TCG_TYPE_V128) {
+        /* qemu_ld_vec: the I128 result through rax:rdx */
+        v = *l;
+        v.type = TCG_TYPE_I128;
+        v.datalo_reg = TCG_REG_RAX;
+        v.datahi_reg = TCG_REG_RDX;
+        tcg_out_ld_helper_args(s, &v, &ldst_helper_param);
+        tcg_out_branch(s, 1, qemu_ld_helpers[MO_128]);
+        tcg_out_ld_helper_ret(s, &v, false, &ldst_helper_param);
+        tcg_out_pair_to_vec(s, TCG_TYPE_I64, l->datalo_reg,
+                            TCG_REG_RAX, TCG_REG_RDX);
+        tcg_out_jmp(s, l->raddr);
+        return true;
     }
 
     tcg_out_ld_helper_args(s, l, &ldst_helper_param);
@@ -1878,11 +1893,31 @@ static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l)
 {
     MemOp opc = get_memop(l->oi);
     tcg_insn_unit **label_ptr = &l->label_ptr[0];
+    TCGLabelQemuLdst v;
 
     /* resolve label address */
     tcg_patch32(label_ptr[0], s->code_ptr - label_ptr[0] - 4);
     if (label_ptr[1]) {
         tcg_patch32(label_ptr[1], s->code_ptr - label_ptr[1] - 4);
+    }
+
+    if (l->type == TCG_TYPE_V128) {
+        /* qemu_st_vec: the value as an I128 pair, in neither argument reg */
+        static const TCGReg cand[3] = { TCG_REG_R10, TCG_REG_R11, TCG_REG_RAX };
+        TCGReg pair[2];
+        int n = 0;
+
+        for (int i = 0; i < 3 && n < 2; i++) {
+            if (cand[i] != l->addr_reg) {
+                pair[n++] = cand[i];
+            }
+        }
+        tcg_out_vec_to_pair(s, TCG_TYPE_I64, pair[0], pair[1], l->datalo_reg);
+        v = *l;
+        v.type = TCG_TYPE_I128;
+        v.datalo_reg = pair[0];
+        v.datahi_reg = pair[1];
+        l = &v;
     }
 
     tcg_out_st_helper_args(s, l, &ldst_helper_param);
@@ -2352,6 +2387,50 @@ static const TCGOutOpQemuLdSt2 outop_qemu_st2 = {
     .base.static_constraint = C_O0_I3(L, L, L),
     .out = tgen_qemu_st2,
 };
+
+/*
+ * qemu_ld_vec / qemu_st_vec: one 16-byte access, the bytes reversed
+ * with vpshufb for MO_BSWAP.  The 8-byte halves of an aligned access
+ * are single-copy atomic.
+ */
+static void tcg_out_qemu_ldst_vec(TCGContext *s, TCGReg data, TCGReg addr,
+                                  MemOpIdx oi, bool is_ld)
+{
+    MemOp mop = get_memop(oi);
+    TCGLabelQemuLdst *ldst;
+    HostAddress h;
+    TCGReg v = data;
+
+    ldst = prepare_host_addr(s, &h, addr, oi, is_ld);
+    tcg_debug_assert(h.aa.atom < MO_128 || h.aa.align >= MO_128);
+
+    if (!is_ld && (mop & MO_BSWAP)) {
+        v = TCG_TMP_VEC;
+    }
+    if (is_ld) {
+        tcg_out_vex_modrm_sib_offset(s, OPC_MOVDQU_VxWx + h.seg, data, 0,
+                                     h.base, h.index, 0, h.ofs);
+    }
+    if (mop & MO_BSWAP) {
+        /* vpshufb [15..0], data, v */
+        tcg_out_vex_opc(s, OPC_PSHUFB, v, data, 0, 0);
+        tcg_out8(s, LOWREGMASK(v) << 3 | 5);
+        tcg_out32(s, 0);
+        new_pool_l2(s, R_386_PC32, s->code_ptr - 4, -4,
+                    0x08090a0b0c0d0e0full, 0x0001020304050607ull);
+    }
+    if (!is_ld) {
+        tcg_out_vex_modrm_sib_offset(s, OPC_MOVDQU_WxVx + h.seg, v, 0,
+                                     h.base, h.index, 0, h.ofs);
+    }
+
+    if (ldst) {
+        ldst->type = TCG_TYPE_V128;
+        ldst->datalo_reg = data;
+        ldst->datahi_reg = -1;
+        ldst->raddr = tcg_splitwx_to_rx(s->code_ptr);
+    }
+}
 
 static void tcg_out_exit_tb(TCGContext *s, uintptr_t a0)
 {
@@ -3582,6 +3661,1098 @@ static void tcg_out_cmpsel_vec(TCGContext *s, TCGType type, unsigned vece,
     }
 }
 
+/*
+ * Out-of-line code, emitted after the TB's code and its qemu_ld/st slow
+ * paths: the op jumps there for the rare cases, the stub jumps back to
+ * ret.  The call-clobbered registers live at the op are saved around
+ * calls.
+ */
+typedef enum {
+    OOL_FPARITH, OOL_F32TO64, OOL_F64TO32, OOL_VFPARITH, OOL_ANC
+} OOLKind;
+
+typedef struct OOLStub {
+    struct OOLStub *next;
+    OOLKind kind;
+    tcg_insn_unit *jmp, *jmp2;  /* rel32 to patch */
+    tcg_insn_unit *ret, *ret_st;
+    TCGReg rd, st, so, a, c, b;
+    unsigned desc;
+    TCGReg fpa[7];
+    MemOpIdx oi;
+    int32_t ofs;
+    bool is_ld, narrow;
+    int nsave;
+    TCGReg save[TCG_TARGET_NB_REGS];
+    TCGType save_type[TCG_TARGET_NB_REGS];
+} OOLStub;
+
+static __thread OOLStub *ool_head, **ool_tail;
+
+static void tcg_out_fparith_ool(TCGContext *s, OOLStub *t);
+static void tcg_out_fpa_load(OOLStub *t);
+static void tcg_out_fcvt_ool(TCGContext *s, OOLStub *t);
+static void tcg_out_vfparith_ool(TCGContext *s, OOLStub *t);
+static void tcg_out_anc_ool(TCGContext *s, OOLStub *t);
+
+/* A stub for the rel32 at jmp, returning to the current position */
+static OOLStub *ool_new(TCGContext *s, OOLKind kind, tcg_insn_unit *jmp,
+                        TCGRegSet nosave)
+{
+    OOLStub *t = tcg_malloc(sizeof(*t));
+
+    t->next = NULL;
+    t->kind = kind;
+    t->jmp = jmp;
+    t->jmp2 = NULL;
+    t->ret = s->code_ptr;
+    t->nsave = 0;
+    for (TCGReg i = 0; i < TCG_TARGET_NB_REGS; i++) {
+        if (s->reg_to_temp[i] && !tcg_regset_test_reg(nosave, i) &&
+            tcg_regset_test_reg(tcg_target_call_clobber_regs, i)) {
+            t->save_type[t->nsave] =
+                i < 16 ? TCG_TYPE_I64
+                : s->reg_to_temp[i]->type == TCG_TYPE_V256 ? TCG_TYPE_V256
+                : TCG_TYPE_V128;
+            t->save[t->nsave++] = i;
+        }
+    }
+    *ool_tail = t;
+    ool_tail = &t->next;
+    return t;
+}
+
+/* Below base: the call's argument area */
+static void ool_save(TCGContext *s, OOLStub *t, int base)
+{
+    tcg_out_addi(s, TCG_REG_ESP, -(base + t->nsave * 32));
+    for (int i = 0; i < t->nsave; i++) {
+        tcg_out_st(s, t->save_type[i], t->save[i], TCG_REG_ESP, base + i * 32);
+    }
+}
+
+static void ool_restore(TCGContext *s, OOLStub *t, int base)
+{
+    for (int i = 0; i < t->nsave; i++) {
+        tcg_out_ld(s, t->save_type[i], t->save[i], TCG_REG_ESP, base + i * 32);
+    }
+    tcg_out_addi(s, TCG_REG_ESP, base + t->nsave * 32);
+}
+
+static void ool_jmp(TCGContext *s, tcg_insn_unit *dest)
+{
+    tcg_out8(s, OPC_JMP_long);
+    tcg_out32(s, 0);
+    tcg_patch32(s->code_ptr - 4, dest - s->code_ptr);
+}
+
+static int tcg_out_ool_finalize(TCGContext *s)
+{
+    for (OOLStub *t = ool_head; t; t = t->next) {
+        switch (t->kind) {
+        case OOL_FPARITH:
+            tcg_out_fpa_load(t);
+            tcg_out_fparith_ool(s, t);
+            break;
+        case OOL_F32TO64:
+        case OOL_F64TO32:
+            tcg_out_fcvt_ool(s, t);
+            break;
+        case OOL_VFPARITH:
+            tcg_out_vfparith_ool(s, t);
+            break;
+        case OOL_ANC:
+            tcg_out_anc_ool(s, t);
+            break;
+        }
+        if (unlikely((void *)s->code_ptr > s->code_gen_highwater)) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * fparith_vec.  Its scratch registers are allocated per op; it also uses
+ * TCG_TMP_VEC.  Scalar ops take P_SIMDF2 for double, P_SIMDF3 for
+ * single; the FMA forms P_VEXW for double.
+ */
+#define FPA_NREGS       7
+#define FPA_T(n)        fpa_reg[n]
+
+static __thread TCGReg fpa_reg[FPA_NREGS];
+
+static void tcg_out_fpa_load(OOLStub *t)
+{
+    memcpy(fpa_reg, t->fpa, sizeof(fpa_reg));
+}
+
+/* n scratch vector registers, none of them in used */
+static void fpa_alloc(TCGContext *s, int n, TCGRegSet used)
+{
+    used |= s->reserved_regs;
+    for (int i = 0; i < n; i++) {
+        fpa_reg[i] = tcg_reg_alloc(s, ALL_VECTOR_REGS, used, 0, false);
+        tcg_regset_set_reg(used, fpa_reg[i]);
+    }
+}
+
+#define OPC_FPA_ADD     (0x58 | P_EXT)
+#define OPC_FPA_MUL     (0x59 | P_EXT)
+#define OPC_FPA_SUB     (0x5c | P_EXT)
+#define OPC_FPA_DIV     (0x5e | P_EXT)
+#define OPC_FPA_CMP     (0xc2 | P_EXT)
+#define OPC_CVTSD2SS    (0x5a | P_EXT | P_SIMDF2)
+#define OPC_CVTSS2SD    (0x5a | P_EXT | P_SIMDF3)
+#define OPC_VFMADD231   (0xb9 | P_EXT38 | P_DATA16)     /* d = n * m + d */
+#define OPC_VFMSUB231   (0xbb | P_EXT38 | P_DATA16)     /* d = n * m - d */
+#define OPC_VFNMADD231  (0xbd | P_EXT38 | P_DATA16)     /* d = d - n * m */
+#define OPC_MOVMSKPS    (0x50 | P_EXT)
+#define OPC_MOVMSKPD    (0x50 | P_EXT | P_DATA16)
+#define OPC_MXCSR       (0xae | P_EXT)                  /* /2 ld, /3 st */
+#define FPA_NEQ_UQ      4
+
+static void fpa_op(TCGContext *s, int opc, bool dbl,
+                   TCGReg d, TCGReg n, TCGReg m)
+{
+    tcg_out_vex_modrm(s, opc | (dbl ? P_SIMDF2 : P_SIMDF3), d, n, m);
+}
+
+static void fpa_fma(TCGContext *s, int opc, bool dbl,
+                    TCGReg d, TCGReg n, TCGReg m)
+{
+    tcg_out_vex_modrm(s, opc | (dbl ? P_VEXW : 0), d, n, m);
+}
+
+/* d = all ones if n != m or unordered */
+static void fpa_neq(TCGContext *s, bool dbl, TCGReg d, TCGReg n, TCGReg m)
+{
+    fpa_op(s, OPC_FPA_CMP, dbl, d, n, m);
+    tcg_out8(s, FPA_NEQ_UQ);
+}
+
+/* r = v op [pool: lo, 0] */
+static void fpa_pool(TCGContext *s, int opc, TCGReg r, TCGReg v, uint64_t lo)
+{
+    tcg_out_vex_opc(s, opc, r, v, 0, 0);
+    tcg_out8(s, LOWREGMASK(r) << 3 | 5);
+    tcg_out32(s, 0);
+    new_pool_l2(s, R_386_PC32, s->code_ptr - 4, -4, lo, 0);
+}
+
+/*
+ * off |= all ones if the biased exponent of v is outside [lo, hi]
+ * (off = with first).  The exponent field of v + v, less lo, compared
+ * unsigned as signed with the sign bit flipped.
+ */
+static void fpa_range_t(TCGContext *s, TCGReg off, TCGReg v, bool dbl,
+                        unsigned lo, unsigned hi, bool first, TCGReg tt)
+{
+    TCGReg t = first ? off : tt;
+    int sh = dbl ? 53 : 24;
+    uint64_t sign = dbl ? INT64_MIN : 0x80000000u;
+    uint64_t mask = dbl ? UINT64_MAX : UINT32_MAX;
+    uint64_t k1 = (sign - ((uint64_t)lo << sh)) & mask;
+    uint64_t k2 = (sign + ((uint64_t)(hi + 1 - lo) << sh) - 1) & mask;
+
+    tcg_out_vex_modrm(s, dbl ? OPC_PADDQ : OPC_PADDD, t, v, v);
+    fpa_pool(s, dbl ? OPC_PADDQ : OPC_PADDD, t, t, k1);
+    fpa_pool(s, dbl ? OPC_PCMPGTQ : OPC_PCMPGTD, t, t, k2);
+    if (!first) {
+        tcg_out_vex_modrm(s, OPC_POR, off, off, t);
+    }
+}
+
+static void fpa_range(TCGContext *s, TCGReg off, TCGReg v, bool dbl,
+                      unsigned lo, unsigned hi, bool first)
+{
+    fpa_range_t(s, off, v, dbl, lo, hi, first, FPA_T(3));
+}
+
+#define FPA_NFIX    8
+
+/* ZF iff v is +-0; clobbers st */
+static void fpa_tstz(TCGContext *s, TCGReg st, TCGReg v, bool dbl)
+{
+    tcg_out_mov(s, dbl ? TCG_TYPE_I64 : TCG_TYPE_I32, st, v);
+    tgen_arithr(s, ARITH_ADD + (dbl ? P_REXW : 0), st, st);
+}
+
+/* ZF iff the low lane of the mask m is clear; clobbers st */
+static void fpa_tstm(TCGContext *s, TCGReg st, TCGReg m)
+{
+    tcg_out_vex_modrm(s, OPC_MOVMSKPS, st, 0, m);
+    tgen_arithi(s, ARITH_AND, st, 1, 0);
+}
+
+static tcg_insn_unit *fpa_jcc(TCGContext *s, int cc)
+{
+    tcg_out_opc(s, OPC_JCC_long + cc, 0, 0, 0);
+    tcg_out32(s, 0);
+    return s->code_ptr - 4;
+}
+
+static void fpa_patch(tcg_insn_unit *p, tcg_insn_unit *target)
+{
+    tcg_patch32(p, target - (p + 4));
+}
+
+/* rd = res, st = sign << 1 | zero << 2; returns the jump to patch */
+static tcg_insn_unit *fpa_zero_end(TCGContext *s, TCGReg rd, TCGReg st,
+                                   TCGReg r, TCGReg res, bool sgl, bool zero)
+{
+    if (sgl) {
+        tcg_out_vex_modrm(s, OPC_CVTSS2SD, rd, r, r);
+    }
+    tcg_out_vex_modrm(s, OPC_MOVMSKPD, st, 0, res);
+    tgen_arithi(s, ARITH_AND, st, 1, 0);
+    tgen_arithr(s, ARITH_ADD, st, st);
+    if (zero) {
+        tgen_arithi(s, ARITH_OR, st, 4, 0);
+    }
+    tcg_out_mov(s, TCG_TYPE_V64, rd, res);
+    tcg_out8(s, OPC_JMP_long);
+    tcg_out32(s, 0);
+    return s->code_ptr - 4;
+}
+
+/*
+ * Out of line, for what the range checks reject: exact zeros (a zero
+ * sum, a zero factor, a zero dividend, frsp of a zero) and fused ops
+ * with a zero product and a zero or normal result, all with every
+ * operand a single for the single ops.  A zero sum of a nonzero
+ * product needs the error terms.  Sets rd and st and jumps to done[];
+ * jumps to the returned fixups otherwise.
+ */
+static int fpa_zero(TCGContext *s, TCGReg rd, TCGReg st, TCGReg a,
+                    TCGReg c, TCGReg b, unsigned desc,
+                    tcg_insn_unit **fix, tcg_insn_unit **done)
+{
+    unsigned op = desc & FPARITH_OP_MASK;
+    bool ix = desc & FPARITH_INEXACT;
+    bool rsp = op == FPARITH_RSP;
+    bool sgl = (desc & FPARITH_SINGLE) && !rsp;
+    bool dbl = !sgl;
+    bool fma = op >= FPARITH_MADD && op <= FPARITH_NMSUB;
+    unsigned emax = dbl ? 0x7fe : 0xfe, eprod = dbl ? 56 : 26;
+    TCGReg r = FPA_T(0), m = FPA_T(1);
+    TCGReg res = rsp ? FPA_T(2) : sgl ? rd : r;
+    tcg_insn_unit *ok[2] = { NULL, NULL }, *nrm = NULL, *pz[2];
+    int n = 0;
+
+    /* the operand checks of the inline code are still in m */
+    if (sgl && (!(desc & FPARITH_SGL_A) ||
+                !(desc & (fma ? FPARITH_SGL_C : FPARITH_SGL_B)) ||
+                (fma && !(desc & FPARITH_SGL_B)))) {
+        fpa_tstm(s, st, m);
+        fix[n++] = fpa_jcc(s, JCC_JNE);
+    }
+
+    fpa_tstz(s, st, rsp ? a : r, dbl);
+    switch (op) {
+    case FPARITH_RSP:
+    case FPARITH_ADD:
+    case FPARITH_SUB:
+        fix[n++] = fpa_jcc(s, JCC_JNE);
+        break;
+    case FPARITH_MUL:
+        fix[n++] = fpa_jcc(s, JCC_JNE);
+        fpa_tstz(s, st, a, true);
+        ok[0] = fpa_jcc(s, JCC_JE);
+        fpa_tstz(s, st, b, true);
+        fix[n++] = fpa_jcc(s, JCC_JNE);
+        break;
+    case FPARITH_DIV:
+        fix[n++] = fpa_jcc(s, JCC_JNE);
+        fpa_tstz(s, st, a, true);
+        fix[n++] = fpa_jcc(s, JCC_JNE);
+        break;
+    default:
+        fpa_tstz(s, st, a, true);
+        pz[0] = fpa_jcc(s, JCC_JE);
+        fpa_tstz(s, st, c, true);
+        pz[1] = fpa_jcc(s, JCC_JE);
+        if (!ix) {
+            fix[n++] = fpa_jcc(s, JCC_JNE);
+        } else {
+            /* r is 0, the sum exact, the product's error term exact */
+            fpa_tstz(s, st, r, dbl);
+            fix[n++] = fpa_jcc(s, JCC_JNE);
+            fpa_tstm(s, st, FPA_T(5));
+            fix[n++] = fpa_jcc(s, JCC_JNE);
+            fpa_range(s, m, FPA_T(2), dbl, eprod, emax, true);
+            fpa_tstm(s, st, m);
+            fix[n++] = fpa_jcc(s, JCC_JNE);
+            tcg_out8(s, OPC_JMP_long);
+            tcg_out32(s, 0);
+            ok[1] = s->code_ptr - 4;
+        }
+        /* zero product: r zero or normal */
+        fpa_patch(pz[0], s->code_ptr);
+        fpa_patch(pz[1], s->code_ptr);
+        fpa_range(s, m, r, dbl, 1, emax, true);
+        fpa_tstm(s, st, m);
+        nrm = fpa_jcc(s, JCC_JE);
+        fpa_tstz(s, st, r, dbl);
+        fix[n++] = fpa_jcc(s, JCC_JNE);
+        break;
+    }
+    tcg_debug_assert(n <= FPA_NFIX);
+
+    for (int i = 0; i < 2; i++) {
+        if (ok[i]) {
+            fpa_patch(ok[i], s->code_ptr);
+        }
+    }
+    done[1] = fpa_zero_end(s, rd, st, r, res, sgl, true);
+    done[0] = NULL;
+    if (nrm) {
+        fpa_patch(nrm, s->code_ptr);
+        done[0] = fpa_zero_end(s, rd, st, r, res, sgl, false);
+    }
+    return n;
+}
+
+static void tcg_out_fparith(TCGContext *s, TCGReg rd, TCGReg so,
+                            TCGReg a, TCGReg c, TCGReg b, unsigned desc,
+                            int32_t tbl, uint32_t mask)
+{
+    unsigned op = desc & FPARITH_OP_MASK;
+    bool ix = desc & FPARITH_INEXACT;
+    bool rsp = op == FPARITH_RSP;
+    bool sgl = (desc & FPARITH_SINGLE) && !rsp;
+    bool dbl = !sgl;
+    bool fma = op >= FPARITH_MADD && op <= FPARITH_NMSUB;
+    unsigned emax = dbl ? 0x7fe : 0xfe;
+    /* smallest exponent at which a rounding error is representable */
+    unsigned eprod = dbl ? 56 : 26;
+    TCGReg p = a, q = fma ? c : b, z = b;
+    TCGReg r, off, fail, t2, t3, t4, ixm, tmp = TCG_TMP_VEC, res;
+    unsigned rlo = 2;
+    tcg_insn_unit *jref, *ret_st;
+    OOLStub *ool;
+    int nchk = 0;
+    TCGReg st = tcg_reg_alloc(s, tcg_target_available_regs[TCG_TYPE_I64],
+                              s->reserved_regs | 1ull << so, 0, false);
+
+    fpa_alloc(s, sgl && fma ? 7 : sgl || ix ? 6 : 4,
+              1ull << rd | 1ull << a | 1ull << c | 1ull << b);
+    r = res = FPA_T(0);
+    off = fail = FPA_T(1);
+    t2 = FPA_T(2);
+    t3 = FPA_T(3);
+    t4 = FPA_T(4);
+    ixm = FPA_T(5);
+
+    if (rsp) {
+        tcg_out_vex_modrm(s, OPC_CVTSD2SS, r, a, a);
+        tcg_out_vex_modrm(s, OPC_CVTSS2SD, t2, r, r);
+        if (ix) {
+            fpa_neq(s, true, ixm, t2, a);
+        }
+        /* not tiny before rounding, finite after */
+        fpa_range(s, off, a, true, 1023 - 126, 0x7fe, true);
+        fpa_range(s, off, r, false, 1, 0xfe, false);
+        res = t2;
+        goto status;
+    }
+
+    if (sgl) {
+        /*
+         * operands to single; off = all ones unless each was a single,
+         * the operands known to be singles unchecked
+         */
+        TCGReg in[3] = { p, q, z };
+        TCGReg cv[3] = { t4, tmp, FPA_T(6) };
+        unsigned known[3] = {
+            FPARITH_SGL_A, fma ? FPARITH_SGL_C : FPARITH_SGL_B, FPARITH_SGL_B
+        };
+
+        for (int i = 0; i < (fma ? 3 : 2); i++) {
+            tcg_out_vex_modrm(s, OPC_CVTSD2SS, cv[i], in[i], in[i]);
+            if (desc & known[i]) {
+                continue;
+            }
+            tcg_out_vex_modrm(s, OPC_CVTSS2SD, ixm, cv[i], cv[i]);
+            if (nchk++) {
+                fpa_neq(s, true, ixm, ixm, in[i]);
+                tcg_out_vex_modrm(s, OPC_POR, off, off, ixm);
+            } else {
+                fpa_neq(s, true, off, ixm, in[i]);
+            }
+        }
+        p = cv[0];
+        q = cv[1];
+        z = cv[2];
+    }
+
+    switch (op) {
+    case FPARITH_ADD:
+        fpa_op(s, OPC_FPA_ADD, dbl, r, p, q);
+        if (ix) {
+            /* exact iff r - p == q and r - q == p */
+            fpa_op(s, OPC_FPA_SUB, dbl, t2, r, p);
+            fpa_op(s, OPC_FPA_SUB, dbl, t3, r, q);
+            fpa_neq(s, dbl, t2, t2, q);
+            fpa_neq(s, dbl, t3, t3, p);
+            tcg_out_vex_modrm(s, OPC_POR, ixm, t2, t3);
+        }
+        break;
+    case FPARITH_SUB:
+        fpa_op(s, OPC_FPA_SUB, dbl, r, p, q);
+        if (ix) {
+            /* exact iff p - r == q and r + q == p */
+            fpa_op(s, OPC_FPA_SUB, dbl, t2, p, r);
+            fpa_op(s, OPC_FPA_ADD, dbl, t3, r, q);
+            fpa_neq(s, dbl, t2, t2, q);
+            fpa_neq(s, dbl, t3, t3, p);
+            tcg_out_vex_modrm(s, OPC_POR, ixm, t2, t3);
+        }
+        break;
+    case FPARITH_MUL:
+        fpa_op(s, OPC_FPA_MUL, dbl, r, p, q);
+        if (ix) {
+            /* exact iff p * q - r == 0 */
+            tcg_out_mov(s, TCG_TYPE_V128, t2, r);
+            fpa_fma(s, OPC_VFMSUB231, dbl, t2, p, q);
+            tcg_out_vex_modrm(s, OPC_PXOR, t3, t3, t3);
+            fpa_neq(s, dbl, ixm, t2, t3);
+            rlo = eprod;
+        }
+        break;
+    case FPARITH_DIV:
+        fpa_op(s, OPC_FPA_DIV, dbl, r, p, q);
+        if (ix) {
+            /* exact iff p - r * q == 0 */
+            tcg_out_mov(s, TCG_TYPE_V128, t2, p);
+            fpa_fma(s, OPC_VFNMADD231, dbl, t2, r, q);
+            tcg_out_vex_modrm(s, OPC_PXOR, t3, t3, t3);
+            fpa_neq(s, dbl, ixm, t2, t3);
+        }
+        break;
+    case FPARITH_MADD:
+    case FPARITH_NMADD:
+    case FPARITH_MSUB:
+    case FPARITH_NMSUB:
+        {
+            bool sub = op == FPARITH_MSUB || op == FPARITH_NMSUB;
+            TCGReg u1 = t2, u2 = t3, sm = t4, e = ixm;
+
+            tcg_out_mov(s, TCG_TYPE_V128, r, z);
+            fpa_fma(s, sub ? OPC_VFMSUB231 : OPC_VFMADD231, dbl, r, p, q);
+            if (!ix) {
+                break;
+            }
+            /*
+             * exact iff (sm, e) = TwoSum(r, -+z) equals
+             * (u1, u2) = TwoProduct(p, q)
+             */
+            fpa_op(s, OPC_FPA_MUL, dbl, u1, p, q);
+            tcg_out_mov(s, TCG_TYPE_V128, u2, u1);
+            fpa_fma(s, OPC_VFMSUB231, dbl, u2, p, q);
+            fpa_op(s, sub ? OPC_FPA_ADD : OPC_FPA_SUB, dbl, sm, r, z);
+            fpa_op(s, OPC_FPA_SUB, dbl, e, sm, r);          /* bp */
+            fpa_op(s, OPC_FPA_SUB, dbl, tmp, sm, e);        /* ap */
+            fpa_op(s, OPC_FPA_SUB, dbl, tmp, r, tmp);       /* da */
+            if (sub) {
+                fpa_op(s, OPC_FPA_SUB, dbl, e, z, e);       /* db */
+                fpa_op(s, OPC_FPA_ADD, dbl, e, tmp, e);
+            } else {
+                fpa_op(s, OPC_FPA_ADD, dbl, e, z, e);       /* -db */
+                fpa_op(s, OPC_FPA_SUB, dbl, e, tmp, e);
+            }
+            fpa_neq(s, dbl, sm, sm, u1);
+            fpa_neq(s, dbl, e, e, u2);
+            tcg_out_vex_modrm(s, OPC_POR, ixm, e, sm);
+        }
+        break;
+    default:
+        g_assert_not_reached();
+    }
+
+    if (op == FPARITH_NMADD || op == FPARITH_NMSUB) {
+        fpa_pool(s, OPC_PXOR, r, r, dbl ? INT64_MIN : 0x80000000u);
+    }
+
+    /* the range checks into fail, off kept for the out-of-line code */
+    fail = nchk ? t3 : off;
+    fpa_range(s, fail, r, dbl, rlo, emax, true);
+    if (ix && op == FPARITH_DIV) {
+        fpa_range_t(s, fail, p, dbl, eprod, emax, false, nchk ? t2 : t3);
+    }
+    if (ix && fma) {
+        fpa_range_t(s, fail, t2, dbl, eprod, emax, false, nchk ? t4 : t3);
+    }
+    if (nchk) {
+        tcg_out_vex_modrm(s, OPC_POR, fail, fail, off);
+    }
+
+ status:
+    /* fail: and st, 1; jnz ref */
+    tcg_out_vex_modrm(s, OPC_MOVMSKPS, st, 0, fail);
+    tgen_arithi(s, ARITH_AND, st, 1, 0);
+    tcg_out_opc(s, OPC_JCC_long + JCC_JNE, 0, 0, 0);
+    jref = s->code_ptr;
+    tcg_out32(s, 0);
+
+    if (sgl) {
+        tcg_out_vex_modrm(s, OPC_CVTSS2SD, rd, r, r);
+        res = rd;
+    }
+    /* st = inexact | sign << 1 */
+    if (ix) {
+        tcg_out_vex_modrm(s, OPC_BLENDPS, tmp, ixm, res);
+        tcg_out8(s, 2);
+        tcg_out_vex_modrm(s, OPC_MOVMSKPS, st, 0, tmp);
+        tgen_arithi(s, ARITH_AND, st, 3, 0);
+    } else {
+        tcg_out_vex_modrm(s, OPC_MOVMSKPD, st, 0, res);
+        tgen_arithi(s, ARITH_AND, st, 1, 0);
+        tgen_arithr(s, ARITH_ADD, st, st);
+    }
+    tcg_out_mov(s, TCG_TYPE_V64, rd, res);
+
+    /* so = (si & ~mask) | tbl[st], si in so */
+    ret_st = s->code_ptr;
+    tcg_out_modrm_sib_offset(s, OPC_MOVL_GvEv, st, TCG_AREG0, st, 2, tbl);
+    tgen_arithi(s, ARITH_AND + P_REXW, so, ~(uint64_t)mask, 0);
+    tgen_arithr(s, ARITH_OR + P_REXW, so, st);
+
+    ool = ool_new(s, OOL_FPARITH, jref, 1ull << rd | 1ull << st | 1ull << so);
+    ool->ret_st = ret_st;
+    ool->rd = rd;
+    ool->st = st;
+    ool->so = so;
+    ool->a = a;
+    ool->c = c;
+    ool->b = b;
+    ool->desc = desc;
+    memcpy(ool->fpa, fpa_reg, sizeof(fpa_reg));
+}
+
+/*
+ * The rest of fparith_vec, after the TB: exact zeros (back to the status
+ * word update), else the call of tcg_fparith_ref(env, a, c, b, desc, si).
+ * Win64 returns the result through a pointer in RCX and passes b, desc
+ * and si on the stack above the 32-byte shadow area.
+ */
+static void tcg_out_fparith_ool(TCGContext *s, OOLStub *t)
+{
+    TCGReg rd = t->rd, st = t->st, so = t->so, a = t->a, c = t->c, b = t->b;
+    tcg_insn_unit *jzero[2], *fix[FPA_NFIX];
+    int nfix, base;
+
+    fpa_patch(t->jmp, s->code_ptr);
+    nfix = fpa_zero(s, rd, st, a, c, b, t->desc, fix, jzero);
+    for (int i = 0; i < 2; i++) {
+        if (jzero[i]) {
+            fpa_patch(jzero[i], t->ret_st);
+        }
+    }
+    for (int i = 0; i < nfix; i++) {
+        fpa_patch(fix[i], s->code_ptr);
+    }
+#ifdef _WIN64
+    base = 80;
+#else
+    base = 0;
+#endif
+    ool_save(s, t, base);
+#ifdef _WIN64
+    tcg_out_st(s, TCG_TYPE_I64, so, TCG_REG_ESP, 48);
+    tcg_out_modrm_offset(s, OPC_LEA | P_REXW, TCG_REG_RCX, TCG_REG_ESP, 64);
+    tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_RDX, TCG_AREG0);
+    tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_R8, a);
+    tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_R9, c);
+    tcg_out_st(s, TCG_TYPE_I64, b, TCG_REG_ESP, 32);
+    tcg_out_sti(s, TCG_TYPE_I32, t->desc, TCG_REG_ESP, 40);
+#else
+    tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_R9, so);
+    tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_RDI, TCG_AREG0);
+    tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_RSI, a);
+    tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_RDX, c);
+    tcg_out_mov(s, TCG_TYPE_I64, TCG_REG_RCX, b);
+    tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_R8, t->desc);
+#endif
+    tcg_out_branch(s, 1, (const tcg_insn_unit *)tcg_fparith_ref);
+#ifdef _WIN64
+    tcg_out_ld(s, TCG_TYPE_V64, rd, TCG_REG_ESP, 64);
+    tcg_out_ld(s, TCG_TYPE_I64, so, TCG_REG_ESP, 72);
+#else
+    tcg_out_mov(s, TCG_TYPE_I64, rd, TCG_REG_RAX);
+    tcg_out_mov(s, TCG_TYPE_I64, so, TCG_REG_RDX);
+#endif
+    ool_restore(s, t, base);
+    ool_jmp(s, t->ret);
+}
+
+/*
+ * f32to64_vec: vmovd, vcvtss2sd, and NaNs out of line.  f64to32_vec:
+ * vcvtsd2ss there and back, out of line unless equal.
+ */
+#define OPC_UCOMISD     (0x2e | P_EXT | P_DATA16)
+
+static tcg_insn_unit *fcvt_jcc(TCGContext *s, int cond)
+{
+    tcg_out_opc(s, OPC_JCC_long + cond, 0, 0, 0);
+    tcg_out32(s, 0);
+    return s->code_ptr - 4;
+}
+
+static void tcg_out_f32to64(TCGContext *s, TCGReg rd, TCGReg ws)
+{
+    tcg_insn_unit *jmp;
+    OOLStub *t;
+
+    tcg_out_vex_modrm(s, OPC_MOVD_VyEy, rd, 0, ws);
+    tcg_out_vex_modrm(s, OPC_CVTSS2SD, rd, rd, rd);
+    tcg_out_vex_modrm(s, OPC_UCOMISD, rd, 0, rd);
+    jmp = fcvt_jcc(s, JCC_JP);
+    t = ool_new(s, OOL_F32TO64, jmp, 1ull << rd);
+    t->rd = rd;
+    t->a = ws;
+}
+
+/* sgl: dn holds a single or a NaN, only NaNs out of line */
+static void tcg_out_f64to32(TCGContext *s, TCGReg wd, TCGReg dn, bool sgl)
+{
+    TCGReg v = TCG_TMP_VEC;
+    tcg_insn_unit *jne = NULL, *jp;
+    OOLStub *t;
+
+    tcg_out_vex_modrm(s, OPC_CVTSD2SS, v, dn, dn);
+    tcg_out_vex_modrm(s, OPC_MOVD_EyVy, v, 0, wd);
+    if (sgl) {
+        tcg_out_vex_modrm(s, OPC_UCOMISD, dn, 0, dn);
+    } else {
+        tcg_out_vex_modrm(s, OPC_CVTSS2SD, v, v, v);
+        tcg_out_vex_modrm(s, OPC_UCOMISD, v, 0, dn);
+        jne = fcvt_jcc(s, JCC_JNE);
+    }
+    jp = fcvt_jcc(s, JCC_JP);
+    t = ool_new(s, OOL_F64TO32, jne ? jne : jp, 1ull << wd);
+    t->jmp2 = jne ? jp : NULL;
+    t->rd = wd;
+    t->a = dn;
+}
+
+static void tcg_out_fcvt_ool(TCGContext *s, OOLStub *t)
+{
+#ifdef _WIN64
+    int base = 32;
+    TCGReg arg = TCG_REG_RCX;
+#else
+    int base = 0;
+    TCGReg arg = TCG_REG_RDI;
+#endif
+
+    fpa_patch(t->jmp, s->code_ptr);
+    if (t->jmp2) {
+        fpa_patch(t->jmp2, s->code_ptr);
+    }
+    ool_save(s, t, base);
+    if (t->kind == OOL_F32TO64) {
+        tcg_out_mov(s, TCG_TYPE_I32, arg, t->a);
+        tcg_out_branch(s, 1, (const tcg_insn_unit *)tcg_fcvt_to64_ref);
+        tcg_out_vex_modrm(s, OPC_MOVD_VyEy + P_REXW, t->rd, 0, TCG_REG_RAX);
+    } else {
+        tcg_out_vex_modrm(s, OPC_MOVD_EyVy + P_REXW, t->a, 0, arg);
+        tcg_out_branch(s, 1, (const tcg_insn_unit *)tcg_fcvt_to32_ref);
+        tcg_out_mov(s, TCG_TYPE_I32, t->rd, TCG_REG_RAX);
+    }
+    ool_restore(s, t, base);
+    ool_jmp(s, t->ret);
+}
+
+/*
+ * qemu_ld_anc_vec / qemu_st_anc_vec: the entry still maps the anchor's
+ * page for the access, then the access at p + ofs; else out of line,
+ * the regular helper on base + ofs.
+ */
+static void tcg_out_qemu_anc(TCGContext *s, const TCGArg *args, bool is_ld)
+{
+    TCGReg data = args[0], e = args[1], pg = args[2], p = args[3];
+    MemOp mop = get_memop(args[5]);
+    HostAddress h = { .base = p, .index = -1, .ofs = (int32_t)args[6] };
+    tcg_insn_unit *jmp;
+    OOLStub *t;
+
+    tcg_out_modrm_offset(s, OPC_CMP_GvEv + P_REXW, pg, e,
+                         is_ld ? offsetof(CPUTLBEntry, addr_read)
+                               : offsetof(CPUTLBEntry, addr_write));
+    jmp = fpa_jcc(s, JCC_JNE);
+    if (is_ld) {
+        tcg_out_qemu_ld_direct(s, data, -1, h,
+                               (mop & MO_SIZE) == MO_64 ? TCG_TYPE_I64
+                                                        : TCG_TYPE_I32, mop);
+    } else {
+        tcg_out_qemu_st_direct(s, data, -1, h, mop);
+    }
+    t = ool_new(s, OOL_ANC, jmp, is_ld ? 1ull << data : 0);
+    t->rd = data;
+    t->a = args[4];
+    t->oi = args[5];
+    t->ofs = (int32_t)args[6];
+    t->narrow = args[6] >> 32;
+    t->is_ld = is_ld;
+}
+
+/* Win64: the shadow area, and the store helper's fifth argument */
+static void tcg_out_anc_ool(TCGContext *s, OOLStub *t)
+{
+#ifdef _WIN64
+    int base = t->is_ld ? 32 : 48;
+#else
+    int base = 0;
+#endif
+    MemOp mop = get_memop(t->oi);
+    TCGLabelQemuLdst l = {
+        .is_ld = t->is_ld,
+        .oi = t->oi,
+        .type = (mop & MO_SIZE) == MO_64 ? TCG_TYPE_I64 : TCG_TYPE_I32,
+        .addr_reg = t->is_ld || t->rd != TCG_REG_L1 ? TCG_REG_L1
+                                                     : TCG_REG_L0,
+        .datalo_reg = t->rd,
+        .datahi_reg = -1,
+        .raddr = tcg_splitwx_to_rx(t->ret),
+    };
+
+    fpa_patch(t->jmp, s->code_ptr);
+    ool_save(s, t, base);
+    tcg_out_modrm_offset(s, OPC_LEA + (t->narrow ? 0 : P_REXW),
+                         l.addr_reg, t->a, t->ofs);
+    if (t->is_ld) {
+        tcg_out_ld_helper_args(s, &l, &ldst_helper_param);
+        tcg_out_branch(s, 1, qemu_ld_helpers[mop & MO_SIZE]);
+        tcg_out_ld_helper_ret(s, &l, false, &ldst_helper_param);
+    } else {
+        tcg_out_st_helper_args(s, &l, &ldst_helper_param);
+        tcg_out_branch(s, 1, qemu_st_helpers[mop & MO_SIZE]);
+    }
+    ool_restore(s, t, base);
+    ool_jmp(s, t->ret);
+}
+
+/*
+ * vfparith_vec, on scratch registers as fparith_vec.  Lane checks
+ * collect all ones in good for lanes the host result covers.
+ */
+#define OPC_VSQRTPS     (0x51 | P_EXT)
+#define OPC_VANDPS      (0x54 | P_EXT)
+#define OPC_VANDNPS     (0x55 | P_EXT)
+#define OPC_VORPS       (0x56 | P_EXT)
+#define OPC_VXORPS      (0x57 | P_EXT)
+#define OPC_VCVTDQ2PS   (0x5b | P_EXT)
+#define OPC_VCVTTPS2DQ  (0x5b | P_EXT | P_SIMDF3)
+#define OPC_VMINPS      (0x5d | P_EXT)
+#define OPC_VMAXPS      (0x5f | P_EXT)
+#define OPC_VROUNDPS    (0x08 | P_EXT3A | P_DATA16)
+#define OPC_VBLENDVPS   (0x4a | P_EXT3A | P_DATA16)
+#define OPC_VFMADD231PS (0xb8 | P_EXT38 | P_DATA16)     /* d = n * m + d */
+#define OPC_VFMSUB231PS (0xba | P_EXT38 | P_DATA16)     /* d = n * m - d */
+#define OPC_VPTEST      (0x17 | P_EXT38 | P_DATA16)
+
+enum {
+    VFA_EQ_OQ = 0x00,
+    VFA_LT_OS = 0x01,
+    VFA_LE_OS = 0x02,
+    VFA_UNORD = 0x03,
+    VFA_NLT_US = 0x05,
+    VFA_GE_OS = 0x0d,
+    VFA_GT_OS = 0x0e,
+};
+
+/* r = v op [pool: k in each lane], then imm8 unless imm < 0 */
+static void vfa_pool(TCGContext *s, int opc, TCGReg r, TCGReg v,
+                     uint32_t k, int imm)
+{
+    uint64_t k2 = k | (uint64_t)k << 32;
+
+    tcg_out_vex_opc(s, opc, r, v, 0, 0);
+    tcg_out8(s, LOWREGMASK(r) << 3 | 5);
+    tcg_out32(s, 0);
+    new_pool_l2(s, R_386_PC32, s->code_ptr - 4, imm < 0 ? -4 : -5, k2, k2);
+    if (imm >= 0) {
+        tcg_out8(s, imm);
+    }
+}
+
+static void vfa_cmp(TCGContext *s, TCGReg d, TCGReg n, TCGReg m, int pred)
+{
+    tcg_out_vex_modrm(s, OPC_FPA_CMP, d, n, m);
+    tcg_out8(s, pred);
+}
+
+static void vfa_const(TCGContext *s, TCGReg d, uint32_t k)
+{
+    tcg_out_dupi_vec(s, TCG_TYPE_V128, MO_32, d, k | (uint64_t)k << 32);
+}
+
+/*
+ * good &= lanes of v that are zero or at least min in magnitude, NaN
+ * lanes included unless nan (good = with first).  zero holds +0.
+ */
+static void vfa_check(TCGContext *s, TCGReg v, uint32_t min, bool nan,
+                      bool first)
+{
+    TCGReg good = FPA_T(1), t1 = FPA_T(2), t2 = FPA_T(3), zero = FPA_T(5);
+
+    vfa_pool(s, OPC_VANDPS, t1, v, 0x7fffffff, -1);
+    vfa_pool(s, OPC_FPA_CMP, t2, t1, min, nan ? VFA_GE_OS : VFA_NLT_US);
+    vfa_cmp(s, t1, t1, zero, VFA_EQ_OQ);
+    tcg_out_vex_modrm(s, OPC_VORPS, first ? good : t1, t1, t2);
+    if (!first) {
+        tcg_out_vex_modrm(s, OPC_VANDPS, good, good, t1);
+    }
+}
+
+/* jump if a lane of good is not all ones; returns the rel32 to patch */
+static tcg_insn_unit *vfa_jbad(TCGContext *s)
+{
+    TCGReg ones = FPA_T(2);
+
+    tcg_out_vex_modrm(s, OPC_PCMPEQB, ones, ones, ones);
+    tcg_out_vex_modrm(s, OPC_VPTEST, FPA_T(1), 0, ones);
+    tcg_out_opc(s, OPC_JCC_long + JCC_JAE, 0, 0, 0);
+    tcg_out32(s, 0);
+    return s->code_ptr - 4;
+}
+
+/* d = b * 2^n, exact short of overflow */
+static void vfa_scale(TCGContext *s, TCGReg d, TCGReg b, unsigned n)
+{
+    if (n) {
+        vfa_pool(s, OPC_FPA_MUL, d, b, (127 + n) << 23, -1);
+    } else {
+        tcg_out_mov(s, TCG_TYPE_V128, d, b);
+    }
+}
+
+static void tcg_out_vfparith(TCGContext *s, TCGReg rd, TCGReg a,
+                             TCGReg b, TCGReg c, unsigned desc)
+{
+    unsigned op = desc & VFPARITH_OP_MASK;
+    unsigned n = desc >> VFPARITH_SCALE;
+    TCGReg r, t1, t2, t3, zero;
+    TCGReg in[3] = { a, b, c };
+    tcg_insn_unit *jref[2];
+    OOLStub *t;
+    int nin, nref = 0;
+    bool nan_in = op >= VFPARITH_MAX && op <= VFPARITH_RIM;
+    bool out = op <= VFPARITH_RSQRT;
+
+    fpa_alloc(s, 6, 1ull << rd | 1ull << a | 1ull << b | 1ull << c);
+    r = FPA_T(0);
+    t1 = FPA_T(2);
+    t2 = FPA_T(3);
+    t3 = FPA_T(4);
+    zero = FPA_T(5);
+
+    switch (op) {
+    case VFPARITH_MADD:
+    case VFPARITH_NMSUB:
+        nin = 3;
+        break;
+    case VFPARITH_RE:
+    case VFPARITH_RSQRT:
+    case VFPARITH_RIN ... VFPARITH_RIM:
+        in[0] = b;
+        nin = 1;
+        break;
+    case VFPARITH_CFS ... VFPARITH_CTU_SAT:
+        nin = 0;
+        break;
+    default:
+        nin = 2;
+        break;
+    }
+
+    /* operands first: arithmetic on subnormals takes microcode assists */
+    if (nin) {
+        tcg_out_vex_modrm(s, OPC_PXOR, zero, zero, zero);
+        for (int i = 0; i < nin; i++) {
+            vfa_check(s, in[i], 0x00800000, nan_in, i == 0);
+        }
+        jref[nref++] = vfa_jbad(s);
+    }
+
+    switch (op) {
+    case VFPARITH_ADD:
+        tcg_out_vex_modrm(s, OPC_FPA_ADD, r, a, b);
+        break;
+    case VFPARITH_SUB:
+        tcg_out_vex_modrm(s, OPC_FPA_SUB, r, a, b);
+        break;
+    case VFPARITH_MADD:
+        tcg_out_mov(s, TCG_TYPE_V128, r, b);
+        tcg_out_vex_modrm(s, OPC_VFMADD231PS, r, a, c);
+        break;
+    case VFPARITH_NMSUB:
+        /* -(a * c - b): the sign of an exact zero is that of the fma */
+        tcg_out_mov(s, TCG_TYPE_V128, r, b);
+        tcg_out_vex_modrm(s, OPC_VFMSUB231PS, r, a, c);
+        vfa_pool(s, OPC_VXORPS, r, r, 0x80000000, -1);
+        break;
+    case VFPARITH_RE:
+        vfa_const(s, t1, 0x3f800000);
+        tcg_out_vex_modrm(s, OPC_FPA_DIV, r, t1, b);
+        break;
+    case VFPARITH_RSQRT:
+        tcg_out_vex_modrm(s, OPC_VSQRTPS, t2, 0, b);
+        vfa_const(s, t1, 0x3f800000);
+        tcg_out_vex_modrm(s, OPC_FPA_DIV, r, t1, t2);
+        break;
+    case VFPARITH_MAX:
+    case VFPARITH_MIN:
+        /* equal operands, +0 and -0 among them: a & b for max, a | b */
+        tcg_out_vex_modrm(s, op == VFPARITH_MAX ? OPC_VMAXPS : OPC_VMINPS,
+                          r, a, b);
+        tcg_out_vex_modrm(s, op == VFPARITH_MAX ? OPC_VANDPS : OPC_VORPS,
+                          t1, a, b);
+        vfa_cmp(s, t2, a, b, VFA_EQ_OQ);
+        tcg_out_vex_modrm(s, OPC_VBLENDVPS, r, r, t1);
+        tcg_out8(s, (t2 - TCG_REG_XMM0) << 4);
+        break;
+    case VFPARITH_RIN:
+    case VFPARITH_RIZ:
+    case VFPARITH_RIP:
+    case VFPARITH_RIM:
+        {
+            static const uint8_t mode[4] = { 0, 3, 2, 1 };
+            tcg_out_vex_modrm(s, OPC_VROUNDPS, r, 0, b);
+            tcg_out8(s, 8 | mode[op - VFPARITH_RIN]);
+        }
+        break;
+    case VFPARITH_CMPEQ:
+        vfa_cmp(s, r, a, b, VFA_EQ_OQ);
+        break;
+    case VFPARITH_CMPGE:
+        vfa_cmp(s, r, a, b, VFA_GE_OS);
+        break;
+    case VFPARITH_CMPGT:
+        vfa_cmp(s, r, a, b, VFA_GT_OS);
+        break;
+    case VFPARITH_CMPB:
+        /* NaN lanes compare false both ways */
+        vfa_cmp(s, t1, a, b, VFA_LE_OS);
+        vfa_pool(s, OPC_VXORPS, t2, b, 0x80000000, -1);
+        vfa_cmp(s, t2, a, t2, VFA_GE_OS);
+        vfa_pool(s, OPC_VANDNPS, r, t1, 0x80000000, -1);
+        vfa_pool(s, OPC_VANDNPS, t2, t2, 0x40000000, -1);
+        tcg_out_vex_modrm(s, OPC_VORPS, r, r, t2);
+        break;
+    case VFPARITH_CFS:
+        tcg_out_vex_modrm(s, OPC_VCVTDQ2PS, r, 0, b);
+        if (n) {
+            vfa_pool(s, OPC_FPA_MUL, r, r, (127 - n) << 23, -1);
+        }
+        break;
+    case VFPARITH_CFU:
+        /* (b >> 16) * 2^16 + (b & 0xffff), each part exact, one rounding */
+        vfa_pool(s, OPC_PAND, r, b, 0xffff, -1);
+        tcg_out_vex_modrm(s, OPC_VCVTDQ2PS, r, 0, r);
+        tcg_out_vex_modrm(s, OPC_PSHIFTD_Ib, 2, t1, b);
+        tcg_out8(s, 16);
+        tcg_out_vex_modrm(s, OPC_VCVTDQ2PS, t1, 0, t1);
+        vfa_pool(s, OPC_VFMADD231PS, r, t1, 0x47800000, -1);
+        if (n) {
+            vfa_pool(s, OPC_FPA_MUL, r, r, (127 - n) << 23, -1);
+        }
+        break;
+    case VFPARITH_CTS:
+        /* out of range and NaN convert to INT32_MIN */
+        vfa_scale(s, t1, b, n);
+        tcg_out_vex_modrm(s, OPC_VCVTTPS2DQ, r, 0, t1);
+        vfa_pool(s, OPC_FPA_CMP, t2, t1, 0x4f000000, VFA_GE_OS);
+        tcg_out_vex_modrm(s, OPC_PXOR, r, r, t2);
+        vfa_cmp(s, t2, t1, t1, VFA_UNORD);
+        tcg_out_vex_modrm(s, OPC_PANDN, r, t2, r);
+        break;
+    case VFPARITH_CTU:
+        /* y >= 2^31 converts as y - 2^31 with bit 31 set */
+        vfa_scale(s, t1, b, n);
+        vfa_pool(s, OPC_FPA_CMP, t2, t1, 0x4f000000, VFA_GE_OS);
+        vfa_pool(s, OPC_VANDPS, t3, t2, 0x4f000000, -1);
+        tcg_out_vex_modrm(s, OPC_FPA_SUB, t3, t1, t3);
+        tcg_out_vex_modrm(s, OPC_VCVTTPS2DQ, r, 0, t3);
+        vfa_pool(s, OPC_PAND, t2, t2, 0x80000000, -1);
+        tcg_out_vex_modrm(s, OPC_POR, r, r, t2);
+        tcg_out_vex_modrm(s, OPC_PXOR, zero, zero, zero);
+        vfa_cmp(s, t2, t1, zero, VFA_GE_OS);
+        tcg_out_vex_modrm(s, OPC_PAND, r, r, t2);
+        vfa_pool(s, OPC_FPA_CMP, t2, t1, 0x4f800000, VFA_GE_OS);
+        tcg_out_vex_modrm(s, OPC_POR, r, r, t2);
+        break;
+    case VFPARITH_CTS_SAT:
+        /* b >= 2^(31-n) or b < -2^(31-n) */
+        vfa_pool(s, OPC_FPA_CMP, r, b, (158 - n) << 23, VFA_GE_OS);
+        vfa_pool(s, OPC_FPA_CMP, t1, b, 0x80000000u | (158 - n) << 23,
+                 VFA_LT_OS);
+        tcg_out_vex_modrm(s, OPC_VORPS, r, r, t1);
+        break;
+    case VFPARITH_CTU_SAT:
+        /* b >= 2^(32-n) or b <= -2^-n */
+        vfa_pool(s, OPC_FPA_CMP, r, b, (159 - n) << 23, VFA_GE_OS);
+        vfa_pool(s, OPC_FPA_CMP, t1, b, 0x80000000u | (127 - n) << 23,
+                 VFA_LE_OS);
+        tcg_out_vex_modrm(s, OPC_VORPS, r, r, t1);
+        break;
+    default:
+        g_assert_not_reached();
+    }
+
+    if (out) {
+        tcg_out_vex_modrm(s, OPC_PXOR, zero, zero, zero);
+        vfa_check(s, r, 0x01000000, true, true);
+        jref[nref++] = vfa_jbad(s);
+    }
+    tcg_out_mov(s, TCG_TYPE_V128, rd, r);
+    if (!nref) {
+        return;
+    }
+    t = ool_new(s, OOL_VFPARITH, jref[0], 1ull << rd);
+    t->jmp2 = nref > 1 ? jref[1] : NULL;
+    t->rd = rd;
+    t->a = a;
+    t->b = b;
+    t->c = c;
+    t->desc = desc;
+}
+
+/*
+ * The call of tcg_vfparith_ref(env, desc, buf) after the TB, buf on the
+ * stack above the Win64 shadow area.
+ */
+static void tcg_out_vfparith_ool(TCGContext *s, OOLStub *t)
+{
+#ifdef _WIN64
+    int base = 32;
+#else
+    int base = 0;
+#endif
+
+    fpa_patch(t->jmp, s->code_ptr);
+    if (t->jmp2) {
+        fpa_patch(t->jmp2, s->code_ptr);
+    }
+    ool_save(s, t, base + sizeof(VFParithBuf));
+    tcg_out_st(s, TCG_TYPE_V128, t->a, TCG_REG_ESP,
+               base + offsetof(VFParithBuf, a));
+    tcg_out_st(s, TCG_TYPE_V128, t->b, TCG_REG_ESP,
+               base + offsetof(VFParithBuf, b));
+    tcg_out_st(s, TCG_TYPE_V128, t->c, TCG_REG_ESP,
+               base + offsetof(VFParithBuf, c));
+    tcg_out_mov(s, TCG_TYPE_PTR, tcg_target_call_iarg_regs[0], TCG_AREG0);
+    tcg_out_movi(s, TCG_TYPE_I32, tcg_target_call_iarg_regs[1], t->desc);
+    tcg_out_modrm_offset(s, OPC_LEA | P_REXW, tcg_target_call_iarg_regs[2],
+                         TCG_REG_ESP, base);
+    tcg_out_branch(s, 1, (const tcg_insn_unit *)tcg_vfparith_ref);
+    tcg_out_ld(s, TCG_TYPE_V128, t->rd, TCG_REG_ESP,
+               base + offsetof(VFParithBuf, r));
+    ool_restore(s, t, base + sizeof(VFParithBuf));
+    ool_jmp(s, t->ret);
+}
+
 static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
                            unsigned vecl, unsigned vece,
                            const TCGArg args[TCG_MAX_OP_ARGS],
@@ -3742,9 +4913,11 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
         insn = sars_insn[vece];
         goto gen_simd;
     case INDEX_op_x86_punpckl_vec:
+    case INDEX_op_zipl_vec:
         insn = punpckl_insn[vece];
         goto gen_simd;
     case INDEX_op_x86_punpckh_vec:
+    case INDEX_op_ziph_vec:
         insn = punpckh_insn[vece];
         goto gen_simd;
     case INDEX_op_x86_packss_vec:
@@ -3753,6 +4926,20 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
     case INDEX_op_x86_packus_vec:
         insn = packus_insn[vece];
         goto gen_simd;
+    case INDEX_op_x86_pshufb_vec:
+        insn = OPC_PSHUFB;
+        goto gen_simd;
+    case INDEX_op_dot2s_vec:
+        insn = OPC_PMADDWD;
+        goto gen_simd;
+    case INDEX_op_mulhrs_vec:
+        insn = OPC_PMULHRSW;
+        goto gen_simd;
+    case INDEX_op_x86_pblendvb_vec:
+        /* a0 = a3 bit 7 ? a2 : a1, per byte */
+        tcg_out_vex_modrm_type(s, OPC_VPBLENDVB, a0, a1, a2, type);
+        tcg_out8(s, (args[3] - TCG_REG_XMM0) << 4);
+        break;
     case INDEX_op_x86_vpshldv_vec:
         insn = vpshldv_insn[vece];
         a1 = a2;
@@ -3848,6 +5035,13 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
         insn = vpshldi_insn[vece];
         sub = args[3];
         goto gen_simd_imm8;
+    case INDEX_op_extract2_vec:
+        /* palignr a0, ah, al */
+        insn = OPC_PALIGNR;
+        a1 = args[2];
+        a2 = args[1];
+        sub = args[3];
+        goto gen_simd_imm8;
     case INDEX_op_x86_vgf2p8affineqb_vec:
         insn = OPC_VGF2P8AFFINEQB;
         sub = args[3];
@@ -3905,6 +5099,34 @@ static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
     case INDEX_op_mov_vec_i64:
         tcg_out_mov(s, TCG_TYPE_I64, a0, a1);
         break;
+    case INDEX_op_fparith_vec:
+        tcg_out_fparith(s, a0, a1, a2, args[3], args[4], args[6], args[7],
+                        args[8]);
+        break;
+
+    case INDEX_op_vfparith_vec:
+        tcg_out_vfparith(s, a0, a1, a2, args[3], args[4]);
+        break;
+
+    case INDEX_op_f32to64_vec:
+        tcg_out_f32to64(s, a0, a1);
+        break;
+    case INDEX_op_f64to32_vec:
+        tcg_out_f64to32(s, a0, a1, a2);
+        break;
+    case INDEX_op_qemu_ld_anc_vec:
+        tcg_out_qemu_anc(s, args, true);
+        break;
+    case INDEX_op_qemu_st_anc_vec:
+        tcg_out_qemu_anc(s, args, false);
+        break;
+    case INDEX_op_qemu_ld_vec:
+        tcg_out_qemu_ldst_vec(s, a0, a1, a2, true);
+        break;
+    case INDEX_op_qemu_st_vec:
+        tcg_out_qemu_ldst_vec(s, a0, a1, a2, false);
+        break;
+
     case INDEX_op_mov_vec:  /* Always emitted via tcg_out_mov.  */
     case INDEX_op_dup_vec:  /* Always emitted via tcg_out_dup_vec.  */
     default:
@@ -3962,6 +5184,12 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_x86_punpckh_vec:
     case INDEX_op_x86_vpshldi_vec:
     case INDEX_op_x86_vgf2p8affineqb_vec:
+    case INDEX_op_x86_pshufb_vec:
+    case INDEX_op_dot2s_vec:
+    case INDEX_op_mulhrs_vec:
+    case INDEX_op_zipl_vec:
+    case INDEX_op_ziph_vec:
+    case INDEX_op_extract2_vec:
         return C_O1_I2(x, x, x);
 
     case INDEX_op_abs_vec:
@@ -3979,9 +5207,26 @@ tcg_target_op_def(TCGOpcode op, TCGType type, unsigned flags)
         return C_O1_I3(x, 0, x, x);
 
     case INDEX_op_bitsel_vec:
+    case INDEX_op_x86_pblendvb_vec:
         return C_O1_I3(x, x, x, x);
     case INDEX_op_cmpsel_vec:
         return C_O1_I4(x, x, x, xO, x);
+    case INDEX_op_fparith_vec:
+        return C_O2_I4(x, r, x, x, x, 1);
+    case INDEX_op_vfparith_vec:
+        return C_O1_I3(x, x, x, x);
+    case INDEX_op_qemu_ld_vec:
+        return C_O1_I1(x, L);
+    case INDEX_op_f32to64_vec:
+        return C_O1_I1(x, r);
+    case INDEX_op_f64to32_vec:
+        return C_O1_I1(r, x);
+    case INDEX_op_qemu_ld_anc_vec:
+        return C_O1_I4(r, r, r, r, r);
+    case INDEX_op_qemu_st_anc_vec:
+        return C_O0_I5(r, r, r, r, r);
+    case INDEX_op_qemu_st_vec:
+        return C_O0_I2(x, L);
 
     default:
         return C_NotImplemented;
@@ -4104,9 +5349,67 @@ int tcg_can_emit_vec_op(TCGOpcode opc, TCGType type, unsigned vece)
     case INDEX_op_abs_vec:
         return vece <= MO_32 || have_avx512vl;
 
+    case INDEX_op_perm2_vec:
+        return type == TCG_TYPE_V128 ? -1 : 0;
+    case INDEX_op_dot2s_vec:
+        return type == TCG_TYPE_V128 && vece == MO_32;
+    case INDEX_op_dot2u_vec:
+        return type == TCG_TYPE_V128 && vece == MO_32 ? -1 : 0;
+    case INDEX_op_mulhrs_vec:
+        return vece == MO_16;
+    case INDEX_op_zipl_vec:
+    case INDEX_op_ziph_vec:
+        return type == TCG_TYPE_V128;
+
     default:
         return 0;
     }
+}
+
+/* vpshufb from each table, vpblendvb on index bit 4 */
+static void expand_vec_perm2(TCGv_vec v0, TCGv_vec a, TCGv_vec b,
+                             TCGv_vec idx)
+{
+    TCGv_vec m = tcg_temp_new_vec(TCG_TYPE_V128);
+    TCGv_vec ta = tcg_temp_new_vec(TCG_TYPE_V128);
+    TCGv_vec tb = tcg_temp_new_vec(TCG_TYPE_V128);
+
+    tcg_gen_shli_vec(MO_16, m, idx, 3);
+    vec_gen_3(INDEX_op_x86_pshufb_vec, TCG_TYPE_V128, MO_8,
+              tcgv_vec_arg(ta), tcgv_vec_arg(a), tcgv_vec_arg(idx));
+    vec_gen_3(INDEX_op_x86_pshufb_vec, TCG_TYPE_V128, MO_8,
+              tcgv_vec_arg(tb), tcgv_vec_arg(b), tcgv_vec_arg(idx));
+    vec_gen_4(INDEX_op_x86_pblendvb_vec, TCG_TYPE_V128, MO_8,
+              tcgv_vec_arg(v0), tcgv_vec_arg(ta), tcgv_vec_arg(tb),
+              tcgv_vec_arg(m));
+    tcg_temp_free_vec(m);
+    tcg_temp_free_vec(ta);
+    tcg_temp_free_vec(tb);
+}
+
+/*
+ * pmaddwd of the signed halves, less 2^16 times the sums of the
+ * products of each half with the sign mask of the other.
+ */
+static void expand_vec_dot2u(TCGType type, TCGv_vec v0, TCGv_vec a,
+                             TCGv_vec b)
+{
+    TCGv_vec t = tcg_temp_new_vec(type);
+    TCGv_vec u = tcg_temp_new_vec(type);
+
+    tcg_gen_sari_vec(MO_16, t, a, 15);
+    vec_gen_3(INDEX_op_dot2s_vec, type, MO_32,
+              tcgv_vec_arg(t), tcgv_vec_arg(t), tcgv_vec_arg(b));
+    tcg_gen_sari_vec(MO_16, u, b, 15);
+    vec_gen_3(INDEX_op_dot2s_vec, type, MO_32,
+              tcgv_vec_arg(u), tcgv_vec_arg(u), tcgv_vec_arg(a));
+    tcg_gen_add_vec(MO_32, t, t, u);
+    tcg_gen_shli_vec(MO_32, t, t, 16);
+    vec_gen_3(INDEX_op_dot2s_vec, type, MO_32,
+              tcgv_vec_arg(u), tcgv_vec_arg(a), tcgv_vec_arg(b));
+    tcg_gen_sub_vec(MO_32, v0, u, t);
+    tcg_temp_free_vec(t);
+    tcg_temp_free_vec(u);
 }
 
 static void gen_vgf2p8affineqb0(TCGType type, TCGv_vec v0,
@@ -4491,6 +5794,16 @@ void tcg_expand_vec_op(TCGOpcode opc, TCGType type, unsigned vece,
         expand_vec_cmpsel(type, vece, a0, a1, a2, a3, a4, a5);
         break;
 
+    case INDEX_op_perm2_vec:
+        a3 = va_arg(va, TCGArg);
+        expand_vec_perm2(v0, v1, temp_tcgv_vec(arg_temp(a2)),
+                         temp_tcgv_vec(arg_temp(a3)));
+        break;
+
+    case INDEX_op_dot2u_vec:
+        expand_vec_dot2u(type, v0, v1, temp_tcgv_vec(arg_temp(a2)));
+        break;
+
     default:
         break;
     }
@@ -4517,10 +5830,20 @@ static const int tcg_target_callee_save_regs[] = {
 #define PUSH_SIZE \
     ((1 + ARRAY_SIZE(tcg_target_callee_save_regs)) * sizeof(tcg_target_long))
 
+/* Saved and default MXCSR for fparith_vec, then XMM6-15 on Win64 */
+#define FPA_FRAME_OFS \
+    (TCG_STATIC_CALL_ARGS_SIZE + TCG_STATIC_FRAME_SIZE)
+#ifdef _WIN64
+#define FPA_FRAME_SIZE  (16 + 10 * 16)
+#else
+#define FPA_FRAME_SIZE  16
+#endif
+
 #define FRAME_SIZE \
     ((PUSH_SIZE \
       + TCG_STATIC_CALL_ARGS_SIZE \
-      + CPU_TEMP_BUF_NLONGS * sizeof(long) \
+      + TCG_STATIC_FRAME_SIZE \
+      + FPA_FRAME_SIZE \
       + TCG_TARGET_STACK_ALIGN - 1) \
      & ~(TCG_TARGET_STACK_ALIGN - 1))
 
@@ -4534,7 +5857,7 @@ static void tcg_target_qemu_prologue(TCGContext *s)
     /* Reserve some stack space, also for TCG temps.  */
     stack_addend = FRAME_SIZE - PUSH_SIZE;
     tcg_set_frame(s, TCG_REG_CALL_STACK, TCG_STATIC_CALL_ARGS_SIZE,
-                  CPU_TEMP_BUF_NLONGS * sizeof(long));
+                  TCG_STATIC_FRAME_SIZE);
 
     /* Save all callee saved registers.  */
     for (i = 0; i < ARRAY_SIZE(tcg_target_callee_save_regs); i++) {
@@ -4557,6 +5880,23 @@ static void tcg_target_qemu_prologue(TCGContext *s)
 
     tcg_out_mov(s, TCG_TYPE_PTR, TCG_AREG0, tcg_target_call_iarg_regs[0]);
     tcg_out_addi(s, TCG_REG_ESP, -stack_addend);
+
+    /* fparith_vec runs with MXCSR round to nearest, masked, no FTZ/DAZ */
+    if (TCG_TARGET_HAS_fparith_vec) {
+        tcg_out_modrm_offset(s, OPC_MXCSR, 3, TCG_REG_ESP, FPA_FRAME_OFS);
+        tcg_out_sti(s, TCG_TYPE_I32, 0x1f80, TCG_REG_ESP, FPA_FRAME_OFS + 4);
+        tcg_out_modrm_offset(s, OPC_MXCSR, 2, TCG_REG_ESP, FPA_FRAME_OFS + 4);
+    }
+#ifdef _WIN64
+    /* XMM6-15 are call-saved on Win64; all are used once AVX is. */
+    if (have_avx1) {
+        for (i = 0; i < 10; i++) {
+            tcg_out_vex_modrm_offset(s, OPC_MOVDQU_WxVx, TCG_REG_XMM6 + i, 0,
+                                     TCG_REG_ESP, FPA_FRAME_OFS + 16 + i * 16);
+        }
+    }
+#endif
+
     /* jmp *tb.  */
     tcg_out_modrm(s, OPC_GRP5, EXT5_JMPN_Ev, tcg_target_call_iarg_regs[1]);
 
@@ -4569,6 +5909,18 @@ static void tcg_target_qemu_prologue(TCGContext *s)
 
     /* TB epilogue */
     tb_ret_addr = tcg_splitwx_to_rx(s->code_ptr);
+
+#ifdef _WIN64
+    if (have_avx1) {
+        for (i = 0; i < 10; i++) {
+            tcg_out_vex_modrm_offset(s, OPC_MOVDQU_VxWx, TCG_REG_XMM6 + i, 0,
+                                     TCG_REG_ESP, FPA_FRAME_OFS + 16 + i * 16);
+        }
+    }
+#endif
+    if (TCG_TARGET_HAS_fparith_vec) {
+        tcg_out_modrm_offset(s, OPC_MXCSR, 2, TCG_REG_ESP, FPA_FRAME_OFS);
+    }
 
     tcg_out_addi(s, TCG_REG_CALL_STACK, stack_addend);
 
@@ -4583,7 +5935,8 @@ static void tcg_target_qemu_prologue(TCGContext *s)
 
 static void tcg_out_tb_start(TCGContext *s)
 {
-    /* nothing to do */
+    ool_head = NULL;
+    ool_tail = &ool_head;
 }
 
 static void tcg_out_nop_fill(tcg_insn_unit *p, int count)
@@ -4603,6 +5956,7 @@ static void tcg_target_init(TCGContext *s)
         tcg_target_available_regs[TCG_TYPE_V256] = ALL_VECTOR_REGS;
     }
 
+    /* Win64 saves only the low half of XMM6-15 across calls. */
     tcg_target_call_clobber_regs = ALL_VECTOR_REGS;
     tcg_regset_set_reg(tcg_target_call_clobber_regs, TCG_REG_EAX);
     tcg_regset_set_reg(tcg_target_call_clobber_regs, TCG_REG_EDX);
@@ -4619,19 +5973,6 @@ static void tcg_target_init(TCGContext *s)
     s->reserved_regs = 0;
     tcg_regset_set_reg(s->reserved_regs, TCG_REG_CALL_STACK);
     tcg_regset_set_reg(s->reserved_regs, TCG_TMP_VEC);
-#ifdef _WIN64
-    /* These are call saved, and we don't save them, so don't use them. */
-    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM6);
-    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM7);
-    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM8);
-    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM9);
-    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM10);
-    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM11);
-    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM12);
-    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM13);
-    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM14);
-    tcg_regset_set_reg(s->reserved_regs, TCG_REG_XMM15);
-#endif
 }
 
 typedef struct {

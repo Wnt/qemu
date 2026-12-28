@@ -36,6 +36,7 @@
 #include "qemu/atomic128.h"
 #include "spr_common.h"
 #include "power8-pmu.h"
+#include "helper_regs.h"
 
 #include "qemu/qemu-print.h"
 #include "qapi/error.h"
@@ -81,6 +82,8 @@ static TCGv cpu_reserve_val2;
 #endif
 static TCGv cpu_fpscr;
 static TCGv_i32 cpu_access_type;
+
+static void native_fp_init(void);
 
 void ppc_translate_init(void)
 {
@@ -161,12 +164,30 @@ void ppc_translate_init(void)
     cpu_fpscr = tcg_global_mem_new(tcg_env,
                                    offsetof(CPUPPCState, fpscr), "fpscr");
 
+    native_fp_init();
+
     cpu_access_type = tcg_global_mem_new_i32(tcg_env,
                                              offsetof(CPUPPCState, access_type),
                                              "access_type");
 }
 
 /* internal defines */
+/* Out-of-line helper sequence of an inline FP op, see fp-impl.c.inc */
+typedef struct NativeFPSlow {
+    TCGLabel *label;
+    target_ulong next;
+    void *helper;
+    uint8_t kind, frt, x, y, z;
+} NativeFPSlow;
+
+/* An anchor of FP loads and stores off one base, see fp-impl.c.inc */
+typedef struct FPAnchor {
+    TCGv_ptr e, p;
+    TCGv_i64 pg;
+    target_ulong last;
+    int ra;
+} FPAnchor;
+
 struct DisasContext {
     DisasContextBase base;
     bool fetch_shadow;
@@ -206,6 +227,12 @@ struct DisasContext {
     uint32_t flags;
     uint64_t insns_flags;
     uint64_t insns_flags2;
+    bool fp_fast;
+    int n_nfp;
+    NativeFPSlow nfp[64];
+    bool anc_on;
+    FPAnchor anc[4];
+    target_ulong anc_seen[32];
 };
 
 #define DISAS_EXIT         DISAS_TARGET_0  /* exit to main loop, pc updated */
@@ -2536,8 +2563,28 @@ static inline void gen_check_tlb_flush(DisasContext *ctx, bool global)
         ctx->base.is_jmp = DISAS_EXIT_UPDATE;
     }
 }
+
+/* Complete a pending TLB flush, leaving the TB only when one was pending */
+static inline void gen_check_pending_tlb_flush(DisasContext *ctx)
+{
+    TCGv_i32 t;
+    TCGLabel *l;
+
+    if (!ctx->lazy_tlb_flush) {
+        return;
+    }
+    l = gen_new_label();
+    t = tcg_temp_new_i32();
+    tcg_gen_ld_i32(t, tcg_env, offsetof(CPUPPCState, tlb_need_flush));
+    tcg_gen_brcondi_i32(TCG_COND_EQ, t, 0, l);
+    gen_helper_check_tlb_flush_global(tcg_env);
+    gen_update_nip(ctx, ctx->base.pc_next);
+    tcg_gen_exit_tb(NULL, 0);
+    gen_set_label(l);
+}
 #else
 static inline void gen_check_tlb_flush(DisasContext *ctx, bool global) { }
+static inline void gen_check_pending_tlb_flush(DisasContext *ctx) { }
 #endif
 
 #if defined(TARGET_PPC64)
@@ -2707,6 +2754,23 @@ static void gen_lookup_and_goto_ptr(DisasContext *ctx)
     }
 }
 
+/*
+ * A branch to cpu_nip that changes nothing else: the next TB has this
+ * TB's hflags and cs_base, so the jump cache can be probed inline.
+ */
+static void gen_branch_lookup_and_goto_ptr(DisasContext *ctx)
+{
+    if (unlikely(ctx->singlestep_flags) ||
+        (tb_cflags(ctx->base.tb) & CF_NO_GOTO_PTR)) {
+        gen_lookup_and_goto_ptr(ctx);
+    } else {
+        TCGv_i64 pc = tcg_temp_new_i64();
+
+        tcg_gen_extu_tl_i64(pc, cpu_nip);
+        translator_lookup_and_goto_ptr(&ctx->base, pc);
+    }
+}
+
 /***                                Branch                                 ***/
 static void gen_goto_tb(DisasContext *ctx, unsigned tb_slot_idx,
                         target_ulong dest)
@@ -2721,7 +2785,7 @@ static void gen_goto_tb(DisasContext *ctx, unsigned tb_slot_idx,
         tcg_gen_exit_tb(ctx->base.tb, tb_slot_idx);
     } else {
         tcg_gen_movi_tl(cpu_nip, dest & ~3);
-        gen_lookup_and_goto_ptr(ctx);
+        gen_branch_lookup_and_goto_ptr(ctx);
     }
 }
 
@@ -3985,17 +4049,45 @@ static inline void get_fpr(TCGv_i64 dst, int regno)
     tcg_gen_ld_i64(dst, tcg_env, fpr_offset(regno));
 }
 
+/* The CPU being translated has VSX: FPRs are halves of the VSRs */
+static __thread bool fpr_in_vsr;
+
+/*
+ * FPRs written in the TB so far as singles (by the inline single ops and
+ * single loads), unless the CPU has VSX or DFP
+ */
+static __thread uint32_t fpr_single;
+static __thread bool fpr_single_on;
+
+/*
+ * Before PowerISA v3.1 the result of doubleword 1 of the VSR
+ * corresponding to the target FPR was undefined. However,
+ * most (if not all) real hardware were setting the result to 0.
+ * Starting at ISA v3.1, the result for doubleword 1 is now defined
+ * to be 0.  Without VSX nothing reads it.
+ */
+static inline void clear_fpr_dw1(int regno)
+{
+    if (fpr_in_vsr) {
+        tcg_gen_st_i64(tcg_constant_i64(0), tcg_env,
+                       vsr64_offset(regno, false));
+    }
+}
+
 static inline void set_fpr(int regno, TCGv_i64 src)
 {
+    fpr_single &= ~(1u << regno);
     tcg_gen_st_i64(src, tcg_env, fpr_offset(regno));
-    /*
-     * Before PowerISA v3.1 the result of doubleword 1 of the VSR
-     * corresponding to the target FPR was undefined. However,
-     * most (if not all) real hardware were setting the result to 0.
-     * Starting at ISA v3.1, the result for doubleword 1 is now defined
-     * to be 0.
-     */
-    tcg_gen_st_i64(tcg_constant_i64(0), tcg_env, vsr64_offset(regno, false));
+    clear_fpr_dw1(regno);
+}
+
+/* set_fpr of a value that is a single if FPR from is one */
+static inline void set_fpr_like(int regno, TCGv_i64 src, int from)
+{
+    uint32_t sgl = fpr_single >> from & 1;
+
+    set_fpr(regno, src);
+    fpr_single |= sgl << regno;
 }
 
 /*
@@ -5121,6 +5213,9 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->hv = (hflags >> HFLAGS_HV) & 1;
     ctx->insns_flags = env->insns_flags;
     ctx->insns_flags2 = env->insns_flags2;
+    fpr_in_vsr = env->insns_flags2 & PPC2_VSX;
+    fpr_single_on = !(env->insns_flags2 & (PPC2_VSX | PPC2_DFP));
+    fpr_single = 0;
     ctx->access_type = -1;
     ctx->need_access_type = !mmu_is_64bit(env->mmu_model);
     ctx->le_mode = (hflags >> HFLAGS_LE) & 1;
@@ -5150,6 +5245,9 @@ static void ppc_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
     ctx->pmc_other = (hflags >> HFLAGS_PMC_OTHER) & 1;
     ctx->pmu_insn_cnt = (hflags >> HFLAGS_INSN_CNT) & 1;
     ctx->bhrb_enable = (hflags >> HFLAGS_BHRB_ENABLE) & 1;
+    ctx->fp_fast = (hflags >> HFLAGS_FP_FAST) & 1;
+    ctx->n_nfp = 0;
+    native_anchor_init(ctx);
 
     ctx->singlestep_flags = 0;
     if ((hflags >> HFLAGS_SE) & 1) {
@@ -5534,7 +5632,7 @@ static void ppc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
     }
 }
 
-static void ppc_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
+static void ppc_tr_tb_exit(DisasContextBase *dcbase, CPUState *cs)
 {
     DisasContext *ctx = container_of(dcbase, DisasContext, base);
     DisasJumpType is_jmp = ctx->base.is_jmp;
@@ -5609,6 +5707,14 @@ static void ppc_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
     default:
         g_assert_not_reached();
     }
+}
+
+static void ppc_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
+{
+    DisasContext *ctx = container_of(dcbase, DisasContext, base);
+
+    ppc_tr_tb_exit(dcbase, cs);
+    native_fp_emit_slow_paths(ctx);
 }
 
 static const TranslatorOps ppc_tr_ops = {

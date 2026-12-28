@@ -93,7 +93,7 @@ static void dbdma_cmdptr_load(DBDMA_channel *ch)
 {
     DBDMA_DPRINTFCH(ch, "dbdma_cmdptr_load 0x%08x\n",
                     ch->regs[DBDMA_CMDPTR_LO]);
-    dma_memory_read(&address_space_memory, ch->regs[DBDMA_CMDPTR_LO],
+    dma_memory_read(ch->io.as, ch->regs[DBDMA_CMDPTR_LO],
                     &ch->current, sizeof(dbdma_cmd), MEMTXATTRS_UNSPECIFIED);
 }
 
@@ -103,7 +103,7 @@ static void dbdma_cmdptr_save(DBDMA_channel *ch)
                     ch->regs[DBDMA_CMDPTR_LO],
                     le16_to_cpu(ch->current.xfer_status),
                     le16_to_cpu(ch->current.res_count));
-    dma_memory_write(&address_space_memory, ch->regs[DBDMA_CMDPTR_LO],
+    dma_memory_write(ch->io.as, ch->regs[DBDMA_CMDPTR_LO],
                      &ch->current, sizeof(dbdma_cmd), MEMTXATTRS_UNSPECIFIED);
 }
 
@@ -115,6 +115,17 @@ static void kill_channel(DBDMA_channel *ch)
     ch->regs[DBDMA_STATUS] &= ~ACTIVE;
 
     qemu_irq_raise(ch->irq);
+}
+
+/*
+ * ChannelStatus bits 7:4 (s7-s4) are the attached device's status lines.
+ * Wait/Branch/Int conditions compare them only on channels whose device
+ * publishes them through DBDMA_set_devstat(); elsewhere they read as zero,
+ * which the hardware would not show, so keep the low-nibble compare.
+ */
+static uint16_t devstat_sel_mask(DBDMA_channel *ch)
+{
+    return ch->devstat_driven ? DEVSTAT : 0x0f;
 }
 
 static void conditional_interrupt(DBDMA_channel *ch)
@@ -140,8 +151,8 @@ static void conditional_interrupt(DBDMA_channel *ch)
 
     status = ch->regs[DBDMA_STATUS] & DEVSTAT;
 
-    sel_mask = (ch->regs[DBDMA_INTR_SEL] >> 16) & 0x0f;
-    sel_value = ch->regs[DBDMA_INTR_SEL] & 0x0f;
+    sel_mask = (ch->regs[DBDMA_INTR_SEL] >> 16) & devstat_sel_mask(ch);
+    sel_value = ch->regs[DBDMA_INTR_SEL] & devstat_sel_mask(ch);
 
     cond = (status & sel_mask) == (sel_value & sel_mask);
 
@@ -181,8 +192,8 @@ static int conditional_wait(DBDMA_channel *ch)
 
     status = ch->regs[DBDMA_STATUS] & DEVSTAT;
 
-    sel_mask = (ch->regs[DBDMA_WAIT_SEL] >> 16) & 0x0f;
-    sel_value = ch->regs[DBDMA_WAIT_SEL] & 0x0f;
+    sel_mask = (ch->regs[DBDMA_WAIT_SEL] >> 16) & devstat_sel_mask(ch);
+    sel_value = ch->regs[DBDMA_WAIT_SEL] & devstat_sel_mask(ch);
 
     cond = (status & sel_mask) == (sel_value & sel_mask);
 
@@ -247,8 +258,8 @@ static void conditional_branch(DBDMA_channel *ch)
 
     status = ch->regs[DBDMA_STATUS] & DEVSTAT;
 
-    sel_mask = (ch->regs[DBDMA_BRANCH_SEL] >> 16) & 0x0f;
-    sel_value = ch->regs[DBDMA_BRANCH_SEL] & 0x0f;
+    sel_mask = (ch->regs[DBDMA_BRANCH_SEL] >> 16) & devstat_sel_mask(ch);
+    sel_value = ch->regs[DBDMA_BRANCH_SEL] & devstat_sel_mask(ch);
 
     cond = (status & sel_mask) == (sel_value & sel_mask);
 
@@ -371,7 +382,7 @@ static void load_word(DBDMA_channel *ch, int key, uint32_t addr,
         return;
     }
 
-    dma_memory_read(&address_space_memory, addr, &current->cmd_dep, len,
+    dma_memory_read(ch->io.as, addr, &current->cmd_dep, len,
                     MEMTXATTRS_UNSPECIFIED);
 
     if (conditional_wait(ch))
@@ -404,7 +415,7 @@ static void store_word(DBDMA_channel *ch, int key, uint32_t addr,
         return;
     }
 
-    dma_memory_write(&address_space_memory, addr, &current->cmd_dep, len,
+    dma_memory_write(ch->io.as, addr, &current->cmd_dep, len,
                      MEMTXATTRS_UNSPECIFIED);
 
     if (conditional_wait(ch))
@@ -557,6 +568,23 @@ static void DBDMA_run_bh(void *opaque)
     DBDMA_DPRINTF("<- DBDMA_run_bh\n");
 }
 
+/* Publish a device's status lines s7-s0 for the channel it owns */
+void DBDMA_set_devstat(void *dbdma, int nchan, uint8_t devstat)
+{
+    DBDMAState *s = dbdma;
+    DBDMA_channel *ch = &s->channels[nchan];
+    uint32_t old = ch->regs[DBDMA_STATUS];
+
+    ch->devstat_driven = true;
+    ch->regs[DBDMA_STATUS] = (old & ~(uint32_t)DEVSTAT) | devstat;
+
+    /* let a channel parked on a wait continue now */
+    if (ch->regs[DBDMA_STATUS] != old &&
+        (ch->regs[DBDMA_STATUS] & RUN) && (ch->regs[DBDMA_STATUS] & ACTIVE)) {
+        DBDMA_kick(s);
+    }
+}
+
 void DBDMA_kick(DBDMAState *dbdma)
 {
     qemu_bh_schedule(dbdma->bh);
@@ -578,6 +606,16 @@ void DBDMA_register_channel(void *dbdma, int nchan, qemu_irq irq,
     ch->rw = rw;
     ch->flush = flush;
     ch->io.opaque = opaque;
+}
+
+/* Bus addresses of every channel resolve in @as */
+void DBDMA_set_address_space(DBDMAState *dbdma, AddressSpace *as)
+{
+    int i;
+
+    for (i = 0; i < DBDMA_CHANNELS; i++) {
+        dbdma->channels[i].io.as = as;
+    }
 }
 
 static void dbdma_control_write(DBDMA_channel *ch)
@@ -639,6 +677,16 @@ static void dbdma_control_write(DBDMA_channel *ch)
         status = (status & ~PAUSE) | (value & PAUSE);
         DBDMA_DPRINTFCH(ch, " %sing PAUSE !\n",
                         (value & PAUSE) ? "sett" : "clear");
+    }
+
+    /*
+     * The device status bits s0-s7 are software writable through the same
+     * mask/value protocol. Mac OS X stops its I2S output ring by setting
+     * s0, which the ring's branch-if-s0-set hook turns into a stop.
+     */
+    if (mask & DEVSTAT) {
+        status = (status & ~(uint32_t)(mask & DEVSTAT)) |
+                 (value & mask & DEVSTAT);
     }
 
     /* FLUSH is its own thing */
@@ -709,6 +757,13 @@ static void dbdma_write(void *opaque, hwaddr addr,
     DBDMA_DPRINTFCH(ch, "channel 0x%x reg 0x%x\n",
                     (uint32_t)addr >> DBDMA_CHANNEL_SHIFT, reg);
 
+    if (reg >= DBDMA_REGS) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "dbdma: write to unimplemented register 0x%"
+                      HWADDR_PRIx " <= 0x%08" PRIx64 "\n", addr, value);
+        return;
+    }
+
     /* cmdptr cannot be modified if channel is ACTIVE */
 
     if (reg == DBDMA_CMDPTR_LO && (ch->regs[DBDMA_STATUS] & ACTIVE)) {
@@ -757,6 +812,15 @@ static uint64_t dbdma_read(void *opaque, hwaddr addr,
     DBDMAState *s = opaque;
     DBDMA_channel *ch = &s->channels[channel];
     int reg = (addr - (channel << DBDMA_CHANNEL_SHIFT)) >> 2;
+
+    if (reg >= DBDMA_REGS) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "dbdma: read from unimplemented register 0x%"
+                      HWADDR_PRIx "\n", addr);
+        return 0;
+    }
+
+    value = ch->regs[reg];
 
     switch(reg) {
     case DBDMA_CONTROL:
@@ -864,7 +928,20 @@ static void mac_dbdma_reset(DeviceState *d)
     int i;
 
     for (i = 0; i < DBDMA_CHANNELS; i++) {
-        memset(s->channels[i].regs, 0, DBDMA_SIZE);
+        DBDMA_channel *ch = &s->channels[i];
+
+        memset(ch->regs, 0, DBDMA_SIZE);
+        /*
+         * A channel reset mid-transfer (an armed, unfed ring) must not keep
+         * io.processing, which only dma_end() clears and which blocks the
+         * channel from ever running again.
+         */
+        ch->io.processing = false;
+        ch->io.addr = 0;
+        ch->io.len = 0;
+        ch->io.is_last = 0;
+        ch->io.is_dma_out = 0;
+        ch->io.dma_end = NULL;
     }
 }
 
@@ -906,6 +983,7 @@ static void mac_dbdma_init(Object *obj)
         ch->flush = dbdma_unassigned_flush;
         ch->channel = i;
         ch->io.channel = ch;
+        ch->io.as = &address_space_memory;
     }
 
     memory_region_init_io(&s->mem, obj, &dbdma_ops, s, "dbdma", 0x1000);

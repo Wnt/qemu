@@ -40,6 +40,36 @@
 #else
 #define TCG_TARGET_MAYBE_vec            1
 #endif
+#ifndef TCG_TARGET_HAS_fparith_vec
+#define TCG_TARGET_HAS_fparith_vec      0
+#endif
+#ifndef TCG_TARGET_HAS_vfparith_vec
+#define TCG_TARGET_HAS_vfparith_vec     0
+#endif
+#ifndef TCG_TARGET_HAS_perm2_vec
+#define TCG_TARGET_HAS_perm2_vec        0
+#endif
+#ifndef TCG_TARGET_HAS_dot2_vec
+#define TCG_TARGET_HAS_dot2_vec         0
+#endif
+#ifndef TCG_TARGET_HAS_mulhrs_vec
+#define TCG_TARGET_HAS_mulhrs_vec       0
+#endif
+#ifndef TCG_TARGET_HAS_zip_vec
+#define TCG_TARGET_HAS_zip_vec          0
+#endif
+#ifndef TCG_TARGET_HAS_extract2_vec
+#define TCG_TARGET_HAS_extract2_vec     0
+#endif
+#ifndef TCG_TARGET_HAS_qemu_anc_vec
+#define TCG_TARGET_HAS_qemu_anc_vec     0
+#endif
+#ifndef TCG_TARGET_HAS_qemu_ldst_vec
+#define TCG_TARGET_HAS_qemu_ldst_vec    0
+#endif
+#ifndef TCG_TARGET_HAS_fcvt_vec
+#define TCG_TARGET_HAS_fcvt_vec         0
+#endif
 #ifndef TCG_TARGET_HAS_v64
 #define TCG_TARGET_HAS_v64              0
 #endif

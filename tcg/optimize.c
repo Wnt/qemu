@@ -36,6 +36,7 @@ typedef struct MemCopyInfo {
     QSIMPLEQ_ENTRY (MemCopyInfo) next;
     TCGTemp *ts;
     TCGType type;
+    unsigned seq;
 } MemCopyInfo;
 
 typedef struct TempOptInfo {
@@ -54,6 +55,7 @@ typedef struct OptContext {
 
     IntervalTreeRoot mem_copy;
     QSIMPLEQ_HEAD(, MemCopyInfo) mem_free;
+    unsigned mem_seq;
 
     /* In flight values from optimization. */
     TCGType type;
@@ -192,6 +194,23 @@ static void remove_mem_copy_all(OptContext *ctx)
     tcg_debug_assert(interval_tree_is_empty(&ctx->mem_copy));
 }
 
+/*
+ * Vector registers do not survive a call or the slow path of a guest
+ * memory access: forget the vector copies, so that a later load of the
+ * memory is a load rather than a spill and a reload of the temp.
+ */
+static void remove_mem_copy_vec(OptContext *ctx)
+{
+    MemCopyInfo *mc, *next;
+
+    for (mc = mem_copy_first(ctx, 0, -1); mc; mc = next) {
+        next = mem_copy_next(mc, 0, -1);
+        if (mc->type >= TCG_TYPE_V64) {
+            remove_mem_copy(ctx, mc);
+        }
+    }
+}
+
 static TCGTemp *find_better_copy(TCGTemp *ts)
 {
     TCGTemp *i, *ret;
@@ -257,11 +276,39 @@ static void reset_temp(OptContext *ctx, TCGArg arg)
     reset_ts(ctx, arg_temp(arg));
 }
 
+/*
+ * Keep the last few V64 copies (the FPRs of the scalar FP ops), as many
+ * as the vector registers an op with many scratch registers leaves:
+ * older ones would be spilled.
+ */
+static void limit_mem_copy_v64(OptContext *ctx)
+{
+    int max = tcg_vector_regs() - 12;
+    MemCopyInfo *mc, *old = NULL;
+    int n = 0;
+
+    for (mc = mem_copy_first(ctx, 0, -1); mc; mc = mem_copy_next(mc, 0, -1)) {
+        if (mc->type == TCG_TYPE_V64) {
+            n++;
+            if (!old || mc->seq < old->seq) {
+                old = mc;
+            }
+        }
+    }
+    if (n >= MAX(max, 1)) {
+        remove_mem_copy(ctx, old);
+    }
+}
+
 static void record_mem_copy(OptContext *ctx, TCGType type,
                             TCGTemp *ts, intptr_t start, intptr_t last)
 {
     MemCopyInfo *mc;
     TempOptInfo *ti;
+
+    if (type == TCG_TYPE_V64) {
+        limit_mem_copy_v64(ctx);
+    }
 
     mc = QSIMPLEQ_FIRST(&ctx->mem_free);
     if (mc) {
@@ -274,6 +321,7 @@ static void record_mem_copy(OptContext *ctx, TCGType type,
     mc->itree.start = start;
     mc->itree.last = last;
     mc->type = type;
+    mc->seq = ctx->mem_seq++;
     interval_tree_insert(&mc->itree, &ctx->mem_copy);
 
     ts = find_better_copy(ts);
@@ -1588,6 +1636,8 @@ static bool fold_call(OptContext *ctx, TCGOp *op)
     /* If the function has side effects, reset mem data. */
     if (!(flags & TCG_CALL_NO_SIDE_EFFECTS)) {
         remove_mem_copy_all(ctx);
+    } else {
+        remove_mem_copy_vec(ctx);
     }
 
     /* Reset temp data for outputs. */
@@ -2503,6 +2553,7 @@ static bool fold_qemu_ld_1reg(OptContext *ctx, TCGOp *op)
 
     /* Opcodes that touch guest memory stop the mb optimization.  */
     ctx->prev_mb = NULL;
+    remove_mem_copy_vec(ctx);
 
     return fold_masks_zs(ctx, op, z_mask, s_mask);
 }
@@ -2511,6 +2562,7 @@ static bool fold_qemu_ld_2reg(OptContext *ctx, TCGOp *op)
 {
     /* Opcodes that touch guest memory stop the mb optimization.  */
     ctx->prev_mb = NULL;
+    remove_mem_copy_vec(ctx);
     return finish_folding(ctx, op);
 }
 
@@ -2518,7 +2570,15 @@ static bool fold_qemu_st(OptContext *ctx, TCGOp *op)
 {
     /* Opcodes that touch guest memory stop the mb optimization.  */
     ctx->prev_mb = NULL;
+    remove_mem_copy_vec(ctx);
     return true;
+}
+
+/* Anchored accesses keep the vector copies: they do not clobber */
+static bool fold_qemu_anc(OptContext *ctx, TCGOp *op)
+{
+    ctx->prev_mb = NULL;
+    return finish_folding(ctx, op);
 }
 
 static bool fold_remainder(OptContext *ctx, TCGOp *op)
@@ -3332,11 +3392,17 @@ void tcg_optimize(TCGContext *s)
             done = fold_qemu_ld_1reg(&ctx, op);
             break;
         case INDEX_op_qemu_ld2:
+        case INDEX_op_qemu_ld_vec:
             done = fold_qemu_ld_2reg(&ctx, op);
             break;
         case INDEX_op_qemu_st:
         case INDEX_op_qemu_st2:
+        case INDEX_op_qemu_st_vec:
             done = fold_qemu_st(&ctx, op);
+            break;
+        case INDEX_op_qemu_ld_anc_vec:
+        case INDEX_op_qemu_st_anc_vec:
+            done = fold_qemu_anc(&ctx, op);
             break;
         case INDEX_op_rems:
         case INDEX_op_remu:

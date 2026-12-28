@@ -41,9 +41,17 @@ static bool trans_LVX(DisasContext *ctx, arg_X *a)
     REQUIRE_INSNS_FLAGS(ctx, ALTIVEC);
     REQUIRE_VECTOR(ctx);
     gen_set_access_type(ctx, ACCESS_INT);
-    avr = tcg_temp_new_i128();
     EA = do_ea_calc(ctx, a->ra, cpu_gpr[a->rb]);
     tcg_gen_andi_tl(EA, EA, ~0xf);
+    if (native_vmxint_on && tcg_can_emit_qemu_ldst_vec()) {
+        TCGv_vec v = tcg_temp_new_vec(TCG_TYPE_V128);
+
+        tcg_gen_qemu_ld_vec(v, EA, ctx->mem_idx,
+                            DEF_MEMOP(MO_128 | MO_ATOM_IFALIGN_PAIR));
+        tcg_gen_st_vec(v, tcg_env, avr_full_offset(a->rt));
+        return true;
+    }
+    avr = tcg_temp_new_i128();
     tcg_gen_qemu_ld_i128(avr, EA, ctx->mem_idx,
                          DEF_MEMOP(MO_128 | MO_ATOM_IFALIGN_PAIR));
     set_avr_full(a->rt, avr);
@@ -64,9 +72,17 @@ static bool trans_STVX(DisasContext *ctx, arg_STVX *a)
     REQUIRE_INSNS_FLAGS(ctx, ALTIVEC);
     REQUIRE_VECTOR(ctx);
     gen_set_access_type(ctx, ACCESS_INT);
-    avr = tcg_temp_new_i128();
     EA = do_ea_calc(ctx, a->ra, cpu_gpr[a->rb]);
     tcg_gen_andi_tl(EA, EA, ~0xf);
+    if (native_vmxint_on && tcg_can_emit_qemu_ldst_vec()) {
+        TCGv_vec v = tcg_temp_new_vec(TCG_TYPE_V128);
+
+        tcg_gen_ld_vec(v, tcg_env, avr_full_offset(a->rt));
+        tcg_gen_qemu_st_vec(v, EA, ctx->mem_idx,
+                            DEF_MEMOP(MO_128 | MO_ATOM_IFALIGN_PAIR));
+        return true;
+    }
+    avr = tcg_temp_new_i128();
     get_avr_full(avr, a->rt);
     tcg_gen_qemu_st_i128(avr, EA, ctx->mem_idx,
                          DEF_MEMOP(MO_128 | MO_ATOM_IFALIGN_PAIR));
@@ -314,11 +330,49 @@ static void glue(gen_, name)(DisasContext *ctx)                         \
     gen_helper_##name(cpu_gpr[rD(ctx->opcode)], cpu_gpr[rA(ctx->opcode)], rb); \
 }
 
-static bool do_vmrg(DisasContext *ctx, arg_VX *a,
+enum { VPK_US, VPK_SU, VPK_SS, VPK_PX };
+enum { VSUM_UB, VSUM_SB, VSUM_SH };
+enum {
+    VP_MRGB, VP_MRGH, VP_MRGW, VP_UPKH, VP_UPKPX, VP_PKM, VP_PKS,
+    VP_PKUWUS, VP_PKPX, VP_SUM4, VP_SUMS, VP_SO, VP_N
+};
+
+static bool vmxperm(int op);
+static void gen_vmrg_i64(int vrt, int vra, int vrb, unsigned vece, bool hi);
+static void gen_vpkum_i64(int vrt, int vra, int vrb, unsigned vece);
+static void gen_vpk_vec(int vrt, int vra, int vrb, unsigned vece, int kind);
+static void gen_vsum4_vec(int vrt, int vra, int vrb, int kind);
+static void gen_vsum2sws_i64(int vrt, int vra, int vrb);
+static void gen_vsumsws_i64(int vrt, int vra, int vrb);
+static void gen_vso_i64(int vrt, int vra, int vrb, bool left);
+
+static bool do_vmrg(DisasContext *ctx, arg_VX *a, unsigned vece, bool hi,
                     void (*helper)(TCGv_ptr, TCGv_ptr, TCGv_ptr))
 {
+    static const TCGOpcode list[] = {
+        INDEX_op_zipl_vec, INDEX_op_ziph_vec, 0
+    };
     TCGv_ptr ra, rb, rd;
     REQUIRE_VECTOR(ctx);
+    /* host order: vB elements even, vA odd */
+    if (native_vmxint_on && !HOST_BIG_ENDIAN
+        && tcg_op_supported(INDEX_op_add_vec, TCG_TYPE_V128, 0)
+        && tcg_can_emit_vecop_list(list, TCG_TYPE_V128, vece)) {
+        const TCGOpcode *hold = tcg_swap_vecop_list(list);
+        TCGv_vec va = tcg_temp_new_vec(TCG_TYPE_V128);
+        TCGv_vec vb = tcg_temp_new_vec(TCG_TYPE_V128);
+
+        tcg_gen_ld_vec(va, tcg_env, avr_full_offset(a->vra));
+        tcg_gen_ld_vec(vb, tcg_env, avr_full_offset(a->vrb));
+        tcg_gen_zip_vec(vece, va, vb, va, hi);
+        tcg_gen_st_vec(va, tcg_env, avr_full_offset(a->vrt));
+        tcg_swap_vecop_list(hold);
+        return true;
+    }
+    if (vmxperm(vece == MO_8 ? VP_MRGB : vece == MO_16 ? VP_MRGH : VP_MRGW)) {
+        gen_vmrg_i64(a->vrt, a->vra, a->vrb, vece, hi);
+        return true;
+    }
     ra = gen_avr_ptr(a->vra);
     rb = gen_avr_ptr(a->vrb);
     rd = gen_avr_ptr(a->vrt);
@@ -326,12 +380,12 @@ static bool do_vmrg(DisasContext *ctx, arg_VX *a,
     return true;
 }
 
-TRANS_FLAGS(ALTIVEC, VMRGHB, do_vmrg, gen_helper_VMRGHB);
-TRANS_FLAGS(ALTIVEC, VMRGHH, do_vmrg, gen_helper_VMRGHH);
-TRANS_FLAGS(ALTIVEC, VMRGHW, do_vmrg, gen_helper_VMRGHW);
-TRANS_FLAGS(ALTIVEC, VMRGLB, do_vmrg, gen_helper_VMRGLB);
-TRANS_FLAGS(ALTIVEC, VMRGLH, do_vmrg, gen_helper_VMRGLH);
-TRANS_FLAGS(ALTIVEC, VMRGLW, do_vmrg, gen_helper_VMRGLW);
+TRANS_FLAGS(ALTIVEC, VMRGHB, do_vmrg, MO_8, true, gen_helper_VMRGHB);
+TRANS_FLAGS(ALTIVEC, VMRGHH, do_vmrg, MO_16, true, gen_helper_VMRGHH);
+TRANS_FLAGS(ALTIVEC, VMRGHW, do_vmrg, MO_32, true, gen_helper_VMRGHW);
+TRANS_FLAGS(ALTIVEC, VMRGLB, do_vmrg, MO_8, false, gen_helper_VMRGLB);
+TRANS_FLAGS(ALTIVEC, VMRGLH, do_vmrg, MO_16, false, gen_helper_VMRGLH);
+TRANS_FLAGS(ALTIVEC, VMRGLW, do_vmrg, MO_32, false, gen_helper_VMRGLW);
 
 static bool do_vx_vaddsubm(DisasContext *ctx, arg_VX *a, MemOp vece,
                            void (*gen_op)(unsigned, uint32_t, uint32_t,
@@ -681,8 +735,25 @@ static void trans_vclzd(DisasContext *ctx)
 
 GEN_VXFORM(vsrv, 2, 28);
 GEN_VXFORM(vslv, 2, 29);
-GEN_VXFORM(vslo, 6, 16);
-GEN_VXFORM(vsro, 6, 17);
+
+#define GEN_VXFORM_VSO(name, left)                                      \
+static void glue(gen_, name)(DisasContext *ctx)                         \
+{                                                                       \
+    if (unlikely(!ctx->altivec_enabled)) {                              \
+        gen_exception(ctx, POWERPC_EXCP_VPU);                           \
+        return;                                                         \
+    }                                                                   \
+    if (vmxperm(VP_SO)) {                                               \
+        gen_vso_i64(rD(ctx->opcode), rA(ctx->opcode), rB(ctx->opcode),  \
+                    left);                                              \
+        return;                                                         \
+    }                                                                   \
+    gen_helper_##name(gen_avr_ptr(rD(ctx->opcode)),                     \
+                      gen_avr_ptr(rA(ctx->opcode)),                     \
+                      gen_avr_ptr(rB(ctx->opcode)));                    \
+}
+GEN_VXFORM_VSO(vslo, true);
+GEN_VXFORM_VSO(vsro, false);
 
 static bool do_vector_gvec3_VX(DisasContext *ctx, arg_VX *a, int vece,
                                void (*gen_gvec)(unsigned, uint32_t, uint32_t,
@@ -1077,11 +1148,39 @@ static bool do_vpk_env(DisasContext *ctx, arg_VX *a,
     return true;
 }
 
+static bool do_vpkum(DisasContext *ctx, arg_VX *a, unsigned vece,
+                     void (*gen_helper)(TCGv_ptr, TCGv_ptr,
+                                        TCGv_ptr, TCGv_ptr))
+{
+    REQUIRE_VECTOR(ctx);
+    if (vmxperm(VP_PKM)) {
+        gen_vpkum_i64(a->vrt, a->vra, a->vrb, vece);
+        return true;
+    }
+    return do_vpk_env(ctx, a, gen_helper);
+}
+
+static bool do_vpks(DisasContext *ctx, arg_VX *a, unsigned vece, int kind,
+                    void (*gen_helper)(TCGv_ptr, TCGv_ptr,
+                                       TCGv_ptr, TCGv_ptr))
+{
+    REQUIRE_VECTOR(ctx);
+    if (vmxperm(kind == VPK_US && vece == MO_32 ? VP_PKUWUS : VP_PKS)) {
+        gen_vpk_vec(a->vrt, a->vra, a->vrb, vece, kind);
+        return true;
+    }
+    return do_vpk_env(ctx, a, gen_helper);
+}
+
 static bool do_vpk(DisasContext *ctx, arg_VX *a,
                    void (*gen_helper)(TCGv_ptr, TCGv_ptr, TCGv_ptr))
 {
     TCGv_ptr ra, rb, rd;
     REQUIRE_VECTOR(ctx);
+    if (vmxperm(VP_PKPX)) {
+        gen_vpk_vec(a->vrt, a->vra, a->vrb, MO_32, VPK_PX);
+        return true;
+    }
     ra = gen_avr_ptr(a->vra);
     rb = gen_avr_ptr(a->vrb);
     rd = gen_avr_ptr(a->vrt);
@@ -1089,28 +1188,849 @@ static bool do_vpk(DisasContext *ctx, arg_VX *a,
     return true;
 }
 
-TRANS_FLAGS(ALTIVEC, VPKUHUM, do_vpk_env, gen_helper_VPKUHUM)
-TRANS_FLAGS(ALTIVEC, VPKUWUM, do_vpk_env, gen_helper_VPKUWUM)
+TRANS_FLAGS(ALTIVEC, VPKUHUM, do_vpkum, MO_16, gen_helper_VPKUHUM)
+TRANS_FLAGS(ALTIVEC, VPKUWUM, do_vpkum, MO_32, gen_helper_VPKUWUM)
 TRANS_FLAGS2(ISA207, VPKUDUM, do_vpk_env, gen_helper_VPKUDUM)
-TRANS_FLAGS(ALTIVEC, VPKUHUS, do_vpk_env, gen_helper_VPKUHUS)
-TRANS_FLAGS(ALTIVEC, VPKUWUS, do_vpk_env, gen_helper_VPKUWUS)
+TRANS_FLAGS(ALTIVEC, VPKUHUS, do_vpks, MO_16, VPK_US, gen_helper_VPKUHUS)
+TRANS_FLAGS(ALTIVEC, VPKUWUS, do_vpks, MO_32, VPK_US, gen_helper_VPKUWUS)
 TRANS_FLAGS2(ISA207, VPKUDUS, do_vpk_env, gen_helper_VPKUDUS)
-TRANS_FLAGS(ALTIVEC, VPKSHUS, do_vpk_env, gen_helper_VPKSHUS)
-TRANS_FLAGS(ALTIVEC, VPKSWUS, do_vpk_env, gen_helper_VPKSWUS)
+TRANS_FLAGS(ALTIVEC, VPKSHUS, do_vpks, MO_16, VPK_SU, gen_helper_VPKSHUS)
+TRANS_FLAGS(ALTIVEC, VPKSWUS, do_vpks, MO_32, VPK_SU, gen_helper_VPKSWUS)
 TRANS_FLAGS2(ISA207, VPKSDUS, do_vpk_env, gen_helper_VPKSDUS)
-TRANS_FLAGS(ALTIVEC, VPKSHSS, do_vpk_env, gen_helper_VPKSHSS)
-TRANS_FLAGS(ALTIVEC, VPKSWSS, do_vpk_env, gen_helper_VPKSWSS)
+TRANS_FLAGS(ALTIVEC, VPKSHSS, do_vpks, MO_16, VPK_SS, gen_helper_VPKSHSS)
+TRANS_FLAGS(ALTIVEC, VPKSWSS, do_vpks, MO_32, VPK_SS, gen_helper_VPKSWSS)
 TRANS_FLAGS2(ISA207, VPKSDSS, do_vpk_env, gen_helper_VPKSDSS)
 TRANS_FLAGS(ALTIVEC, VPKPX, do_vpk, gen_helper_VPKPX)
-GEN_VXFORM_ENV(vsum4ubs, 4, 24);
-GEN_VXFORM_ENV(vsum4sbs, 4, 28);
-GEN_VXFORM_ENV(vsum4shs, 4, 25);
-GEN_VXFORM_ENV(vsum2sws, 4, 26);
-GEN_VXFORM_ENV(vsumsws, 4, 30);
-GEN_VXFORM_ENV(vaddfp, 5, 0);
-GEN_VXFORM_ENV(vsubfp, 5, 1);
-GEN_VXFORM_ENV(vmaxfp, 5, 16);
-GEN_VXFORM_ENV(vminfp, 5, 17);
+
+#define GEN_VXFORM_VSUM(name, cond, native)                             \
+static void glue(gen_, name)(DisasContext *ctx)                         \
+{                                                                       \
+    int vrt = rD(ctx->opcode), vra = rA(ctx->opcode);                   \
+    int vrb = rB(ctx->opcode);                                          \
+                                                                        \
+    if (unlikely(!ctx->altivec_enabled)) {                              \
+        gen_exception(ctx, POWERPC_EXCP_VPU);                           \
+        return;                                                         \
+    }                                                                   \
+    if (cond) {                                                         \
+        native;                                                         \
+        return;                                                         \
+    }                                                                   \
+    gen_helper_##name(tcg_env, gen_avr_ptr(vrt), gen_avr_ptr(vra),      \
+                      gen_avr_ptr(vrb));                                \
+}
+GEN_VXFORM_VSUM(vsum4ubs, vmxperm(VP_SUM4),
+                gen_vsum4_vec(vrt, vra, vrb, VSUM_UB));
+GEN_VXFORM_VSUM(vsum4sbs, vmxperm(VP_SUM4),
+                gen_vsum4_vec(vrt, vra, vrb, VSUM_SB));
+GEN_VXFORM_VSUM(vsum4shs, vmxperm(VP_SUM4),
+                gen_vsum4_vec(vrt, vra, vrb, VSUM_SH));
+GEN_VXFORM_VSUM(vsum2sws, vmxperm(VP_SUMS), gen_vsum2sws_i64(vrt, vra, vrb));
+GEN_VXFORM_VSUM(vsumsws, vmxperm(VP_SUMS), gen_vsumsws_i64(vrt, vra, vrb));
+/*
+ * Single precision arithmetic on the host (vfparith_vec).  Vectors whose
+ * host result might differ from the helper's for either VSCR[NJ] (NaNs,
+ * subnormal operands, results below 2^-125) get the helper's result
+ * from ppc_vfparith_ref().  PPC_NATIVE_VMX=0 keeps the helpers.
+ */
+static TCGv_vec native_avr(int regno)
+{
+    TCGv_vec v = tcg_temp_new_vec(TCG_TYPE_V128);
+
+    tcg_gen_ld_vec(v, tcg_env, avr_full_offset(regno));
+    return v;
+}
+
+/* vrt = desc(vra, vrb, vrc) */
+static void native_vmx_op(unsigned desc, int vrt, int vra, int vrb, int vrc)
+{
+    TCGv_vec r = tcg_temp_new_vec(TCG_TYPE_V128);
+    TCGv_vec vb = native_avr(vrb);
+    TCGv_vec va = vra >= 0 ? native_avr(vra) : vb;
+    TCGv_vec vc = vrc >= 0 ? native_avr(vrc) : vb;
+
+    tcg_gen_vfparith_vec(desc, r, va, vb, vc);
+    tcg_gen_st_vec(r, tcg_env, avr_full_offset(vrt));
+}
+
+/*
+ * Integer multiply and multiply-sum ops as host vector ops, with the
+ * helpers' results and VSCR[SAT].  PPC_NATIVE_VMX=0 keeps the helpers.
+ * An even element is the high half of the wider host lane.
+ */
+static const TCGOpcode vmxint_list[] = {
+    INDEX_op_add_vec, INDEX_op_mul_vec, INDEX_op_shli_vec,
+    INDEX_op_shri_vec, INDEX_op_sari_vec, INDEX_op_cmp_vec,
+    INDEX_op_smin_vec, INDEX_op_smax_vec, 0
+};
+
+static const TCGOpcode vmxint_list_ss[] = {
+    INDEX_op_add_vec, INDEX_op_mul_vec, INDEX_op_shli_vec,
+    INDEX_op_shri_vec, INDEX_op_sari_vec, INDEX_op_cmp_vec,
+    INDEX_op_ssadd_vec, 0
+};
+
+/* the multiply-sums by host pair products */
+static const TCGOpcode vmxint_list_dot[] = {
+    INDEX_op_add_vec, INDEX_op_dot2s_vec, INDEX_op_dot2u_vec, 0
+};
+
+static const TCGOpcode vmxint_list_dot_ss[] = {
+    INDEX_op_add_vec, INDEX_op_dot2s_vec, INDEX_op_shri_vec,
+    INDEX_op_cmp_vec, INDEX_op_ssadd_vec, 0
+};
+
+static bool vmxint_ok(const TCGOpcode *list)
+{
+    return native_vmxint_on
+           && tcg_op_supported(INDEX_op_add_vec, TCG_TYPE_V128, 0)
+           && tcg_can_emit_vecop_list(list, TCG_TYPE_V128, MO_16)
+           && tcg_can_emit_vecop_list(list, TCG_TYPE_V128, MO_32);
+}
+
+/* vmh[r]addshs by host rounded high products */
+static const TCGOpcode vmxint_list_mh[] = {
+    INDEX_op_add_vec, INDEX_op_sub_vec, INDEX_op_neg_vec, INDEX_op_mul_vec,
+    INDEX_op_shli_vec, INDEX_op_sari_vec, INDEX_op_sssub_vec,
+    INDEX_op_mulhrs_vec, 0
+};
+
+static bool vmxint_ok_at(const TCGOpcode *list, unsigned vece)
+{
+    return native_vmxint_on
+           && tcg_op_supported(INDEX_op_add_vec, TCG_TYPE_V128, 0)
+           && tcg_can_emit_vecop_list(list, TCG_TYPE_V128, vece);
+}
+
+typedef void VmxIntFn(TCGv_vec t, TCGv_vec a, TCGv_vec b, TCGv_vec c,
+                      TCGv_vec sat);
+
+static TCGv_vec vi_new(void)
+{
+    return tcg_temp_new_vec(TCG_TYPE_V128);
+}
+
+static TCGv_vec vi_k(unsigned vece, int64_t v)
+{
+    return tcg_constant_vec(TCG_TYPE_V128, vece, v);
+}
+
+/* half of each vece lane, as a vece lane: high half if hi */
+static TCGv_vec vi_half(unsigned vece, TCGv_vec a, bool hi, bool sign)
+{
+    int n = 4 << vece;
+    TCGv_vec r = vi_new();
+
+    if (hi) {
+        (sign ? tcg_gen_sari_vec : tcg_gen_shri_vec)(vece, r, a, n);
+    } else {
+        tcg_gen_shli_vec(vece, r, a, n);
+        (sign ? tcg_gen_sari_vec : tcg_gen_shri_vec)(vece, r, r, n);
+    }
+    return r;
+}
+
+/* products of the even (hi) or odd halves */
+static TCGv_vec vi_mul(unsigned vece, TCGv_vec a, TCGv_vec b, bool hi,
+                       bool sa, bool sb)
+{
+    TCGv_vec r = vi_half(vece, a, hi, sa);
+
+    tcg_gen_mul_vec(vece, r, r, vi_half(vece, b, hi, sb));
+    return r;
+}
+
+/* r = a + b signed saturating; sat |= overflow */
+static void vi_ssadd32(TCGv_vec r, TCGv_vec a, TCGv_vec b, TCGv_vec sat)
+{
+    TCGv_vec s = vi_new();
+
+    tcg_gen_add_vec(MO_32, s, a, b);
+    tcg_gen_ssadd_vec(MO_32, r, a, b);
+    tcg_gen_cmp_vec(TCG_COND_NE, MO_32, s, s, r);
+    tcg_gen_or_vec(MO_32, sat, sat, s);
+}
+
+/* r = a + b unsigned saturating; sat |= overflow */
+static void vi_usadd32(TCGv_vec r, TCGv_vec a, TCGv_vec b, TCGv_vec sat)
+{
+    TCGv_vec s = vi_new(), o = vi_new();
+
+    tcg_gen_add_vec(MO_32, s, a, b);
+    tcg_gen_cmp_vec(TCG_COND_LTU, MO_32, o, s, a);
+    tcg_gen_or_vec(MO_32, r, s, o);
+    tcg_gen_or_vec(MO_32, sat, sat, o);
+}
+
+static void gen_vmsumuhm_vec(TCGv_vec t, TCGv_vec a, TCGv_vec b,
+                             TCGv_vec c, TCGv_vec sat)
+{
+    tcg_gen_add_vec(MO_32, t, vi_mul(MO_32, a, b, true, false, false), c);
+    tcg_gen_add_vec(MO_32, t, t, vi_mul(MO_32, a, b, false, false, false));
+}
+
+static void gen_vmsumshm_vec(TCGv_vec t, TCGv_vec a, TCGv_vec b,
+                             TCGv_vec c, TCGv_vec sat)
+{
+    tcg_gen_add_vec(MO_32, t, vi_mul(MO_32, a, b, true, true, true), c);
+    tcg_gen_add_vec(MO_32, t, t, vi_mul(MO_32, a, b, false, true, true));
+}
+
+static void gen_vmsumuhm_dot(TCGv_vec t, TCGv_vec a, TCGv_vec b,
+                             TCGv_vec c, TCGv_vec sat)
+{
+    tcg_gen_dot2u_vec(MO_32, t, a, b);
+    tcg_gen_add_vec(MO_32, t, t, c);
+}
+
+static void gen_vmsumshm_dot(TCGv_vec t, TCGv_vec a, TCGv_vec b,
+                             TCGv_vec c, TCGv_vec sat)
+{
+    tcg_gen_dot2s_vec(MO_32, t, a, b);
+    tcg_gen_add_vec(MO_32, t, t, c);
+}
+
+/* four byte products per word; sa: a signed */
+static void gen_vmsumb(TCGv_vec t, TCGv_vec a, TCGv_vec b, TCGv_vec c,
+                       bool sa)
+{
+    TCGv_vec pe = vi_mul(MO_16, a, b, true, sa, false);
+    TCGv_vec po = vi_mul(MO_16, a, b, false, sa, false);
+
+    tcg_gen_add_vec(MO_32, t, vi_half(MO_32, pe, true, sa), c);
+    tcg_gen_add_vec(MO_32, t, t, vi_half(MO_32, pe, false, sa));
+    tcg_gen_add_vec(MO_32, t, t, vi_half(MO_32, po, true, sa));
+    tcg_gen_add_vec(MO_32, t, t, vi_half(MO_32, po, false, sa));
+}
+
+static void gen_vmsumubm_vec(TCGv_vec t, TCGv_vec a, TCGv_vec b,
+                             TCGv_vec c, TCGv_vec sat)
+{
+    gen_vmsumb(t, a, b, c, false);
+}
+
+static void gen_vmsummbm_vec(TCGv_vec t, TCGv_vec a, TCGv_vec b,
+                             TCGv_vec c, TCGv_vec sat)
+{
+    gen_vmsumb(t, a, b, c, true);
+}
+
+static void gen_vmsumuhs_vec(TCGv_vec t, TCGv_vec a, TCGv_vec b,
+                             TCGv_vec c, TCGv_vec sat)
+{
+    vi_usadd32(t, vi_mul(MO_32, a, b, true, false, false),
+               vi_mul(MO_32, a, b, false, false, false), sat);
+    vi_usadd32(t, t, c, sat);
+}
+
+/* t = pair sum t + c, signed saturating */
+static void vi_msumshs(TCGv_vec t, TCGv_vec c, TCGv_vec sat)
+{
+    TCGv_vec m = vi_new();
+
+    /* the pair sum wraps only for 2^31: take 2^31 - 1, add 1 later */
+    tcg_gen_cmp_vec(TCG_COND_EQ, MO_32, m, t, vi_k(MO_32, INT32_MIN));
+    tcg_gen_add_vec(MO_32, t, t, m);
+    vi_ssadd32(t, t, c, sat);
+    tcg_gen_shri_vec(MO_32, m, m, 31);
+    vi_ssadd32(t, t, m, sat);
+}
+
+static void gen_vmsumshs_vec(TCGv_vec t, TCGv_vec a, TCGv_vec b,
+                             TCGv_vec c, TCGv_vec sat)
+{
+    tcg_gen_add_vec(MO_32, t, vi_mul(MO_32, a, b, true, true, true),
+                    vi_mul(MO_32, a, b, false, true, true));
+    vi_msumshs(t, c, sat);
+}
+
+static void gen_vmsumshs_dot(TCGv_vec t, TCGv_vec a, TCGv_vec b,
+                             TCGv_vec c, TCGv_vec sat)
+{
+    tcg_gen_dot2s_vec(MO_32, t, a, b);
+    vi_msumshs(t, c, sat);
+}
+
+static void gen_vmhaddshs(TCGv_vec t, TCGv_vec a, TCGv_vec b, TCGv_vec c,
+                          TCGv_vec sat, bool round)
+{
+    TCGv_vec h[2];
+    TCGv_vec o = vi_new();
+
+    for (int i = 0; i < 2; i++) {
+        TCGv_vec p = vi_mul(MO_32, a, b, !i, true, true);
+        TCGv_vec r = vi_half(MO_32, c, !i, true);
+
+        if (round) {
+            tcg_gen_add_vec(MO_32, p, p, vi_k(MO_32, 0x4000));
+        }
+        tcg_gen_sari_vec(MO_32, p, p, 15);
+        tcg_gen_add_vec(MO_32, r, r, p);
+        tcg_gen_smin_vec(MO_32, p, r, vi_k(MO_32, INT16_MAX));
+        tcg_gen_smax_vec(MO_32, p, p, vi_k(MO_32, INT16_MIN));
+        tcg_gen_cmp_vec(TCG_COND_NE, MO_32, o, p, r);
+        tcg_gen_or_vec(MO_32, sat, sat, o);
+        h[i] = p;
+    }
+    tcg_gen_shli_vec(MO_32, t, h[0], 16);
+    tcg_gen_shli_vec(MO_32, h[1], h[1], 16);
+    tcg_gen_shri_vec(MO_32, h[1], h[1], 16);
+    tcg_gen_or_vec(MO_32, t, t, h[1]);
+}
+
+static void gen_vmhaddshs_vec(TCGv_vec t, TCGv_vec a, TCGv_vec b,
+                              TCGv_vec c, TCGv_vec sat)
+{
+    gen_vmhaddshs(t, a, b, c, sat, false);
+}
+
+static void gen_vmhraddshs_vec(TCGv_vec t, TCGv_vec a, TCGv_vec b,
+                               TCGv_vec c, TCGv_vec sat)
+{
+    gen_vmhaddshs(t, a, b, c, sat, true);
+}
+
+/* the same from the rounded high product, exact for 0x8000 * 0x8000 */
+static void gen_vmhaddshs_mh(TCGv_vec t, TCGv_vec a, TCGv_vec b,
+                             TCGv_vec c, TCGv_vec sat, bool round)
+{
+    TCGv_vec m = vi_new(), w = vi_new();
+
+    tcg_gen_mulhrs_vec(MO_16, m, a, b);
+    if (!round) {
+        /* less 1 where bit 14 of the product is set */
+        tcg_gen_mul_vec(MO_16, w, a, b);
+        tcg_gen_shli_vec(MO_16, w, w, 1);
+        tcg_gen_sari_vec(MO_16, w, w, 15);
+        tcg_gen_add_vec(MO_16, m, m, w);
+    }
+    /* m wraps only for 2^15, -m is exact */
+    tcg_gen_neg_vec(MO_16, m, m);
+    tcg_gen_sssub_vec(MO_16, t, c, m);
+    tcg_gen_sub_vec(MO_16, w, c, m);
+    tcg_gen_xor_vec(MO_16, w, w, t);
+    tcg_gen_or_vec(MO_16, sat, sat, w);
+}
+
+static void gen_vmhaddshs_rs(TCGv_vec t, TCGv_vec a, TCGv_vec b,
+                             TCGv_vec c, TCGv_vec sat)
+{
+    gen_vmhaddshs_mh(t, a, b, c, sat, false);
+}
+
+static void gen_vmhraddshs_rs(TCGv_vec t, TCGv_vec a, TCGv_vec b,
+                              TCGv_vec c, TCGv_vec sat)
+{
+    gen_vmhaddshs_mh(t, a, b, c, sat, true);
+}
+
+/* vrt = fn(vra, vrb, vrc); vrc < 0: none */
+static void vmxint_gen(const TCGOpcode *list, VmxIntFn *fn, bool sat,
+                       int vrt, int vra, int vrb, int vrc)
+{
+    const TCGOpcode *hold = tcg_swap_vecop_list(list);
+    TCGv_vec t = vi_new();
+    TCGv_vec a = native_avr(vra);
+    TCGv_vec b = native_avr(vrb);
+    TCGv_vec c = vrc >= 0 ? native_avr(vrc) : NULL;
+    TCGv_vec s = NULL;
+
+    if (sat) {
+        s = vi_new();
+        tcg_gen_dupi_vec(MO_32, s, 0);
+    }
+    fn(t, a, b, c, s);
+    tcg_gen_st_vec(t, tcg_env, avr_full_offset(vrt));
+    if (sat) {
+        TCGv_vec v = vi_new();
+
+        tcg_gen_ld_vec(v, tcg_env, offsetof(CPUPPCState, vscr_sat));
+        tcg_gen_or_vec(MO_32, v, v, s);
+        tcg_gen_st_vec(v, tcg_env, offsetof(CPUPPCState, vscr_sat));
+    }
+    tcg_swap_vecop_list(hold);
+}
+
+/*
+ * Merges, packs, unpacks and sums on the host, with the helpers' results
+ * and VSCR[SAT]: as 64-bit halves (VP_I) or host vector ops (VP_V).  The
+ * vector ops move data between halves by a dup load of one doubleword
+ * and a select with vmx_lanes.  Per host the faster of these and the
+ * helper; other hosts take the x86 choice.  PPC_NATIVE_VMX=0 keeps the
+ * helpers.
+ */
+enum { VP_H, VP_V, VP_I };
+
+static const uint8_t vmxperm_how[VP_N] = {
+#ifdef __aarch64__
+    [VP_MRGB] = VP_H, [VP_MRGH] = VP_I, [VP_MRGW] = VP_I,
+    [VP_UPKH] = VP_I, [VP_UPKPX] = VP_H,
+    [VP_PKM] = VP_H, [VP_PKS] = VP_H, [VP_PKUWUS] = VP_H, [VP_PKPX] = VP_H,
+    [VP_SUM4] = VP_V, [VP_SUMS] = VP_I, [VP_SO] = VP_I,
+#else
+    [VP_MRGB] = VP_I, [VP_MRGH] = VP_I, [VP_MRGW] = VP_I,
+    [VP_UPKH] = VP_I, [VP_UPKPX] = VP_V,
+    [VP_PKM] = VP_I, [VP_PKS] = VP_V, [VP_PKUWUS] = VP_H, [VP_PKPX] = VP_V,
+    [VP_SUM4] = VP_V, [VP_SUMS] = VP_I, [VP_SO] = VP_I,
+#endif
+};
+
+static const TCGOpcode vmxperm_req[] = {
+    INDEX_op_add_vec, INDEX_op_sub_vec, INDEX_op_shli_vec,
+    INDEX_op_shri_vec, INDEX_op_sari_vec, INDEX_op_cmp_vec,
+    INDEX_op_umin_vec, INDEX_op_smin_vec, INDEX_op_smax_vec, 0
+};
+
+static const TCGOpcode vmxperm_list[] = {
+    INDEX_op_add_vec, INDEX_op_sub_vec, INDEX_op_shli_vec,
+    INDEX_op_shri_vec, INDEX_op_sari_vec, INDEX_op_cmp_vec,
+    INDEX_op_umin_vec, INDEX_op_smin_vec, INDEX_op_smax_vec,
+    INDEX_op_ssadd_vec, 0
+};
+
+static const TCGOpcode vmxperm_list64[] = {
+    INDEX_op_shli_vec, INDEX_op_shri_vec, 0
+};
+
+static bool vmxperm(int op)
+{
+    if (!native_vmxint_on || vmxperm_how[op] == VP_H) {
+        return false;
+    }
+    return vmxperm_how[op] == VP_I
+           || (tcg_op_supported(INDEX_op_add_vec, TCG_TYPE_V128, 0)
+               && tcg_can_emit_vecop_list(vmxperm_req, TCG_TYPE_V128, MO_16)
+               && tcg_can_emit_vecop_list(vmxperm_req, TCG_TYPE_V128, MO_32)
+               && tcg_can_emit_vecop_list(vmxperm_list64, TCG_TYPE_V128,
+                                          MO_64));
+}
+
+/* both lanes: doubleword hi/lo of reg */
+static TCGv_vec vi_dupd(int reg, bool hi)
+{
+    TCGv_vec r = vi_new();
+
+    tcg_gen_dup_mem_vec(MO_64, r, tcg_env, avr64_offset(reg, hi));
+    return r;
+}
+
+static TCGv_vec vi_lanes(void)
+{
+    TCGv_vec m = vi_new();
+
+    tcg_gen_ld_vec(m, tcg_env, offsetof(CPUPPCState, vmx_lanes));
+    return m;
+}
+
+/* high lane of h, low lane of l */
+static TCGv_vec vi_sel(TCGv_vec m, TCGv_vec h, TCGv_vec l)
+{
+    TCGv_vec r = vi_new();
+
+    tcg_gen_bitsel_vec(MO_64, r, m, h, l);
+    return r;
+}
+
+static void vi_or_sat(TCGv_vec sat)
+{
+    TCGv_vec v = vi_new();
+
+    tcg_gen_ld_vec(v, tcg_env, offsetof(CPUPPCState, vscr_sat));
+    tcg_gen_or_vec(MO_32, v, v, sat);
+    tcg_gen_st_vec(v, tcg_env, offsetof(CPUPPCState, vscr_sat));
+}
+
+static void vi_or_sat_i64(TCGv_i64 sat)
+{
+    TCGv_i64 v = tcg_temp_new_i64();
+    int ofs = offsetof(CPUPPCState, vscr_sat.u64[0]);
+
+    tcg_gen_ld_i64(v, tcg_env, ofs);
+    tcg_gen_or_i64(v, v, sat);
+    tcg_gen_st_i64(v, tcg_env, ofs);
+}
+
+/* swap the bits under m with those n above them */
+static void vi_swap_i64(TCGv_i64 x, int n, uint64_t m)
+{
+    TCGv_i64 t = tcg_temp_new_i64();
+
+    tcg_gen_shri_i64(t, x, n);
+    tcg_gen_xor_i64(t, t, x);
+    tcg_gen_andi_i64(t, t, m);
+    tcg_gen_xor_i64(x, x, t);
+    tcg_gen_shli_i64(t, t, n);
+    tcg_gen_xor_i64(x, x, t);
+}
+
+/* vmrgh (hi) / vmrgl of vece elements */
+static void gen_vmrg_i64(int vrt, int vra, int vrb, unsigned vece, bool hi)
+{
+    TCGv_i64 a = tcg_temp_new_i64(), b = tcg_temp_new_i64();
+    TCGv_i64 x = tcg_temp_new_i64(), y = tcg_temp_new_i64();
+
+    get_avr64(a, vra, hi);
+    get_avr64(b, vrb, hi);
+    /* a.w0:b.w0, a.w1:b.w1 */
+    tcg_gen_shri_i64(x, b, 32);
+    tcg_gen_deposit_i64(x, a, x, 0, 32);
+    tcg_gen_deposit_i64(y, b, a, 32, 32);
+    if (vece <= MO_16) {
+        vi_swap_i64(x, 16, 0x00000000ffff0000ull);
+        vi_swap_i64(y, 16, 0x00000000ffff0000ull);
+    }
+    if (vece == MO_8) {
+        vi_swap_i64(x, 8, 0x0000ff000000ff00ull);
+        vi_swap_i64(y, 8, 0x0000ff000000ff00ull);
+    }
+    set_avr64(vrt, x, true);
+    set_avr64(vrt, y, false);
+}
+
+/* vupkhsh (hi) / vupklsh */
+static void gen_vupkh_i64(int vrt, int vrb, bool hi)
+{
+    TCGv_i64 x = tcg_temp_new_i64(), t = tcg_temp_new_i64();
+    TCGv_i64 r = tcg_temp_new_i64(), s = tcg_temp_new_i64();
+
+    get_avr64(x, vrb, hi);
+    tcg_gen_sextract_i64(r, x, 32, 16);
+    tcg_gen_sari_i64(t, x, 48);
+    tcg_gen_deposit_i64(r, r, t, 32, 32);
+    tcg_gen_ext16s_i64(s, x);
+    tcg_gen_sextract_i64(t, x, 16, 16);
+    tcg_gen_deposit_i64(s, s, t, 32, 32);
+    set_avr64(vrt, r, true);
+    set_avr64(vrt, s, false);
+}
+
+/* vupkhpx (hi) / vupklpx */
+static void gen_vupkpx_vec(int vrt, int vrb, bool hi)
+{
+    const TCGOpcode *hold = tcg_swap_vecop_list(vmxperm_list);
+    TCGv_vec a = vi_dupd(vrb, hi), x = vi_new(), t = vi_new();
+    TCGv_vec r = vi_new();
+
+    /* high lane: word 0 of the doubleword, low lane: word 1, at the top */
+    tcg_gen_and_vec(MO_64, x, a, vi_k(MO_64, 0xffffffff00000000ull));
+    tcg_gen_shli_vec(MO_64, t, a, 32);
+    x = vi_sel(vi_lanes(), x, t);
+    /* each pixel to the top of a word */
+    tcg_gen_shri_vec(MO_64, t, x, 16);
+    tcg_gen_or_vec(MO_64, x, x, t);
+    tcg_gen_sari_vec(MO_32, r, x, 8);
+    tcg_gen_and_vec(MO_32, r, r, vi_k(MO_32, 0xff000000));
+    tcg_gen_shri_vec(MO_32, t, x, 10);
+    tcg_gen_and_vec(MO_32, t, t, vi_k(MO_32, 0x001f0000));
+    tcg_gen_or_vec(MO_32, r, r, t);
+    tcg_gen_shri_vec(MO_32, t, x, 13);
+    tcg_gen_and_vec(MO_32, t, t, vi_k(MO_32, 0x00001f00));
+    tcg_gen_or_vec(MO_32, r, r, t);
+    tcg_gen_shri_vec(MO_32, t, x, 16);
+    tcg_gen_and_vec(MO_32, t, t, vi_k(MO_32, 0x0000001f));
+    tcg_gen_or_vec(MO_32, r, r, t);
+    tcg_gen_st_vec(r, tcg_env, avr_full_offset(vrt));
+    tcg_swap_vecop_list(hold);
+}
+
+/* low halves of the vece elements of x to the low 32 bits */
+static void vi_pk_i64(TCGv_i64 x, unsigned vece)
+{
+    TCGv_i64 t = tcg_temp_new_i64();
+
+    if (vece == MO_16) {
+        tcg_gen_andi_i64(x, x, 0x00ff00ff00ff00ffull);
+        tcg_gen_shri_i64(t, x, 8);
+        tcg_gen_or_i64(x, x, t);
+    }
+    tcg_gen_shri_i64(t, x, 32);
+    tcg_gen_deposit_i64(x, x, t, 16, 16);
+}
+
+/* vpkuhum / vpkuwum */
+static void gen_vpkum_i64(int vrt, int vra, int vrb, unsigned vece)
+{
+    TCGv_i64 v[4];
+
+    for (int i = 0; i < 4; i++) {
+        v[i] = tcg_temp_new_i64();
+        get_avr64(v[i], i < 2 ? vra : vrb, !(i & 1));
+        vi_pk_i64(v[i], vece);
+    }
+    tcg_gen_deposit_i64(v[1], v[1], v[0], 32, 32);
+    tcg_gen_deposit_i64(v[3], v[3], v[2], 32, 32);
+    set_avr64(vrt, v[1], true);
+    set_avr64(vrt, v[3], false);
+}
+
+/*
+ * Narrow the vece elements of x, saturating, to the low 32 bits of each
+ * lane; sat |= saturated.
+ */
+static void vi_pk(TCGv_vec x, unsigned vece, int kind, TCGv_vec sat)
+{
+    unsigned n = 4 << vece;
+    uint64_t lo = (1ull << n) - 1;
+    TCGv_vec t = vi_new(), u = vi_new();
+
+    switch (kind) {
+    case VPK_US:
+        tcg_gen_umin_vec(vece, t, x, vi_k(vece, lo));
+        break;
+    case VPK_SU:
+        tcg_gen_smax_vec(vece, t, x, vi_k(vece, 0));
+        tcg_gen_smin_vec(vece, t, t, vi_k(vece, lo));
+        break;
+    case VPK_SS:
+        tcg_gen_smin_vec(vece, t, x, vi_k(vece, lo >> 1));
+        tcg_gen_smax_vec(vece, t, t, vi_k(vece, -(lo >> 1) - 1));
+        break;
+    case VPK_PX:
+        tcg_gen_shri_vec(MO_32, t, x, 9);
+        tcg_gen_and_vec(MO_32, t, t, vi_k(MO_32, 0xfc00));
+        tcg_gen_shri_vec(MO_32, u, x, 6);
+        tcg_gen_and_vec(MO_32, u, u, vi_k(MO_32, 0x3e0));
+        tcg_gen_or_vec(MO_32, t, t, u);
+        tcg_gen_shri_vec(MO_32, u, x, 3);
+        tcg_gen_and_vec(MO_32, u, u, vi_k(MO_32, 0x1f));
+        tcg_gen_or_vec(MO_32, x, t, u);
+        break;
+    }
+    if (kind != VPK_PX) {
+        tcg_gen_xor_vec(vece, x, x, t);
+        tcg_gen_or_vec(vece, sat, sat, x);
+        if (kind == VPK_SS) {
+            tcg_gen_and_vec(vece, x, t, vi_k(vece, lo));
+        } else {
+            tcg_gen_mov_vec(x, t);
+        }
+    }
+    /* elements now zero-extended */
+    if (vece == MO_16) {
+        tcg_gen_shri_vec(MO_64, t, x, 8);
+        tcg_gen_or_vec(MO_64, x, x, t);
+        tcg_gen_and_vec(MO_64, x, x, vi_k(MO_64, 0x0000ffff0000ffffull));
+    }
+    tcg_gen_shri_vec(MO_64, t, x, 16);
+    tcg_gen_or_vec(MO_64, x, x, t);
+}
+
+/* saturating packs and vpkpx */
+static void gen_vpk_vec(int vrt, int vra, int vrb, unsigned vece, int kind)
+{
+    const TCGOpcode *hold = tcg_swap_vecop_list(vmxperm_list);
+    TCGv_vec m = vi_lanes();
+    TCGv_vec p = vi_sel(m, native_avr(vra), vi_dupd(vrb, true));
+    TCGv_vec q = vi_sel(m, vi_dupd(vra, false), native_avr(vrb));
+    TCGv_vec sat = vi_new();
+
+    /* p: a.hi, b.hi; q: a.lo, b.lo */
+    tcg_gen_dupi_vec(MO_32, sat, 0);
+    vi_pk(p, vece, kind, sat);
+    vi_pk(q, vece, kind, sat);
+    tcg_gen_shli_vec(MO_64, p, p, 32);
+    tcg_gen_and_vec(MO_64, q, q, vi_k(MO_64, 0xffffffff));
+    tcg_gen_or_vec(MO_64, p, p, q);
+    tcg_gen_st_vec(p, tcg_env, avr_full_offset(vrt));
+    if (kind != VPK_PX) {
+        vi_or_sat(sat);
+    }
+    tcg_swap_vecop_list(hold);
+}
+
+/* r = b + x signed saturating, |x| <= 2^16; sat |= overflow */
+static void vi_ssadd32x(TCGv_vec r, TCGv_vec b, TCGv_vec x, TCGv_vec sat)
+{
+    TCGv_vec o, t;
+
+    if (tcg_can_emit_vec_op(INDEX_op_ssadd_vec, TCG_TYPE_V128, MO_32)) {
+        vi_ssadd32(r, b, x, sat);
+        return;
+    }
+    /* b clamped to [INT32_MIN - min(x, 0), INT32_MAX - max(x, 0)] */
+    o = vi_new();
+    t = vi_new();
+    tcg_gen_smax_vec(MO_32, o, x, vi_k(MO_32, 0));
+    tcg_gen_sub_vec(MO_32, o, vi_k(MO_32, INT32_MAX), o);
+    tcg_gen_smin_vec(MO_32, t, x, vi_k(MO_32, 0));
+    tcg_gen_sub_vec(MO_32, t, vi_k(MO_32, INT32_MIN), t);
+    tcg_gen_smax_vec(MO_32, t, b, t);
+    tcg_gen_smin_vec(MO_32, t, t, o);
+    tcg_gen_xor_vec(MO_32, o, t, b);
+    tcg_gen_or_vec(MO_32, sat, sat, o);
+    tcg_gen_add_vec(MO_32, r, t, x);
+}
+
+static void gen_vsum4_vec(int vrt, int vra, int vrb, int kind)
+{
+    const TCGOpcode *hold = tcg_swap_vecop_list(vmxperm_list);
+    TCGv_vec a = native_avr(vra), b = native_avr(vrb);
+    TCGv_vec x = vi_new(), t = vi_new(), sat = vi_new();
+
+    tcg_gen_dupi_vec(MO_32, sat, 0);
+    switch (kind) {
+    case VSUM_UB:
+        tcg_gen_shri_vec(MO_16, x, a, 8);
+        tcg_gen_and_vec(MO_16, t, a, vi_k(MO_16, 0xff));
+        tcg_gen_add_vec(MO_16, x, x, t);
+        tcg_gen_shri_vec(MO_32, t, x, 16);
+        tcg_gen_and_vec(MO_32, x, x, vi_k(MO_32, 0xffff));
+        tcg_gen_add_vec(MO_32, x, x, t);
+        vi_usadd32(x, x, b, sat);
+        break;
+    case VSUM_SB:
+        tcg_gen_sari_vec(MO_16, x, a, 8);
+        tcg_gen_shli_vec(MO_16, t, a, 8);
+        tcg_gen_sari_vec(MO_16, t, t, 8);
+        tcg_gen_add_vec(MO_16, a, x, t);
+        /* fall through */
+    case VSUM_SH:
+        tcg_gen_sari_vec(MO_32, x, a, 16);
+        tcg_gen_shli_vec(MO_32, t, a, 16);
+        tcg_gen_sari_vec(MO_32, t, t, 16);
+        tcg_gen_add_vec(MO_32, x, x, t);
+        vi_ssadd32x(x, b, x, sat);
+        break;
+    }
+    tcg_gen_st_vec(x, tcg_env, avr_full_offset(vrt));
+    vi_or_sat(sat);
+    tcg_swap_vecop_list(hold);
+}
+
+/* t = t saturated to int32, zero-extended; sat |= overflow */
+static void vi_sat32_i64(TCGv_i64 t, TCGv_i64 sat)
+{
+    TCGv_i64 r = tcg_temp_new_i64(), m = tcg_temp_new_i64();
+
+    tcg_gen_ext32s_i64(r, t);
+    tcg_gen_sari_i64(m, t, 63);
+    tcg_gen_xori_i64(m, m, INT32_MAX);
+    tcg_gen_movcond_i64(TCG_COND_NE, m, t, r, m, r);
+    tcg_gen_setcond_i64(TCG_COND_NE, r, t, r);
+    tcg_gen_or_i64(sat, sat, r);
+    tcg_gen_ext32u_i64(t, m);
+}
+
+/* sum of both words of x, sign-extended */
+static TCGv_i64 vi_addw_i64(TCGv_i64 x)
+{
+    TCGv_i64 r = tcg_temp_new_i64(), w = tcg_temp_new_i64();
+
+    tcg_gen_sari_i64(r, x, 32);
+    tcg_gen_ext32s_i64(w, x);
+    tcg_gen_add_i64(r, r, w);
+    return r;
+}
+
+static void gen_vsumsws_i64(int vrt, int vra, int vrb)
+{
+    TCGv_i64 hi = tcg_temp_new_i64(), lo = tcg_temp_new_i64();
+    TCGv_i64 t = tcg_temp_new_i64(), sat = tcg_temp_new_i64();
+
+    get_avr64(hi, vra, true);
+    get_avr64(lo, vra, false);
+    get_avr64(t, vrb, false);
+    tcg_gen_ext32s_i64(t, t);
+    hi = vi_addw_i64(hi);
+    tcg_gen_add_i64(t, t, vi_addw_i64(lo));
+    tcg_gen_add_i64(t, t, hi);
+    tcg_gen_movi_i64(sat, 0);
+    vi_sat32_i64(t, sat);
+    set_avr64(vrt, t, false);
+    set_avr64(vrt, tcg_constant_i64(0), true);
+    vi_or_sat_i64(sat);
+}
+
+static void gen_vsum2sws_i64(int vrt, int vra, int vrb)
+{
+    TCGv_i64 a[2], t[2], sat = tcg_temp_new_i64();
+
+    for (int i = 0; i < 2; i++) {
+        a[i] = tcg_temp_new_i64();
+        t[i] = tcg_temp_new_i64();
+        get_avr64(a[i], vra, i);
+        get_avr64(t[i], vrb, i);
+    }
+    tcg_gen_movi_i64(sat, 0);
+    for (int i = 0; i < 2; i++) {
+        tcg_gen_ext32s_i64(t[i], t[i]);
+        tcg_gen_add_i64(t[i], t[i], vi_addw_i64(a[i]));
+        vi_sat32_i64(t[i], sat);
+        set_avr64(vrt, t[i], i);
+    }
+    vi_or_sat_i64(sat);
+}
+
+/* vslo (left) / vsro: shift by octets, count from vB bits 121:124 */
+static void gen_vso_i64(int vrt, int vra, int vrb, bool left)
+{
+    TCGv_i64 hi = tcg_temp_new_i64(), lo = tcg_temp_new_i64();
+    TCGv_i64 m = tcg_temp_new_i64(), b = tcg_temp_new_i64();
+    TCGv_i64 x = tcg_temp_new_i64(), y = tcg_temp_new_i64();
+    TCGv_i64 z = tcg_constant_i64(0), k = tcg_constant_i64(0x40);
+    TCGv_i64 in = left ? lo : hi, out = left ? hi : lo;
+
+    get_avr64(hi, vra, true);
+    get_avr64(lo, vra, false);
+    get_avr64(b, vrb, false);
+    tcg_gen_andi_i64(m, b, 0x38);
+    /* x: the half shifted into, y: the half shifted out of */
+    if (left) {
+        tcg_gen_shl_i64(x, out, m);
+        tcg_gen_shl_i64(y, in, m);
+        tcg_gen_shri_i64(in, in, 1);
+        tcg_gen_xori_i64(m, m, 63);
+        tcg_gen_shr_i64(in, in, m);
+    } else {
+        tcg_gen_shr_i64(x, out, m);
+        tcg_gen_shr_i64(y, in, m);
+        tcg_gen_shli_i64(in, in, 1);
+        tcg_gen_xori_i64(m, m, 63);
+        tcg_gen_shl_i64(in, in, m);
+    }
+    tcg_gen_or_i64(x, x, in);
+    tcg_gen_movcond_i64(TCG_COND_TSTNE, x, b, k, y, x);
+    tcg_gen_movcond_i64(TCG_COND_TSTNE, y, b, k, z, y);
+    set_avr64(vrt, x, left);
+    set_avr64(vrt, y, !left);
+}
+
+#define GEN_VXFORM_VFP(name, opc2, opc3, desc)                          \
+static void glue(gen_, name)(DisasContext *ctx)                         \
+{                                                                       \
+    if (unlikely(!ctx->altivec_enabled)) {                              \
+        gen_exception(ctx, POWERPC_EXCP_VPU);                           \
+        return;                                                         \
+    }                                                                   \
+    if (native_vmx_on) {                                                \
+        native_vmx_op(desc, rD(ctx->opcode), rA(ctx->opcode),           \
+                      rB(ctx->opcode), -1);                             \
+        return;                                                         \
+    }                                                                   \
+    gen_helper_##name(tcg_env, gen_avr_ptr(rD(ctx->opcode)),            \
+                      gen_avr_ptr(rA(ctx->opcode)),                     \
+                      gen_avr_ptr(rB(ctx->opcode)));                    \
+}
+
+#define GEN_VXFORM_NOA_VFP(name, opc2, opc3, desc)                      \
+static void glue(gen_, name)(DisasContext *ctx)                         \
+{                                                                       \
+    if (unlikely(!ctx->altivec_enabled)) {                              \
+        gen_exception(ctx, POWERPC_EXCP_VPU);                           \
+        return;                                                         \
+    }                                                                   \
+    if (native_vmx_on) {                                                \
+        native_vmx_op(desc, rD(ctx->opcode), -1, rB(ctx->opcode), -1);  \
+        return;                                                         \
+    }                                                                   \
+    gen_helper_##name(tcg_env, gen_avr_ptr(rD(ctx->opcode)),            \
+                      gen_avr_ptr(rB(ctx->opcode)));                    \
+}
+
+GEN_VXFORM_VFP(vaddfp, 5, 0, VFPARITH_ADD);
+GEN_VXFORM_VFP(vsubfp, 5, 1, VFPARITH_SUB);
+GEN_VXFORM_VFP(vmaxfp, 5, 16, VFPARITH_MAX);
+GEN_VXFORM_VFP(vminfp, 5, 17, VFPARITH_MIN);
 GEN_VXFORM_HETRO(vextublx, 6, 24)
 GEN_VXFORM_HETRO(vextuhlx, 6, 25)
 GEN_VXFORM_HETRO(vextuwlx, 6, 26)
@@ -1388,10 +2308,39 @@ static bool do_vcmpq(DisasContext *ctx, arg_VX_bf *a, bool sign)
 TRANS(VCMPSQ, do_vcmpq, true)
 TRANS(VCMPUQ, do_vcmpq, false)
 
-GEN_VXRFORM(vcmpeqfp, 3, 3)
-GEN_VXRFORM(vcmpgefp, 3, 7)
-GEN_VXRFORM(vcmpgtfp, 3, 11)
-GEN_VXRFORM(vcmpbfp, 3, 15)
+static void gen_vcmpfp(DisasContext *ctx, unsigned desc, bool rc,
+                       void (*helper)(TCGv_ptr, TCGv_ptr, TCGv_ptr, TCGv_ptr))
+{
+    int vrt = rD(ctx->opcode), vra = rA(ctx->opcode), vrb = rB(ctx->opcode);
+
+    if (unlikely(!ctx->altivec_enabled)) {
+        gen_exception(ctx, POWERPC_EXCP_VPU);
+        return;
+    }
+    if (native_vmx_on) {
+        native_vmx_op(desc, vrt, vra, vrb, -1);
+        if (rc) {
+            do_vcmp_rc(vrt);
+        }
+        return;
+    }
+    helper(tcg_env, gen_avr_ptr(vrt), gen_avr_ptr(vra), gen_avr_ptr(vrb));
+}
+
+#define GEN_VXRFORM_VFP(name, opc2, opc3, desc)                         \
+static void glue(gen_, name)(DisasContext *ctx)                         \
+{                                                                       \
+    gen_vcmpfp(ctx, desc, false, gen_helper_##name);                    \
+}                                                                       \
+static void glue(gen_, name##_)(DisasContext *ctx)                      \
+{                                                                       \
+    gen_vcmpfp(ctx, desc, true, gen_helper_##name##_dot);               \
+}
+
+GEN_VXRFORM_VFP(vcmpeqfp, 3, 3, VFPARITH_CMPEQ)
+GEN_VXRFORM_VFP(vcmpgefp, 3, 7, VFPARITH_CMPGE)
+GEN_VXRFORM_VFP(vcmpgtfp, 3, 11, VFPARITH_CMPGT)
+GEN_VXRFORM_VFP(vcmpbfp, 3, 15, VFPARITH_CMPB)
 
 static void gen_vsplti(DisasContext *ctx, int vece)
 {
@@ -1464,22 +2413,38 @@ static void glue(gen_, name)(DisasContext *ctx)                         \
         rb = gen_avr_ptr(rB(ctx->opcode));                              \
         gen_helper_##name(cpu_gpr[rD(ctx->opcode)], rb);                \
     }
+
+#define GEN_VXFORM_VUPK(name, op, native)                               \
+static void glue(gen_, name)(DisasContext *ctx)                         \
+{                                                                       \
+    int vrt = rD(ctx->opcode), vrb = rB(ctx->opcode);                   \
+                                                                        \
+    if (unlikely(!ctx->altivec_enabled)) {                              \
+        gen_exception(ctx, POWERPC_EXCP_VPU);                           \
+        return;                                                         \
+    }                                                                   \
+    if (vmxperm(op)) {                                                  \
+        native;                                                         \
+        return;                                                         \
+    }                                                                   \
+    gen_helper_##name(gen_avr_ptr(vrt), gen_avr_ptr(vrb));              \
+}
 GEN_VXFORM_NOA(vupkhsb, 7, 8);
-GEN_VXFORM_NOA(vupkhsh, 7, 9);
+GEN_VXFORM_VUPK(vupkhsh, VP_UPKH, gen_vupkh_i64(vrt, vrb, true));
 GEN_VXFORM_NOA(vupkhsw, 7, 25);
 GEN_VXFORM_NOA(vupklsb, 7, 10);
-GEN_VXFORM_NOA(vupklsh, 7, 11);
+GEN_VXFORM_VUPK(vupklsh, VP_UPKH, gen_vupkh_i64(vrt, vrb, false));
 GEN_VXFORM_NOA(vupklsw, 7, 27);
-GEN_VXFORM_NOA(vupkhpx, 7, 13);
-GEN_VXFORM_NOA(vupklpx, 7, 15);
-GEN_VXFORM_NOA_ENV(vrefp, 5, 4);
-GEN_VXFORM_NOA_ENV(vrsqrtefp, 5, 5);
+GEN_VXFORM_VUPK(vupkhpx, VP_UPKPX, gen_vupkpx_vec(vrt, vrb, true));
+GEN_VXFORM_VUPK(vupklpx, VP_UPKPX, gen_vupkpx_vec(vrt, vrb, false));
+GEN_VXFORM_NOA_VFP(vrefp, 5, 4, VFPARITH_RE);
+GEN_VXFORM_NOA_VFP(vrsqrtefp, 5, 5, VFPARITH_RSQRT);
 GEN_VXFORM_NOA_ENV(vexptefp, 5, 6);
 GEN_VXFORM_NOA_ENV(vlogefp, 5, 7);
-GEN_VXFORM_NOA_ENV(vrfim, 5, 11);
-GEN_VXFORM_NOA_ENV(vrfin, 5, 8);
-GEN_VXFORM_NOA_ENV(vrfip, 5, 10);
-GEN_VXFORM_NOA_ENV(vrfiz, 5, 9);
+GEN_VXFORM_NOA_VFP(vrfim, 5, 11, VFPARITH_RIM);
+GEN_VXFORM_NOA_VFP(vrfin, 5, 8, VFPARITH_RIN);
+GEN_VXFORM_NOA_VFP(vrfip, 5, 10, VFPARITH_RIP);
+GEN_VXFORM_NOA_VFP(vrfiz, 5, 9, VFPARITH_RIZ);
 
 static void gen_vprtyb_vec(unsigned vece, TCGv_vec t, TCGv_vec b)
 {
@@ -1614,10 +2579,39 @@ GEN_VXFORM_UIMM_SPLAT(vextractub, 6, 8, 15);
 GEN_VXFORM_UIMM_SPLAT(vextractuh, 6, 9, 14);
 GEN_VXFORM_UIMM_SPLAT(vextractuw, 6, 10, 12);
 GEN_VXFORM_UIMM_SPLAT(vextractd, 6, 11, 8);
-GEN_VXFORM_UIMM_ENV(vcfux, 5, 12);
-GEN_VXFORM_UIMM_ENV(vcfsx, 5, 13);
-GEN_VXFORM_UIMM_ENV(vctuxs, 5, 14);
-GEN_VXFORM_UIMM_ENV(vctsxs, 5, 15);
+/* vcf*, vct*: exact on the host; vct* OR the saturated lanes into SAT */
+#define GEN_VXFORM_UIMM_VFP(name, opc2, opc3, desc, sat)                \
+static void glue(gen_, name)(DisasContext *ctx)                         \
+{                                                                       \
+    unsigned uim = UIMM5(ctx->opcode);                                  \
+    int vrt = rD(ctx->opcode), vrb = rB(ctx->opcode);                   \
+                                                                        \
+    if (unlikely(!ctx->altivec_enabled)) {                              \
+        gen_exception(ctx, POWERPC_EXCP_VPU);                           \
+        return;                                                         \
+    }                                                                   \
+    if (native_vmx_on) {                                                \
+        if (sat >= 0) {                                                 \
+            TCGv_vec b = native_avr(vrb);                               \
+            TCGv_vec m = tcg_temp_new_vec(TCG_TYPE_V128);               \
+            TCGv_vec v = tcg_temp_new_vec(TCG_TYPE_V128);               \
+                                                                        \
+            tcg_gen_vfparith_vec(sat | uim << VFPARITH_SCALE, m, b, b, b); \
+            tcg_gen_ld_vec(v, tcg_env, offsetof(CPUPPCState, vscr_sat)); \
+            tcg_gen_or_vec(MO_32, v, v, m);                             \
+            tcg_gen_st_vec(v, tcg_env, offsetof(CPUPPCState, vscr_sat)); \
+        }                                                               \
+        native_vmx_op(desc | uim << VFPARITH_SCALE, vrt, -1, vrb, -1);  \
+        return;                                                         \
+    }                                                                   \
+    gen_helper_##name(tcg_env, gen_avr_ptr(vrt), gen_avr_ptr(vrb),      \
+                      tcg_constant_i32(uim));                           \
+}
+
+GEN_VXFORM_UIMM_VFP(vcfux, 5, 12, VFPARITH_CFU, -1);
+GEN_VXFORM_UIMM_VFP(vcfsx, 5, 13, VFPARITH_CFS, -1);
+GEN_VXFORM_UIMM_VFP(vctuxs, 5, 14, VFPARITH_CTU, VFPARITH_CTU_SAT);
+GEN_VXFORM_UIMM_VFP(vctsxs, 5, 15, VFPARITH_CTS, VFPARITH_CTS_SAT);
 GEN_VXFORM_DUAL(vspltb, PPC_ALTIVEC, PPC_NONE,
                 vextractub, PPC_NONE, PPC2_ISA300);
 GEN_VXFORM_DUAL(vsplth, PPC_ALTIVEC, PPC_NONE,
@@ -1917,6 +2911,39 @@ static void gen_vsldoi(DisasContext *ctx)
     TCGv_i32 sh;
     if (unlikely(!ctx->altivec_enabled)) {
         gen_exception(ctx, POWERPC_EXCP_VPU);
+        return;
+    }
+    if (native_vmxint_on && !HOST_BIG_ENDIAN && tcg_can_emit_extract2_vec()) {
+        /* host order: bytes 16 - SH .. 31 - SH of vA:vB */
+        TCGv_vec a = tcg_temp_new_vec(TCG_TYPE_V128);
+        int n = VSH(ctx->opcode);
+
+        tcg_gen_ld_vec(a, tcg_env, avr_full_offset(rA(ctx->opcode)));
+        if (n) {
+            TCGv_vec b = tcg_temp_new_vec(TCG_TYPE_V128);
+
+            tcg_gen_ld_vec(b, tcg_env, avr_full_offset(rB(ctx->opcode)));
+            tcg_gen_extract2_vec(a, b, a, 16 - n);
+        }
+        tcg_gen_st_vec(a, tcg_env, avr_full_offset(rD(ctx->opcode)));
+        return;
+    }
+    if (native_vmxint_on) {
+        /* high 128 bits of (vA:vB) << 8 * SH */
+        int n = VSH(ctx->opcode), q = n >> 3, s = (n & 7) * 8;
+        TCGv_i64 w[4];
+
+        for (int i = q; i < q + 2 + !!s; i++) {
+            w[i] = tcg_temp_new_i64();
+            get_avr64(w[i], i < 2 ? rA(ctx->opcode) : rB(ctx->opcode),
+                      !(i & 1));
+        }
+        if (s) {
+            tcg_gen_extract2_i64(w[q], w[q + 1], w[q], 64 - s);
+            tcg_gen_extract2_i64(w[q + 1], w[q + 2], w[q + 1], 64 - s);
+        }
+        set_avr64(rD(ctx->opcode), w[q], true);
+        set_avr64(rD(ctx->opcode), w[q + 1], false);
         return;
     }
     ra = gen_avr_ptr(rA(ctx->opcode));
@@ -2314,7 +3341,26 @@ static void glue(gen_, name0##_##name1)(DisasContext *ctx)              \
         }                                                               \
     }
 
-GEN_VAFORM_PAIRED(vmaddfp, vnmsubfp, 23)
+static void gen_vmaddfp_vnmsubfp(DisasContext *ctx)
+{
+    bool neg = Rc(ctx->opcode);
+    void (*helper)(TCGv_ptr, TCGv_ptr, TCGv_ptr, TCGv_ptr, TCGv_ptr) =
+        neg ? gen_helper_vnmsubfp : gen_helper_vmaddfp;
+    int vrt = rD(ctx->opcode), vra = rA(ctx->opcode);
+    int vrb = rB(ctx->opcode), vrc = rC(ctx->opcode);
+
+    if (unlikely(!ctx->altivec_enabled)) {
+        gen_exception(ctx, POWERPC_EXCP_VPU);
+        return;
+    }
+    if (native_vmx_on) {
+        native_vmx_op(neg ? VFPARITH_NMSUB : VFPARITH_MADD,
+                      vrt, vra, vrb, vrc);
+        return;
+    }
+    helper(tcg_env, gen_avr_ptr(vrt), gen_avr_ptr(vra), gen_avr_ptr(vrb),
+           gen_avr_ptr(vrc));
+}
 
 static bool do_va_helper(DisasContext *ctx, arg_VA *a,
     void (*gen_helper)(TCGv_ptr, TCGv_ptr, TCGv_ptr, TCGv_ptr))
@@ -2336,7 +3382,25 @@ TRANS_FLAGS2(ISA207, VADDEUQM, do_va_helper, gen_helper_VADDEUQM)
 TRANS_FLAGS2(ISA207, VSUBEUQM, do_va_helper, gen_helper_VSUBEUQM)
 TRANS_FLAGS2(ISA207, VSUBECUQ, do_va_helper, gen_helper_VSUBECUQ)
 
-TRANS_FLAGS(ALTIVEC, VPERM, do_va_helper, gen_helper_VPERM)
+/* host order: table vB:vA, index 31 - (vC & 31) */
+static bool trans_VPERM(DisasContext *ctx, arg_VA *a)
+{
+    REQUIRE_INSNS_FLAGS(ctx, ALTIVEC);
+    if (native_vmxint_on && !HOST_BIG_ENDIAN && tcg_can_emit_perm2()) {
+        TCGv_vec i, r;
+
+        REQUIRE_VECTOR(ctx);
+        i = tcg_temp_new_vec(TCG_TYPE_V128);
+        r = tcg_temp_new_vec(TCG_TYPE_V128);
+        tcg_gen_andc_vec(MO_8, i, tcg_constant_vec(TCG_TYPE_V128, MO_8, 31),
+                         native_avr(a->rc));
+        tcg_gen_perm2_vec(r, native_avr(a->vrb), native_avr(a->vra), i);
+        tcg_gen_st_vec(r, tcg_env, avr_full_offset(a->vrt));
+        return true;
+    }
+    return do_va_helper(ctx, a, native_vmxint_on ? gen_helper_VPERMN
+                                                 : gen_helper_VPERM);
+}
 TRANS_FLAGS2(ISA300, VPERMR, do_va_helper, gen_helper_VPERMR)
 
 static void gen_vmladduhm_vec(unsigned vece, TCGv_vec t, TCGv_vec a, TCGv_vec b,
@@ -2381,10 +3445,29 @@ static bool trans_VSEL(DisasContext *ctx, arg_VA *a)
     return true;
 }
 
-TRANS_FLAGS(ALTIVEC, VMSUMUBM, do_va_helper, gen_helper_VMSUMUBM)
-TRANS_FLAGS(ALTIVEC, VMSUMMBM, do_va_helper, gen_helper_VMSUMMBM)
-TRANS_FLAGS(ALTIVEC, VMSUMSHM, do_va_helper, gen_helper_VMSUMSHM)
-TRANS_FLAGS(ALTIVEC, VMSUMUHM, do_va_helper, gen_helper_VMSUMUHM)
+static bool do_va_int(DisasContext *ctx, arg_VA *a, VmxIntFn *fn,
+    VmxIntFn *dfn, void (*gen_helper)(TCGv_ptr, TCGv_ptr, TCGv_ptr, TCGv_ptr))
+{
+    REQUIRE_VECTOR(ctx);
+    if (dfn && vmxint_ok_at(vmxint_list_dot, MO_32)) {
+        vmxint_gen(vmxint_list_dot, dfn, false, a->vrt, a->vra, a->vrb, a->rc);
+        return true;
+    }
+    if (vmxint_ok(vmxint_list)) {
+        vmxint_gen(vmxint_list, fn, false, a->vrt, a->vra, a->vrb, a->rc);
+        return true;
+    }
+    return do_va_helper(ctx, a, gen_helper);
+}
+
+TRANS_FLAGS(ALTIVEC, VMSUMUBM, do_va_int, gen_vmsumubm_vec, NULL,
+            gen_helper_VMSUMUBM)
+TRANS_FLAGS(ALTIVEC, VMSUMMBM, do_va_int, gen_vmsummbm_vec, NULL,
+            gen_helper_VMSUMMBM)
+TRANS_FLAGS(ALTIVEC, VMSUMSHM, do_va_int, gen_vmsumshm_vec,
+            gen_vmsumshm_dot, gen_helper_VMSUMSHM)
+TRANS_FLAGS(ALTIVEC, VMSUMUHM, do_va_int, gen_vmsumuhm_vec,
+            gen_vmsumuhm_dot, gen_helper_VMSUMUHM)
 
 static bool do_va_env_helper(DisasContext *ctx, arg_VA *a,
     void (*gen_helper)(TCGv_ptr, TCGv_ptr, TCGv_ptr, TCGv_ptr, TCGv_ptr))
@@ -2400,11 +3483,35 @@ static bool do_va_env_helper(DisasContext *ctx, arg_VA *a,
     return true;
 }
 
-TRANS_FLAGS(ALTIVEC, VMSUMUHS, do_va_env_helper, gen_helper_VMSUMUHS)
-TRANS_FLAGS(ALTIVEC, VMSUMSHS, do_va_env_helper, gen_helper_VMSUMSHS)
+static bool do_va_int_sat(DisasContext *ctx, arg_VA *a,
+    const TCGOpcode *list, VmxIntFn *fn,
+    const TCGOpcode *dlist, unsigned dvece, VmxIntFn *dfn,
+    void (*gen_helper)(TCGv_ptr, TCGv_ptr, TCGv_ptr, TCGv_ptr, TCGv_ptr))
+{
+    REQUIRE_VECTOR(ctx);
+    if (dfn && vmxint_ok_at(dlist, dvece)) {
+        vmxint_gen(dlist, dfn, true, a->vrt, a->vra, a->vrb, a->rc);
+        return true;
+    }
+    if (vmxint_ok(list)) {
+        vmxint_gen(list, fn, true, a->vrt, a->vra, a->vrb, a->rc);
+        return true;
+    }
+    return do_va_env_helper(ctx, a, gen_helper);
+}
 
-TRANS_FLAGS(ALTIVEC, VMHADDSHS, do_va_env_helper, gen_helper_VMHADDSHS)
-TRANS_FLAGS(ALTIVEC, VMHRADDSHS, do_va_env_helper, gen_helper_VMHRADDSHS)
+TRANS_FLAGS(ALTIVEC, VMSUMUHS, do_va_int_sat, vmxint_list,
+            gen_vmsumuhs_vec, NULL, 0, NULL, gen_helper_VMSUMUHS)
+TRANS_FLAGS(ALTIVEC, VMSUMSHS, do_va_int_sat, vmxint_list_ss,
+            gen_vmsumshs_vec, vmxint_list_dot_ss, MO_32, gen_vmsumshs_dot,
+            gen_helper_VMSUMSHS)
+
+TRANS_FLAGS(ALTIVEC, VMHADDSHS, do_va_int_sat, vmxint_list,
+            gen_vmhaddshs_vec, vmxint_list_mh, MO_16, gen_vmhaddshs_rs,
+            gen_helper_VMHADDSHS)
+TRANS_FLAGS(ALTIVEC, VMHRADDSHS, do_va_int_sat, vmxint_list,
+            gen_vmhraddshs_vec, vmxint_list_mh, MO_16, gen_vmhraddshs_rs,
+            gen_helper_VMHRADDSHS)
 
 GEN_VXFORM_NOA(vclzb, 1, 28)
 GEN_VXFORM_NOA(vclzh, 1, 29)
@@ -3084,14 +4191,47 @@ static bool trans_VMULLD(DisasContext *ctx, arg_VX *a)
     return true;
 }
 
-TRANS_FLAGS(ALTIVEC, VMULESB, do_vx_helper, gen_helper_VMULESB)
-TRANS_FLAGS(ALTIVEC, VMULOSB, do_vx_helper, gen_helper_VMULOSB)
-TRANS_FLAGS(ALTIVEC, VMULEUB, do_vx_helper, gen_helper_VMULEUB)
-TRANS_FLAGS(ALTIVEC, VMULOUB, do_vx_helper, gen_helper_VMULOUB)
-TRANS_FLAGS(ALTIVEC, VMULESH, do_vx_helper, gen_helper_VMULESH)
-TRANS_FLAGS(ALTIVEC, VMULOSH, do_vx_helper, gen_helper_VMULOSH)
-TRANS_FLAGS(ALTIVEC, VMULEUH, do_vx_helper, gen_helper_VMULEUH)
-TRANS_FLAGS(ALTIVEC, VMULOUH, do_vx_helper, gen_helper_VMULOUH)
+static void gen_vmul_vec(unsigned vece, bool even, bool sign, TCGv_vec t,
+                         TCGv_vec a, TCGv_vec b)
+{
+    tcg_gen_mov_vec(t, vi_mul(vece, a, b, even, sign, sign));
+}
+
+#define VMUL_VEC(name, vece, even, sign)                                \
+static void gen_##name##_vec(TCGv_vec t, TCGv_vec a, TCGv_vec b,        \
+                             TCGv_vec c, TCGv_vec sat)                  \
+{                                                                       \
+    gen_vmul_vec(vece, even, sign, t, a, b);                            \
+}
+VMUL_VEC(vmulesb, MO_16, true, true)
+VMUL_VEC(vmulosb, MO_16, false, true)
+VMUL_VEC(vmuleub, MO_16, true, false)
+VMUL_VEC(vmuloub, MO_16, false, false)
+VMUL_VEC(vmulesh, MO_32, true, true)
+VMUL_VEC(vmulosh, MO_32, false, true)
+VMUL_VEC(vmuleuh, MO_32, true, false)
+VMUL_VEC(vmulouh, MO_32, false, false)
+#undef VMUL_VEC
+
+static bool do_vx_int(DisasContext *ctx, arg_VX *a, VmxIntFn *fn,
+                      void (*gen_helper)(TCGv_ptr, TCGv_ptr, TCGv_ptr))
+{
+    REQUIRE_VECTOR(ctx);
+    if (vmxint_ok(vmxint_list)) {
+        vmxint_gen(vmxint_list, fn, false, a->vrt, a->vra, a->vrb, -1);
+        return true;
+    }
+    return do_vx_helper(ctx, a, gen_helper);
+}
+
+TRANS_FLAGS(ALTIVEC, VMULESB, do_vx_int, gen_vmulesb_vec, gen_helper_VMULESB)
+TRANS_FLAGS(ALTIVEC, VMULOSB, do_vx_int, gen_vmulosb_vec, gen_helper_VMULOSB)
+TRANS_FLAGS(ALTIVEC, VMULEUB, do_vx_int, gen_vmuleub_vec, gen_helper_VMULEUB)
+TRANS_FLAGS(ALTIVEC, VMULOUB, do_vx_int, gen_vmuloub_vec, gen_helper_VMULOUB)
+TRANS_FLAGS(ALTIVEC, VMULESH, do_vx_int, gen_vmulesh_vec, gen_helper_VMULESH)
+TRANS_FLAGS(ALTIVEC, VMULOSH, do_vx_int, gen_vmulosh_vec, gen_helper_VMULOSH)
+TRANS_FLAGS(ALTIVEC, VMULEUH, do_vx_int, gen_vmuleuh_vec, gen_helper_VMULEUH)
+TRANS_FLAGS(ALTIVEC, VMULOUH, do_vx_int, gen_vmulouh_vec, gen_helper_VMULOUH)
 TRANS_FLAGS2(ISA207, VMULESW, do_vx_helper, gen_helper_VMULESW)
 TRANS_FLAGS2(ISA207, VMULOSW, do_vx_helper, gen_helper_VMULOSW)
 TRANS_FLAGS2(ISA207, VMULEUW, do_vx_helper, gen_helper_VMULEUW)

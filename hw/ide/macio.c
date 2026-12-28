@@ -32,6 +32,8 @@
 #include "hw/misc/macio/macio.h"
 #include "system/block-backend.h"
 #include "system/dma.h"
+#include "hw/pci/pci_device.h"
+#include "qapi/error.h"
 
 #include "ide-internal.h"
 
@@ -96,7 +98,7 @@ static void pmac_ide_atapi_transfer_cb(void *opaque, int ret)
     if (s->lba == -1) {
         /* Non-block ATAPI transfer - just copy to RAM */
         s->io_buffer_size = MIN(s->io_buffer_size, io->len);
-        dma_memory_write(&address_space_memory, io->addr, s->io_buffer,
+        dma_memory_write(io->as, io->addr, s->io_buffer,
                          s->io_buffer_size, MEMTXATTRS_UNSPECIFIED);
         io->len = 0;
         ide_atapi_cmd_ok(s);
@@ -108,7 +110,7 @@ static void pmac_ide_atapi_transfer_cb(void *opaque, int ret)
     offset = ((int64_t)s->lba << 11) + s->io_buffer_index;
 
     qemu_sglist_init(&s->sg, DEVICE(m), io->len / MACIO_PAGE_SIZE + 1,
-                     &address_space_memory);
+                     io->as);
     qemu_sglist_add(&s->sg, io->addr, io->len);
     s->io_buffer_size -= io->len;
     s->io_buffer_index += io->len;
@@ -171,7 +173,7 @@ static void pmac_ide_transfer_cb(void *opaque, int ret)
     offset = (ide_get_sector(s) << 9) + s->io_buffer_index;
 
     qemu_sglist_init(&s->sg, DEVICE(m), io->len / MACIO_PAGE_SIZE + 1,
-                     &address_space_memory);
+                     io->as);
     qemu_sglist_add(&s->sg, io->addr, io->len);
     s->io_buffer_size -= io->len;
     s->io_buffer_index += io->len;
@@ -336,6 +338,7 @@ static void pmac_ide_write(void *opaque, hwaddr addr, uint64_t val,
         if (size == 4) {
             if (val & 0x80000000u) {
                 d->irq_reg &= 0x7fffffff;
+                qemu_set_irq(d->real_dma_irq, 0);
             }
         }
         break;
@@ -369,6 +372,7 @@ static void macio_ide_reset(DeviceState *dev)
     MACIOIDEState *d = MACIO_IDE(dev);
 
     ide_bus_reset(&d->bus, IDE_RESET_HARDWARE);
+    d->dma_active = false;
 }
 
 static int ide_nop_int(const IDEDMA *dma, bool is_write)
@@ -426,17 +430,21 @@ static void pmac_ide_irq(void *opaque, int n, int level)
     MACIOIDEState *s = opaque;
     uint32_t mask = 0x80000000u >> n;
 
-    /* We need to reflect the IRQ state in the irq register */
-    if (level) {
-        s->irq_reg |= mask;
-    } else {
-        s->irq_reg &= ~mask;
-    }
-
+    /*
+     * The disk interrupt is an image of the drive's line. The DMA
+     * interrupt latches, and its line stays up until the driver clears
+     * the latch through the interrupt state register.
+     */
     if (n) {
+        if (level) {
+            s->irq_reg |= mask;
+        } else {
+            s->irq_reg &= ~mask;
+        }
         qemu_set_irq(s->real_ide_irq, level);
-    } else {
-        qemu_set_irq(s->real_dma_irq, level);
+    } else if (level) {
+        s->irq_reg |= mask;
+        qemu_set_irq(s->real_dma_irq, 1);
     }
 }
 
@@ -482,9 +490,145 @@ static const TypeInfo macio_ide_type_info = {
     .class_init = macio_ide_class_init,
 };
 
+/*
+ * K2 ATA-100 BAR: feature control at 0, DBDMA at 0x1000, taskfile at
+ * 0x2000.
+ */
+static uint64_t k2_uata_fcr_read(void *opaque, hwaddr addr, unsigned size)
+{
+    K2UATAState *s = opaque;
+
+    return addr ? 0 : s->fcr;
+}
+
+static void k2_uata_fcr_write(void *opaque, hwaddr addr, uint64_t val,
+                              unsigned size)
+{
+    K2UATAState *s = opaque;
+
+    if (!addr) {
+        s->fcr = val;
+    }
+}
+
+static const MemoryRegionOps k2_uata_fcr_ops = {
+    .read = k2_uata_fcr_read,
+    .write = k2_uata_fcr_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+/*
+ * The drive interrupts on INTA, and its line is also the channel's s7,
+ * which Apple's driver waits on before a transfer ends. The DMA interrupt
+ * has an MPIC input of its own: Apple's driver runs its DMA-completion
+ * check whenever that source fires.
+ */
+static void k2_uata_set_irq(void *opaque, int n, int level)
+{
+    K2UATAState *s = opaque;
+
+    s->irq_level[n] = level;
+    if (n == MACIO_IDE_PMAC_IDE_IRQ) {
+        DBDMA_set_devstat(&s->dbdma, 0, level ? 0x80 : 0);
+        pci_set_irq(PCI_DEVICE(s), level);
+    } else {
+        qemu_set_irq(s->dma_irq, level);
+    }
+}
+
+static void k2_uata_realize(PCIDevice *d, Error **errp)
+{
+    K2UATAState *s = K2_UATA(d);
+    SysBusDevice *sbd;
+
+    pci_config_set_interrupt_pin(d->config, 1);
+
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->dbdma), errp)) {
+        return;
+    }
+    DBDMA_set_address_space(&s->dbdma, pci_device_iommu_address_space(d));
+
+    qdev_prop_set_uint32(DEVICE(&s->ide), "channel", 0);
+    object_property_set_link(OBJECT(&s->ide), "dbdma", OBJECT(&s->dbdma),
+                             &error_abort);
+    macio_ide_register_dma(&s->ide);
+    if (!sysbus_realize(SYS_BUS_DEVICE(&s->ide), errp)) {
+        return;
+    }
+    sbd = SYS_BUS_DEVICE(&s->ide);
+    sysbus_connect_irq(sbd, 0, qemu_allocate_irq(k2_uata_set_irq, s,
+                                                 MACIO_IDE_PMAC_IDE_IRQ));
+    sysbus_connect_irq(sbd, 1, qemu_allocate_irq(k2_uata_set_irq, s,
+                                                 MACIO_IDE_PMAC_DMA_IRQ));
+    DBDMA_set_devstat(&s->dbdma, 0, 0);
+
+    memory_region_init(&s->bar, OBJECT(s), "k2-uata", 0x4000);
+    memory_region_init_io(&s->fcr_mem, OBJECT(s), &k2_uata_fcr_ops, s,
+                          "k2-uata-fcr", 0x1000);
+    memory_region_add_subregion(&s->bar, 0x0000, &s->fcr_mem);
+    memory_region_add_subregion(&s->bar, 0x1000,
+                                sysbus_mmio_get_region(
+                                    SYS_BUS_DEVICE(&s->dbdma), 0));
+    memory_region_add_subregion(&s->bar, 0x2000, &s->ide.mem);
+    pci_register_bar(d, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->bar);
+}
+
+static void k2_uata_init(Object *obj)
+{
+    K2UATAState *s = K2_UATA(obj);
+
+    object_initialize_child(obj, "dbdma", &s->dbdma, TYPE_MAC_DBDMA);
+    object_initialize_child(obj, "ide", &s->ide, TYPE_MACIO_IDE);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->dma_irq, "dma", 1);
+}
+
+void k2_uata_init_drives(K2UATAState *s, DriveInfo **hd_table)
+{
+    macio_ide_init_drives(&s->ide, hd_table);
+}
+
+static const VMStateDescription vmstate_k2_uata = {
+    .name = "k2-uata",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_PCI_DEVICE(parent_obj, K2UATAState),
+        VMSTATE_UINT32(fcr, K2UATAState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void k2_uata_class_init(ObjectClass *oc, const void *data)
+{
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(oc);
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    k->realize = k2_uata_realize;
+    k->vendor_id = PCI_VENDOR_ID_APPLE;
+    k->device_id = PCI_DEVICE_ID_APPLE_K2_ATA100;
+    k->class_id = PCI_CLASS_OTHERS << 8;
+    dc->vmsd = &vmstate_k2_uata;
+    dc->user_creatable = false;
+    set_bit(DEVICE_CATEGORY_STORAGE, dc->categories);
+}
+
+static const TypeInfo k2_uata_type_info = {
+    .name = TYPE_K2_UATA,
+    .parent = TYPE_PCI_DEVICE,
+    .instance_size = sizeof(K2UATAState),
+    .instance_init = k2_uata_init,
+    .class_init = k2_uata_class_init,
+    .interfaces = (const InterfaceInfo[]) {
+        { INTERFACE_CONVENTIONAL_PCI_DEVICE },
+        { },
+    },
+};
+
 static void macio_ide_register_types(void)
 {
     type_register_static(&macio_ide_type_info);
+    type_register_static(&k2_uata_type_info);
 }
 
 /* hd_table must contain 2 block drivers */

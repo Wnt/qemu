@@ -59,6 +59,16 @@
 #define TCG_TARGET_HAS_bitsel_vec       have_avx512vl
 #define TCG_TARGET_HAS_cmpsel_vec       1
 #define TCG_TARGET_HAS_tst_vec          have_avx512bw
+#define TCG_TARGET_HAS_fparith_vec      (cpuinfo & CPUINFO_FMA)
+#define TCG_TARGET_HAS_vfparith_vec     (cpuinfo & CPUINFO_FMA)
+#define TCG_TARGET_HAS_dot2_vec         1
+#define TCG_TARGET_HAS_mulhrs_vec       1
+#define TCG_TARGET_HAS_zip_vec          1
+#define TCG_TARGET_HAS_extract2_vec     1
+#define TCG_TARGET_HAS_qemu_ldst_vec    1
+#define TCG_TARGET_NEED_OOL
+#define TCG_TARGET_HAS_fcvt_vec         1
+#define TCG_TARGET_HAS_qemu_anc_vec     1
 
 #define TCG_TARGET_deposit_valid(type, ofs, len) \
     ((ofs) == 0 && ((len) == 8 || (len) == 16))
