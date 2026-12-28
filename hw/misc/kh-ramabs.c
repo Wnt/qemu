@@ -99,6 +99,7 @@
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "system/dma.h"
+#include "system/physmem.h"
 #include "system/runstate.h"
 #include "ui/input.h"
 
@@ -108,6 +109,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(KhRamAbsState, KH_RAMABS)
 #define RX_MAX          256
 #define TX_MAX          512
 #define PUBLISH_TRIES   6      /* re-issues before a target is given up on */
+#define WRITE_TRIES     64     /* read-back mismatches before it is no RAM  */
 #define PROBE_TRIES     8      /* verification attempts before failing closed */
 
 /*
@@ -291,7 +293,7 @@ static void kh_rd_pt(KhRamAbsState *s, hwaddr off, int *x, int *y)
     const KhLayoutDef *L = s->ldef;
     int a, c;
 
-    cpu_physical_memory_read(s->addr + off, b, kh_pt_bytes(s));
+    physical_memory_read(s->addr + off, b, kh_pt_bytes(s));
     if (L->esz == 4) {
         a = (int32_t)ldl_le_p(b);
         c = (int32_t)ldl_le_p(b + 4);
@@ -330,7 +332,7 @@ static void kh_wr_pt(KhRamAbsState *s, hwaddr off, int x, int y)
         stw_le_p(b, (uint16_t)(int16_t)a);
         stw_le_p(b + 2, (uint16_t)(int16_t)c);
     }
-    cpu_physical_memory_write(s->addr + off, b, kh_pt_bytes(s));
+    physical_memory_write(s->addr + off, b, kh_pt_bytes(s));
 }
 
 /*
@@ -369,7 +371,7 @@ static bool kh_read_point(KhRamAbsState *s, int *x, int *y)
  * find it exactly where it wanted it, and declare the address good. Proving the
  * write landed is the half of verification that a probe cannot supply.
  */
-static bool kh_write_point(KhRamAbsState *s, int x, int y)
+static bool kh_write_point_once(KhRamAbsState *s, int x, int y)
 {
     int rx, ry;
 
@@ -393,6 +395,26 @@ static bool kh_write_point(KhRamAbsState *s, int x, int y)
     kh_wr_pt(s, 0, x, y);
     kh_rd_pt(s, 0, &rx, &ry);
     return rx == x && ry == y;
+}
+
+/*
+ * One mismatch is not a verdict. The guest runs on its own thread and owns this
+ * coordinate too: when it adds a mouse packet between our store and our load,
+ * the read-back is the guest's value, not a lost write. That happens in any
+ * tracking loop that polls the mouse without pause (Oberon's drag loops), and
+ * taking it for "not guest RAM" left the station without a pointer for good.
+ * Memory that is not there fails every try.
+ */
+static bool kh_write_point(KhRamAbsState *s, int x, int y)
+{
+    int i;
+
+    for (i = 0; i < WRITE_TRIES; i++) {
+        if (kh_write_point_once(s, x, y)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool kh_onscreen(KhRamAbsState *s, int x, int y)
@@ -534,8 +556,8 @@ static void kh_issue(KhRamAbsState *s)
         }
         s->want_x = s->tgt_x;
         s->want_y = s->tgt_y;
-        cpu_physical_memory_read(s->addr + MAC_OFF_CRSRCOUPLE, &couple, 1);
-        cpu_physical_memory_write(s->addr + MAC_OFF_CRSRNEW, &couple, 1);
+        physical_memory_read(s->addr + MAC_OFF_CRSRCOUPLE, &couple, 1);
+        physical_memory_write(s->addr + MAC_OFF_CRSRNEW, &couple, 1);
         s->published = true;
         if (s->trace) {
             info_report("kh-ramabs: issue target=%d,%d publish=crsrnew "
