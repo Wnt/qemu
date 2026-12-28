@@ -618,6 +618,7 @@ static int fpu_post_load(void *opaque, int version)
 {
     M68kCPU *s = opaque;
 
+    cpu_m68k_set_fpcr(&s->env, s->env.fpcr);
     cpu_m68k_set_fpsr(&s->env, s->env.fpsr);
     return 0;
 }
@@ -763,6 +764,31 @@ const VMStateDescription vmstate_68040_spregs = {
     }
 };
 
+/* the 68010, 68020, 68030 and 68060 have them too */
+static bool cpu_spregs_needed(void *opaque)
+{
+    M68kCPU *s = opaque;
+
+    return m68k_feature(&s->env, M68K_FEATURE_M68K) &&
+           m68k_feature(&s->env, M68K_FEATURE_MOVEC) &&
+           !m68k_feature(&s->env, M68K_FEATURE_M68040);
+}
+
+static const VMStateDescription vmstate_spregs = {
+    .name = "cpu/spregs",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cpu_spregs_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(env.vbr, M68kCPU),
+        VMSTATE_UINT32(env.cacr, M68kCPU),
+        VMSTATE_UINT32(env.caar, M68kCPU),
+        VMSTATE_UINT32(env.sfc, M68kCPU),
+        VMSTATE_UINT32(env.dfc, M68kCPU),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_m68k_cpu = {
     .name = "cpu",
     .version_id = 1,
@@ -790,6 +816,7 @@ static const VMStateDescription vmstate_m68k_cpu = {
         &vmstate_68040_mmu,
         &vmstate_68030_mmu,
         &vmstate_68040_spregs,
+        &vmstate_spregs,
         &vmstate_m68000_g0,
         NULL
     },
