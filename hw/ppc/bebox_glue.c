@@ -73,7 +73,7 @@ struct BeBoxGlueState {
     uint32_t resets;
 };
 
-static void glue_update(BeBoxGlueState *s)
+static void glue_update_ints(BeBoxGlueState *s)
 {
     int n;
 
@@ -83,6 +83,11 @@ static void glue_update(BeBoxGlueState *s)
         qemu_set_irq(s->cpu_smi[n],
                      !!(s->xproc & s->mask[n] & GLUE_SMI(n)));
     }
+}
+
+static void glue_update(BeBoxGlueState *s)
+{
+    glue_update_ints(s);
     /* Both resets are active low */
     qemu_set_irq(s->cpu1_hreset, !(s->resets & RS_CPU1_HRESET));
     qemu_set_irq(s->cpu1_sreset, !(s->resets & RS_CPU1_SRESET));
@@ -228,10 +233,21 @@ static void glue_init(Object *obj)
     qdev_init_gpio_out_named(dev, &s->cpu1_sreset, "cpu1-sreset", 1);
 }
 
+static int glue_post_load(void *opaque, int version_id)
+{
+    /*
+     * The CPUs do not keep their input lines. Leave the resets alone: a
+     * change would start CPU 1 from its reset vector.
+     */
+    glue_update_ints(opaque);
+    return 0;
+}
+
 static const VMStateDescription vmstate_glue = {
     .name = "bebox-glue",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = glue_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(sources, BeBoxGlueState),
         VMSTATE_UINT32_ARRAY(mask, BeBoxGlueState, 2),

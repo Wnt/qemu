@@ -50,6 +50,7 @@
 #include "system/tcg.h"
 #include "target/ppc/cpu-qom.h"
 #include "cpu.h"
+#include "migration/vmstate.h"
 #include "trace.h"
 
 #define TYPE_BEBOX_MACHINE MACHINE_TYPE_NAME("bebox")
@@ -123,14 +124,28 @@ static void bebox_cpu_reset(void *opaque)
     cpu_ppc_tb_reset(&cpu->env);
 }
 
+/*
+ * These run later on the CPU's thread. loadvm resets the machine and then
+ * loads the CPUs, all before that: do nothing if the line has changed.
+ */
 static void bebox_cpu1_stop(CPUState *cs, run_on_cpu_data data)
 {
+    BeBoxMachineState *s = data.host_ptr;
+
+    if (!s->cpu1_in_reset) {
+        return;
+    }
     cpu_reset(cs);
     cs->halted = 1;
 }
 
 static void bebox_cpu1_start(CPUState *cs, run_on_cpu_data data)
 {
+    BeBoxMachineState *s = data.host_ptr;
+
+    if (s->cpu1_in_reset) {
+        return;
+    }
     cpu_reset(cs);
     cs->halted = 0;
 }
@@ -149,7 +164,7 @@ static void bebox_cpu1_hreset(void *opaque, int n, int level)
     }
     s->cpu1_in_reset = level;
     async_run_on_cpu(CPU(s->cpu[1]), level ? bebox_cpu1_stop :
-                     bebox_cpu1_start, RUN_ON_CPU_NULL);
+                     bebox_cpu1_start, RUN_ON_CPU_HOST_PTR(s));
 }
 
 static void bebox_cpu1_sreset(void *opaque, int n, int level)
@@ -187,6 +202,25 @@ static void bebox_machine_reset(MachineState *machine, ResetType type)
                   s->slice_us * SCALE_US);
     }
 }
+
+static bool bebox_smp_needed(void *opaque)
+{
+    BeBoxMachineState *s = opaque;
+
+    return s->ncpus > 1;
+}
+
+static const VMStateDescription vmstate_bebox_smp = {
+    .name = "bebox/smp",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = bebox_smp_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(cpu1_in_reset, BeBoxMachineState),
+        VMSTATE_TIMER_PTR(slice_timer, BeBoxMachineState),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 /* Boot ROM */
 
@@ -465,6 +499,7 @@ static void bebox_init(MachineState *machine)
                                       s);
     }
     s->cpu1_in_reset = true;
+    vmstate_register(NULL, 0, &vmstate_bebox_smp, s);
 }
 
 static void bebox_machine_instance_init(Object *obj)
