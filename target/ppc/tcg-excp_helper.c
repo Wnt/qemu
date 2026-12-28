@@ -518,6 +518,22 @@ static G_NORETURN void os_idle_halt(CPUPPCState *env, target_ulong resume)
 }
 
 /*
+ * "b ." can only be left by an interrupt: halt until one comes. With
+ * interrupts disabled, or one already pending, only end the time slice.
+ */
+void HELPER(self_branch_idle)(CPUPPCState *env, target_ulong nip)
+{
+    CPUState *cs = env_cpu(env);
+
+    if (os_idle_quiet(env)) {
+        os_idle_halt(env, nip);
+    }
+    env->nip = nip;
+    cs->exception_index = EXCP_YIELD;
+    cpu_loop_exit(cs);
+}
+
+/*
  * Spin on for OS_IDLE_POLL_NS after the idle loop was entered, as an I/O
  * often completes that soon and waking a halted vCPU takes longer (KVM's
  * halt polling does the same). A call more than OS_IDLE_GAP_NS after the

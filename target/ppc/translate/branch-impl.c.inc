@@ -50,12 +50,14 @@ static bool trans_B(DisasContext *ctx, arg_I_b *a)
      * "b ." is an idle loop, as in BeOS's idle threads: give the host
      * thread to the other CPUs until an interrupt takes this one out of
      * it. With round-robin TCG the CPUs share one thread, and the spin
-     * would take time from the CPU doing the work. Only on the boards
-     * that ask for it (the BeBox), and not while single-stepping or with
-     * icount: see ctx->idle_yield.
+     * would take time from the CPU doing the work. The helper halts the
+     * CPU when interrupts are enabled, so that an idle guest leaves the
+     * host idle too. Only on the boards that ask for it (the BeBox), and
+     * not while single-stepping or with icount: see ctx->idle_yield.
      */
     if (ctx->idle_yield && !a->lk && target == ctx->cia) {
-        gen_exception_nip(ctx, EXCP_YIELD, ctx->cia);
+        gen_helper_self_branch_idle(tcg_env, tcg_constant_tl(ctx->cia));
+        ctx->base.is_jmp = DISAS_NORETURN;
         return true;
     }
 #endif
