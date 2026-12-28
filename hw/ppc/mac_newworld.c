@@ -656,6 +656,7 @@ static void ppc_core99_init(MachineState *machine)
              */
             nec_bus = pci_bridge_get_sec_bus(U3_HT_HOST_BRIDGE(ht_dev)->k2[1]);
             ehci = pci_new_multifunction(PCI_DEVFN(11, 2), "nec-usb-ehci");
+            qdev_prop_set_uint8(DEVICE(ehci), "num-ports", 5);
             pci_realize_and_unref(ehci, nec_bus, &error_fatal);
             ehci_bus = QLIST_FIRST(&DEVICE(ehci)->child_bus);
             for (i = 0; i < 2; i++) {
