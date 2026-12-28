@@ -315,8 +315,7 @@ void pmac_format_nvram_core99(MacIONVRAMState *nvr)
 
     common = (ChrpNvramPartHdr *)&bank[32];
     end = chrp_nvram_create_system_partition(&bank[32], DEF_SYSTEM_SIZE,
-                                             MACIO_NVRAM_SIZE - 32);
-    pstrcpy(common->name, sizeof(common->name), "common");
+                                             MACIO_NVRAM_SIZE - 32, "common");
     chrp_nvram_finish_partition(common, end);
     chrp_nvram_create_free_partition(&bank[32 + end],
                                      MACIO_NVRAM_SIZE - 32 - end);

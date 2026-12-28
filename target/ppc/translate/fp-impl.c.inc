@@ -94,7 +94,7 @@ static void native_fp_init(void)
     native_fcvt_on = tcg_can_emit_fcvt() &&
                      native_env("PPC_NATIVE_FPCVT", true);
     if (native_fcvt_on) {
-        tcg_set_fcvt_ref(helper_todouble, helper_tosingle);
+        tcg_set_fcvt_ref(HELPER(todouble), HELPER(tosingle));
     }
     native_anchor_on = native_env("PPC_NATIVE_FPMEM", true);
 #endif
