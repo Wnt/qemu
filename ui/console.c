@@ -25,6 +25,7 @@
 #include "qemu/osdep.h"
 #include "standard-headers/linux/input-event-codes.h"
 #include "ui/console.h"
+#include "system/runstate.h"
 #include "ui/vgafont.h"
 #include "hw/core/qdev.h"
 #include "qapi/error.h"
@@ -114,6 +115,10 @@ static void gui_update(void *opaque)
         if (interval > dcl_interval) {
             interval = dcl_interval;
         }
+    }
+    /* a stopped guest's picture cannot change: no fast poll for it */
+    if (interval < GUI_REFRESH_INTERVAL_DEFAULT && !runstate_is_running()) {
+        interval = GUI_REFRESH_INTERVAL_DEFAULT;
     }
     if (ds->update_interval != interval) {
         ds->update_interval = interval;

@@ -1313,6 +1313,18 @@ dbus_display_listener_new(const char *bus_name,
         ops = &dbus_gl_dcl_ops;
     }
 #endif
+    /*
+     * kernel-hive: SH_DBUS_UPDATE_MS=1..29 polls the display that often
+     * instead of every 30 ms (gui_update() keeps 30 ms while stopped)
+     */
+    {
+        const char *ms_env = getenv("SH_DBUS_UPDATE_MS");
+        int ms = ms_env ? atoi(ms_env) : 0;
+
+        if (ms >= 1 && ms < GUI_REFRESH_INTERVAL_DEFAULT) {
+            ddl->dcl.update_interval = ms;
+        }
+    }
     qemu_console_register_listener(con, &ddl->dcl, ops);
 
     return ddl;
