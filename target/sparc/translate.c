@@ -28,6 +28,8 @@
 #include "exec/helper-gen.h"
 #include "exec/translator.h"
 #include "exec/translation-block.h"
+#include "exec/cpu-common.h"
+#include "qemu/bswap.h"
 #include "exec/log.h"
 #include "fpu/softfloat.h"
 #include "asi.h"
@@ -7606,6 +7608,7 @@ static void gen_sparc64_idle(DisasContext *dc, CPUSPARCState *env,
 {
     target_ulong start = dc->pc - 4 * S64_IDLE_BEFORE;
     uint32_t w[S64_IDLE_BEFORE + 1 + S64_IDLE_AFTER];
+    uint8_t b[4];
     int k, i;
     TCGv addr;
 
@@ -7618,7 +7621,7 @@ static void gen_sparc64_idle(DisasContext *dc, CPUSPARCState *env,
         return;
     }
     /*
-     * Only words on the call's page are read; the others are 0 (illtrap),
+     * Words after the call's page are not read; they are 0 (illtrap),
      * which no layout has
      */
     for (i = 0; i < ARRAY_SIZE(w); i++) {
@@ -7626,6 +7629,16 @@ static void gen_sparc64_idle(DisasContext *dc, CPUSPARCState *env,
             w[i] = insn;
         } else if (translator_is_same_page(&dc->base, start + 4 * i)) {
             w[i] = translator_ldl_end(env, &dc->base, start + 4 * i, MO_BE);
+        } else if (i < S64_IDLE_BEFORE &&
+                   !cpu_memory_rw_debug(env_cpu(env), start + 4 * i, b,
+                                        sizeof(b), false)) {
+            /*
+             * The loop starts on the page before: Solaris 7 106541-08 has
+             * the call at 0x10044014. Read without recording: this block
+             * is not flushed if that page is written, which only a kernel
+             * module load over idle() would do.
+             */
+            w[i] = ldl_be_p(b);
         } else {
             w[i] = 0;
         }
