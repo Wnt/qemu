@@ -498,7 +498,18 @@ void HELPER(float_check_status)(CPUPPCState *env)
 
 void HELPER(reset_fpstatus)(CPUPPCState *env)
 {
-    set_float_exception_flags(0, &env->fp_status);
+    /*
+     * Hardfloat works only while the inexact flag is already set. Once the guest
+     * has the sticky FPSCR[XX] and does not trap on it, one more inexact result
+     * changes nothing but FPSCR[FI], which then stays 1 after an exact result as
+     * well. Everything else, the results included, is the same bit for bit.
+     * Only on the G3 and G4: the AIX diagnostics look at FPSCR[FI].
+     */
+    int keep = (env->fpscr & (FP_XX | FP_XE)) == FP_XX &&
+               (env->excp_model == POWERPC_EXCP_7xx ||
+                env->excp_model == POWERPC_EXCP_74xx) ? float_flag_inexact : 0;
+
+    set_float_exception_flags(keep, &env->fp_status);
     env->fp_keep_target = false;
 }
 
@@ -875,13 +886,13 @@ static FParithResult fparith_helpers(CPUPPCState *env, uint64_t a,
                                      uint64_t fpscr)
 {
     static uint64_t (* const ab[2][4])(CPUPPCState *, uint64_t, uint64_t) = {
-        { helper_FADD, helper_FSUB, helper_FMUL, helper_FDIV },
-        { helper_FADDS, helper_FSUBS, helper_FMULS, helper_FDIVS },
+        { HELPER(FADD), HELPER(FSUB), HELPER(FMUL), HELPER(FDIV) },
+        { HELPER(FADDS), HELPER(FSUBS), HELPER(FMULS), HELPER(FDIVS) },
     };
     static uint64_t (* const acb[2][4])(CPUPPCState *, uint64_t, uint64_t,
                                         uint64_t) = {
-        { helper_FMADD, helper_FMSUB, helper_FNMADD, helper_FNMSUB },
-        { helper_FMADDS, helper_FMSUBS, helper_FNMADDS, helper_FNMSUBS },
+        { HELPER(FMADD), HELPER(FMSUB), HELPER(FNMADD), HELPER(FNMSUB) },
+        { HELPER(FMADDS), HELPER(FMSUBS), HELPER(FNMADDS), HELPER(FNMSUBS) },
     };
     target_ulong save = env->fpscr;
     unsigned op = desc & FPARITH_OP_MASK;
@@ -889,16 +900,16 @@ static FParithResult fparith_helpers(CPUPPCState *env, uint64_t a,
     uint64_t r;
 
     env->fpscr = fpscr;
-    helper_reset_fpstatus(env);
+    HELPER(reset_fpstatus)(env);
     if (op == FPARITH_RSP) {
-        r = helper_FRSP(env, a);
+        r = HELPER(FRSP)(env, a);
     } else if (op >= FPARITH_MADD) {
         r = acb[sgl][op - FPARITH_MADD](env, a, c, b);
     } else {
         r = ab[sgl][op](env, a, b);
     }
-    helper_compute_fprf_float64(env, r);
-    helper_float_check_status(env);
+    HELPER(compute_fprf_float64)(env, r);
+    HELPER(float_check_status)(env);
     fpscr = env->fpscr;
     env->fpscr = save;
     return (FParithResult) { r, fpscr };
@@ -973,7 +984,7 @@ FParithResult ppc_fparith_ref(void *opaque, uint64_t a, uint64_t c,
         r = sgl ? float64r32_div(a, b, &s) : float64_div(a, b, &s);
         break;
     case FPARITH_RSP:
-        r = helper_todouble(float64_to_float32(a, &s));
+        r = HELPER(todouble)(float64_to_float32(a, &s));
         break;
     default:
         r = sgl ? float64r32_muladd(a, c, b, mflags[op - FPARITH_MADD], &s)

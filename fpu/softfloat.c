@@ -1728,9 +1728,54 @@ float64_sub(float64 a, float64 b, float_status *s)
     return float64_addsub(a, b, s, hard_f64_sub, soft_f64_sub);
 }
 
+/*
+ * float64r32: single precision arithmetic on values held as float64 (ppc).
+ *
+ * If every operand is exactly a float32 (zero or normal), the operation is the
+ * float32 one, and the host's float32 operation gives the same bits: one
+ * rounding, straight to float32. That holds for operands that were loaded with
+ * lfs or that a single precision instruction produced. All else, and every
+ * result that is infinite or near the denormals, goes to softfloat.
+ */
+static inline bool f64r32_is_f32(float64 a)
+{
+    uint64_t v = float64_val(a);
+    int exp = extract64(v, 52, 11);
+
+    return !(v & MAKE_64BIT_MASK(0, 29)) &&
+           (likely(exp > 1023 - 127 && exp < 1023 + 128) || (v << 1) == 0);
+}
+
+static inline float f64r32_to_host(float64 a)
+{
+    union_float64 u = { .s = a };
+    return u.h;
+}
+
+static inline float64 f64r32_from_host(float r)
+{
+    union_float64 u = { .h = r };
+    return u.s;
+}
+
+static inline bool f64r32_result_ok(float r)
+{
+    return likely(fabsf(r) > FLT_MIN && fabsf(r) <= FLT_MAX);
+}
+
 static float64 float64r32_addsub(float64 a, float64 b, float_status *status,
                                  bool subtract)
 {
+    if (can_use_fpu(status) && f64r32_is_f32(a) && f64r32_is_f32(b)) {
+        float ha = f64r32_to_host(a), hb = f64r32_to_host(b);
+        float r = subtract ? ha - hb : ha + hb;
+
+        /* A zero sum is exact. */
+        if (f64r32_result_ok(r) || r == 0) {
+            return f64r32_from_host(r);
+        }
+    }
+
     FloatParts64 pa = float64_unpack_canonical(a, status);
     FloatParts64 pb = float64_unpack_canonical(b, status);
     FloatParts64 pr = parts64_addsub(&pa, &pb, status, subtract);
@@ -1871,6 +1916,14 @@ float64_mul(float64 a, float64 b, float_status *s)
 
 float64 float64r32_mul(float64 a, float64 b, float_status *status)
 {
+    if (can_use_fpu(status) && f64r32_is_f32(a) && f64r32_is_f32(b)) {
+        float r = f64r32_to_host(a) * f64r32_to_host(b);
+
+        if (f64r32_result_ok(r) || float64_is_zero(a) || float64_is_zero(b)) {
+            return f64r32_from_host(r);
+        }
+    }
+
     FloatParts64 pa = float64_unpack_canonical(a, status);
     FloatParts64 pb = float64_unpack_canonical(b, status);
     FloatParts64 pr = parts64_mul(&pa, &pb, status);
@@ -2128,6 +2181,25 @@ float64_muladd(float64 xa, float64 xb, float64 xc, int flags, float_status *s)
 float64 float64r32_muladd(float64 a, float64 b, float64 c,
                           int flags, float_status *status)
 {
+    if (can_use_fpu(status) && !force_soft_fma &&
+        f64r32_is_f32(a) && f64r32_is_f32(b) && f64r32_is_f32(c)) {
+        float ha = f64r32_to_host(a);
+        float hc = f64r32_to_host(c);
+        float r;
+
+        if (flags & float_muladd_negate_product) {
+            ha = -ha;
+        }
+        if (flags & float_muladd_negate_c) {
+            hc = -hc;
+        }
+        r = fmaf(ha, f64r32_to_host(b), hc);
+        /* With a zero product the sum is exact. */
+        if (f64r32_result_ok(r) || float64_is_zero(a) || float64_is_zero(b)) {
+            return f64r32_from_host(flags & float_muladd_negate_result ? -r : r);
+        }
+    }
+
     FloatParts64 pa = float64_unpack_canonical(a, status);
     FloatParts64 pb = float64_unpack_canonical(b, status);
     FloatParts64 pc = float64_unpack_canonical(c, status);
@@ -2266,6 +2338,15 @@ float64_div(float64 a, float64 b, float_status *s)
 
 float64 float64r32_div(float64 a, float64 b, float_status *status)
 {
+    if (can_use_fpu(status) && f64r32_is_f32(a) && f64r32_is_f32(b) &&
+        !float64_is_zero(b)) {
+        float r = f64r32_to_host(a) / f64r32_to_host(b);
+
+        if (f64r32_result_ok(r) || float64_is_zero(a)) {
+            return f64r32_from_host(r);
+        }
+    }
+
     FloatParts64 pa = float64_unpack_canonical(a, status);
     FloatParts64 pb = float64_unpack_canonical(b, status);
     FloatParts64 pr = parts64_div(&pa, &pb, status);
@@ -2634,6 +2715,16 @@ float16 float64_to_float16(float64 a, bool ieee, float_status *s)
 
 float32 float64_to_float32(float64 a, float_status *s)
 {
+    if (can_use_fpu(s) && float64_is_zero_or_normal(a)) {
+        union_float64 ua = { .s = a };
+        union_float32 ur = { .h = ua.h };
+
+        if ((fabsf(ur.h) > FLT_MIN && fabsf(ur.h) <= FLT_MAX) ||
+            float64_is_zero(a)) {
+            return ur.s;
+        }
+    }
+
     FloatParts64 p = float64_unpack_canonical(a, s);
 
     parts64_float_to_float(&p, s);
