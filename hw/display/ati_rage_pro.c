@@ -1660,7 +1660,9 @@ static void rp_draw_row(RageProState *s, const RageProScanout *sc,
 /*
  * The hardware cursor over a row: 64 x 64, two bits a pixel (the first in
  * the low bits of each byte), 16 bytes a row: colour 0, colour 1,
- * transparent, or the screen inverted.
+ * transparent, or the screen inverted. The vertical offset only takes rows
+ * off the count: the image starts at CUR_OFFSET, which a driver moves on by
+ * the rows hidden above the screen, but not by those below its bottom.
  */
 static void rp_draw_cursor(RageProState *s, const RageProCursor *c,
                            unsigned width, unsigned y, uint32_t *out)
@@ -1681,7 +1683,7 @@ static void rp_draw_cursor(RageProState *s, const RageProCursor *c,
         if (x < 0 || x >= (int)width) {
             continue;
         }
-        code = (rp_byte(s, c->bits + (j + c->voff) * 16 + col / 4) >>
+        code = (rp_byte(s, c->bits + j * 16 + col / 4) >>
                 ((col % 4) * 2)) & 3;
         if (code < 2) {
             out[x] = c->colour[code];
@@ -1810,7 +1812,12 @@ static bool rp_cursor_state(void *opaque, QemuCursorState *cs)
     }
     cs->visible = true;
     cs->x = c.x - (int)c.hoff;
-    cs->y = c.y - (int)c.voff;
+    cs->y = c.y;
+    if (!c.y) {
+        /* part of it may be above the screen: from its own first row */
+        cs->y -= c.voff;
+        c.bits -= MIN(c.bits, c.voff * 16);
+    }
     cs->w = 64;
     cs->h = 64;
     if (c.bits + 1024 <= s->vram_size) {
