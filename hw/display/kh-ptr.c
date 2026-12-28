@@ -943,7 +943,9 @@ static void khptr_after_stop(KHPtrState *s)
     int x, y, hx, hy;
 
     s->ptr_seen_ms = 0;
-    if (s->ptr_home_state == PTR_HOME_DONE && s->ptr_hot_exact && !restored) {
+    if (!restored && (!s->ptr_reject_short ||
+                      (s->ptr_home_state == PTR_HOME_DONE &&
+                       s->ptr_hot_exact))) {
         return;
     }
     if (s->ptr_home_state == PTR_HOME_DONE && khptr_reading(s, &x, &y) &&
@@ -1010,6 +1012,11 @@ static void khptr_vm_state_change(void *opaque, bool running,
      * restores the same glyph. Re-homing here would clamp the pointer into the
      * corner on every Restore, in front of the visitor, to re-learn a number we
      * already hold.
+     *
+     * With linear=on the reckoned position must not survive a restore: if the
+     * checkpoint's image has not been seen yet, or is hidden, nothing corrects
+     * it, and every target is then off by how far the pointer had been moved.
+     * khptr_after_stop() reads it off a known image, or homes once.
      */
     s->ptr_have_last = false;
     s->ptr_infl_x = s->ptr_infl_y = 0;
@@ -1017,7 +1024,7 @@ static void khptr_vm_state_change(void *opaque, bool running,
     s->ptr_osc = 0;
     s->ptr_wait = 0;
     s->ptr_edge_gap_until = 0;
-    if (s->ptr_reject_short && s->ptr_open) {
+    if ((s->ptr_reject_short || s->ptr_linear) && s->ptr_open) {
         khptr_after_stop(s);
     }
     timer_mod(s->ptr_timer,
