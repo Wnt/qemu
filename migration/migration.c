@@ -347,6 +347,7 @@ void migration_object_init(void)
 
     /* Initialize cpu throttle timers */
     cpu_throttle_init();
+    pbs_state_compat_init();
 }
 
 typedef struct {

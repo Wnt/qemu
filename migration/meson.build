@@ -30,6 +30,7 @@ system_ss.add(files(
   'multifd-zlib.c',
   'multifd-zero-page.c',
   'options.c',
+  'pbs-state.c',
   'postcopy-ram.c',
   'ram.c',
   'savevm.c',
