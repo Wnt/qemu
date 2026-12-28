@@ -518,6 +518,26 @@ static const VMStateDescription vmstate_pc87560_pic = {
 };
 
 /*
+ * For a stream without the "pic" subsection: nothing may survive from the
+ * machine that ran before the load. An in-service bit left over from it
+ * blocks the IRQ for good, because the restored guest never sends the EOI.
+ */
+static int pc87560_superio_pre_load(void *opaque)
+{
+    PC87560SuperioState *s = opaque;
+
+    s->pic.imr = 0;
+    s->pic.irr = 0;
+    s->pic.isr = 0;
+    s->pic.poll_mode = false;
+    s->pic.read_isr = false;
+    s->pic.init_phase = 0;
+    s->pic.priority_base = 7;
+    s->pic.irq_level = -1;
+    return 0;
+}
+
+/*
  * The windows and the trigger mode follow the config space. A stream from
  * before the "pic" subsection has only that: without the trigger mode a
  * level interrupt (USB) is taken as an edge, and one that comes while the
@@ -527,6 +547,10 @@ static int pc87560_superio_post_load(void *opaque, int version_id)
 {
     PC87560SuperioState *s = opaque;
 
+    if (s->pic.priority_base < 0 || s->pic.priority_base > 7 ||
+        s->pic.init_phase < 0 || s->pic.init_phase > 3) {
+        return -EINVAL;
+    }
     pc87560_apply_funcen(s);
     pc87560_map_acpi(s);
     pc87560_map_pm(s);
@@ -538,6 +562,7 @@ static const VMStateDescription vmstate_pc87560_superio = {
     .name               = "pc87560-superio",
     .version_id         = 1,
     .minimum_version_id = 1,
+    .pre_load           = pc87560_superio_pre_load,
     .post_load          = pc87560_superio_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_PCI_DEVICE(parent_obj, PC87560SuperioState),

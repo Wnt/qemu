@@ -2386,6 +2386,8 @@ static int ohci_state_post_load(void *opaque, int version_id)
     int i;
 
     if (!ohci->timed_resume) {
+        /* the line may still be as the machine before the load left it */
+        ohci_intr_update(ohci);
         return 0;
     }
     if (ohci->resume_pending & ~((1U << ohci->num_ports) - 1)) {
