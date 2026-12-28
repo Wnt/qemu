@@ -1693,6 +1693,23 @@ static void rp_draw_cursor(RageProState *s, const RageProCursor *c,
     }
 }
 
+/* memcmp() would also compare the padding, which differs from call to call */
+static bool rp_same_scanout(const RageProScanout *a, const RageProScanout *b)
+{
+    return a->extended == b->extended && a->blank == b->blank &&
+           a->double_scan == b->double_scan && a->wide_dac == b->wide_dac &&
+           a->nibble_swap == b->nibble_swap && a->width == b->width &&
+           a->height == b->height && a->depth == b->depth &&
+           a->base == b->base && a->pitch == b->pitch && a->mask == b->mask;
+}
+
+static bool rp_same_cursor(const RageProCursor *a, const RageProCursor *b)
+{
+    return a->shown == b->shown && a->x == b->x && a->y == b->y &&
+           a->hoff == b->hoff && a->voff == b->voff && a->bits == b->bits &&
+           a->colour[0] == b->colour[0] && a->colour[1] == b->colour[1];
+}
+
 static bool rp_cursor_rows(const RageProCursor *c, unsigned y)
 {
     return c->shown && (int)y >= c->y && (int)y < c->y + 64 - (int)c->voff;
@@ -1731,11 +1748,11 @@ static bool rp_gfx_update(void *opaque)
         surface = qemu_console_surface(s->con);
         s->full_update = true;
     }
-    all = s->full_update || memcmp(&sc, &s->shown, sizeof(sc)) ||
+    all = s->full_update || !rp_same_scanout(&sc, &s->shown) ||
           memcmp(s->palette, s->shown_palette, sizeof(s->palette));
     snap = memory_region_snapshot_and_clear_dirty(&s->vram, 0, s->vram_size,
                                                   DIRTY_MEMORY_VGA);
-    cursor_moved = all || memcmp(&c, &s->shown_cursor, sizeof(c)) ||
+    cursor_moved = all || !rp_same_cursor(&c, &s->shown_cursor) ||
                    (c.shown && memory_region_snapshot_get_dirty(&s->vram, snap,
                                                                 c.bits, 1024));
 
