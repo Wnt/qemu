@@ -812,6 +812,15 @@ static bool rtl8139_cp_rx_valid(RTL8139State *s)
     return !(s->RxRingAddrLO == 0 && s->RxRingAddrHI == 0);
 }
 
+/* Ring mode: the guest has left too little room for another packet */
+static bool rtl8139_rx_ring_full(RTL8139State *s)
+{
+    int avail = MOD2(s->RxBufferSize + s->RxBufPtr - s->RxBufAddr,
+                     s->RxBufferSize);
+
+    return avail != 0 && avail < 1514;
+}
+
 static bool rtl8139_can_receive(NetClientState *nc)
 {
     RTL8139State *s = qemu_get_nic_opaque(nc);
@@ -1385,6 +1394,11 @@ static void rtl8139_ChipCmd_write(RTL8139State *s, uint32_t val)
     val &= ~CmdReset;
 
     s->bChipCmdState = val;
+
+    if (val & CmdRxEnb) {
+        /* a packet may be waiting since the ring was full */
+        qemu_flush_queued_packets(qemu_get_queue(s->nic));
+    }
 }
 
 static int rtl8139_RxBufferEmpty(RTL8139State *s)
@@ -1742,6 +1756,9 @@ static void rtl8139_RxConfig_write(RTL8139State *s, uint32_t val)
     rtl8139_reset_rxring(s, 8192 << ((s->RxConfig >> 11) & 0x3));
 
     DPRINTF("RxConfig write reset buffer size to %d\n", s->RxBufferSize);
+
+    /* the ring is empty now, so try to receive */
+    qemu_flush_queued_packets(qemu_get_queue(s->nic));
 }
 
 static uint32_t rtl8139_RxConfig_read(RTL8139State *s)
@@ -2644,6 +2661,16 @@ static void rtl8139_IntrStatus_write(RTL8139State *s, uint32_t val)
     /* writing 1 to interrupt status register bit clears it */
     s->IntrStatus = 0;
     rtl8139_update_irq(s);
+
+    /*
+     * The guest acknowledges, but has left the ring full, e.g. because it takes
+     * a limited number of packets at a time.  No packet can come to interrupt
+     * it again: the next one waits until it makes room.  So stay pending.
+     */
+    if (s->clock_enabled && rtl8139_receiver_enabled(s)
+        && !rtl8139_cp_receiver_enabled(s) && rtl8139_rx_ring_full(s)) {
+        newStatus |= RxOK;
+    }
 
     s->IntrStatus = newStatus;
     rtl8139_set_next_tctr_time(s);
