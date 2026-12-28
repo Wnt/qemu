@@ -147,6 +147,9 @@ bool atari_mfp_irq_pending(DeviceState *dev)
     return mfp_request(ATARI_MFP(dev)) >= 0;
 }
 
+static void mfp_timers_before(AtariMFPState *s);
+static void mfp_timers_after(AtariMFPState *s);
+
 int atari_mfp_iack(DeviceState *dev)
 {
     AtariMFPState *s = ATARI_MFP(dev);
@@ -155,10 +158,12 @@ int atari_mfp_iack(DeviceState *dev)
     if (ch < 0) {
         return -1;
     }
+    mfp_timers_before(s);
     s->ipr &= ~(1 << ch);
     if (s->vr & VR_S) {
         s->isr |= 1 << ch;
     }
+    mfp_timers_after(s);
     mfp_update(s);
     return (s->vr & 0xf0) | ch;
 }
@@ -260,13 +265,37 @@ static void timer_schedule(AtariMFPState *s, int n)
     unsigned c;
     int64_t when;
 
-    if (!timer_delay_mode(t) || !(s->ier & (1 << timer_channel[n]))) {
+    /*
+     * While the channel is pending, more time-outs change nothing. System V
+     * leaves Timer D of the TT's second MFP, a baud rate clock of 307 kHz,
+     * enabled and masked.
+     */
+    if (!timer_delay_mode(t) || !(s->ier & (1 << timer_channel[n])) ||
+        (s->ipr & (1 << timer_channel[n]))) {
         timer_del(t->timer);
         return;
     }
     c = t->counter ? t->counter : 256;
     when = t->ref + (int64_t)c * timer_prescale(t);
     timer_mod(t->timer, muldiv64(when, NANOSECONDS_PER_SECOND, MFP_XTAL) + 1);
+}
+
+/*
+ * Around a change of the pending bits: the time-outs until now belong to the
+ * old ones.
+ */
+static void mfp_timers_before(AtariMFPState *s)
+{
+    for (int n = 0; n < 4; n++) {
+        timer_sync(s, n, xtal_now());
+    }
+}
+
+static void mfp_timers_after(AtariMFPState *s)
+{
+    for (int n = 0; n < 4; n++) {
+        timer_schedule(s, n);
+    }
 }
 
 static void timer_expire(AtariMFPState *s, int n)
@@ -588,6 +617,7 @@ static void mfp_reg_write(AtariMFPState *s, int r, uint8_t val)
         break;
     case R_IERA:
     case R_IERB:
+        mfp_timers_before(s);
         if (r == R_IERA) {
             s->ier = (s->ier & 0x00ff) | (val << 8);
         } else {
@@ -595,18 +625,19 @@ static void mfp_reg_write(AtariMFPState *s, int r, uint8_t val)
         }
         /* disabling a channel clears its pending bit */
         s->ipr &= s->ier;
-        for (int n = 0; n < 4; n++) {
-            timer_sync(s, n, xtal_now());
-            timer_schedule(s, n);
-        }
+        mfp_timers_after(s);
         mfp_update(s);
         break;
     case R_IPRA:
+        mfp_timers_before(s);
         s->ipr &= (val << 8) | 0x00ff;
+        mfp_timers_after(s);
         mfp_update(s);
         break;
     case R_IPRB:
+        mfp_timers_before(s);
         s->ipr &= val | 0xff00;
+        mfp_timers_after(s);
         mfp_update(s);
         break;
     case R_ISRA:
