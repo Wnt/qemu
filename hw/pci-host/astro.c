@@ -1088,10 +1088,28 @@ static const MemoryRegionOps astro_chip_ops = {
     },
 };
 
+/*
+ * The CPU's windows to the PCI buses are memory regions made from ioc_ranges
+ * as the guest writes it. A loadvm into a new process has to make them too,
+ * or every PCI device (SCSI, network, USB, graphics) is out of reach.
+ */
+static int astro_post_load(void *opaque, int version_id)
+{
+    AstroState *s = opaque;
+
+    for (unsigned int i = 0; i < LMMIO_DIRECT_RANGES; i++) {
+        adjust_LMMIO_DIRECT_mapping(s, 3 * i);
+    }
+    adjust_LMMIO_mapping(s);
+    adjust_GMMIO_mapping(s);
+    return 0;
+}
+
 static const VMStateDescription vmstate_astro = {
     .name = "Astro",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = astro_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT64(ioc_ctrl, AstroState),
         VMSTATE_UINT64(ioc_status_ctrl, AstroState),
