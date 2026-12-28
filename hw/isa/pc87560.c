@@ -319,6 +319,22 @@ static void pc87560_apply_funcen(PC87560SuperioState *s)
             ? (pci_get_long(pci->config + REG_KBCBAR) & ~(hwaddr)0x7) : 0);
 }
 
+static void pc87560_map_acpi(PC87560SuperioState *s)
+{
+    uint32_t ab = pci_get_long(PCI_DEVICE(s)->config + REG_ACPIBAR);
+
+    pc87560_map_region(s, &s->acpi_io, &s->acpi_mapped,
+                       (ab & 1) ? (ab & ~(hwaddr)0x1F) : 0);
+}
+
+static void pc87560_map_pm(PC87560SuperioState *s)
+{
+    uint32_t pb = pci_get_long(PCI_DEVICE(s)->config + REG_PMBAR);
+
+    pc87560_map_region(s, &s->pm_io, &s->pm_mapped,
+                       (pb & 1) ? (pb & ~(hwaddr)0xFF) : 0);
+}
+
 static void pc87560_superio_config_write(PCIDevice *pci,
                                          uint32_t addr, uint32_t val, int len)
 {
@@ -368,15 +384,11 @@ static void pc87560_superio_config_write(PCIDevice *pci,
     }
 
     if (ranges_overlap(addr, len, REG_ACPIBAR, 4)) {
-        uint32_t ab = pci_get_long(pci->config + REG_ACPIBAR);
-        pc87560_map_region(s, &s->acpi_io, &s->acpi_mapped,
-                           (ab & 1) ? (ab & ~(hwaddr)0x1F) : 0);
+        pc87560_map_acpi(s);
     }
 
     if (ranges_overlap(addr, len, REG_PMBAR, 4)) {
-        uint32_t pb = pci_get_long(pci->config + REG_PMBAR);
-        pc87560_map_region(s, &s->pm_io, &s->pm_mapped,
-                           (pb & 1) ? (pb & ~(hwaddr)0xFF) : 0);
+        pc87560_map_pm(s);
     }
 
     if (ranges_overlap(addr, len, REG_IRQ_TRIG, 1)) {
@@ -487,16 +499,56 @@ static void pc87560_superio_instance_init(Object *obj)
     object_initialize_child(obj, "serial[*]", &s->serial[1], TYPE_SERIAL);
 }
 
+static const VMStateDescription vmstate_pc87560_pic = {
+    .name               = "pc87560-superio/pic",
+    .version_id         = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(pic.imr, PC87560SuperioState),
+        VMSTATE_UINT8(pic.irr, PC87560SuperioState),
+        VMSTATE_UINT8(pic.isr, PC87560SuperioState),
+        VMSTATE_UINT8(pic.line, PC87560SuperioState),
+        VMSTATE_BOOL(pic.poll_mode, PC87560SuperioState),
+        VMSTATE_BOOL(pic.read_isr, PC87560SuperioState),
+        VMSTATE_INT32(pic.init_phase, PC87560SuperioState),
+        VMSTATE_INT32(pic.priority_base, PC87560SuperioState),
+        VMSTATE_INT32(pic.irq_level, PC87560SuperioState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+/*
+ * The windows and the trigger mode follow the config space. A stream from
+ * before the "pic" subsection has only that: without the trigger mode a
+ * level interrupt (USB) is taken as an edge, and one that comes while the
+ * line is high is lost for good.
+ */
+static int pc87560_superio_post_load(void *opaque, int version_id)
+{
+    PC87560SuperioState *s = opaque;
+
+    pc87560_apply_funcen(s);
+    pc87560_map_acpi(s);
+    pc87560_map_pm(s);
+    pc87560_update_elcr(s);
+    return 0;
+}
+
 static const VMStateDescription vmstate_pc87560_superio = {
     .name               = "pc87560-superio",
     .version_id         = 1,
     .minimum_version_id = 1,
+    .post_load          = pc87560_superio_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_PCI_DEVICE(parent_obj, PC87560SuperioState),
         VMSTATE_STRUCT_ARRAY(serial, PC87560SuperioState, 2, 0,
                              vmstate_serial, SerialState),
         VMSTATE_STRUCT(fdc, PC87560SuperioState, 0, vmstate_fdc, FDCtrl),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_pc87560_pic,
+        NULL
     },
 };
 

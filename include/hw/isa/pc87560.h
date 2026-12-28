@@ -62,9 +62,9 @@ typedef struct {
     uint8_t elcr;      /* 1 = level triggered, 0 = edge */
     bool    poll_mode; /* OCW3 POLL bit set             */
     bool    read_isr;  /* OCW3: true=ISR, false=IRR     */
-    int     init_phase;/* 0=normal, 1-3=ICW2/3/4 expected */
-    int     priority_base;
-    int     irq_level;
+    int32_t init_phase;/* 0=normal, 1-3=ICW2/3/4 expected */
+    int32_t priority_base;
+    int32_t irq_level;
 } Pic8259;
 
 struct PC87560SuperioState {
