@@ -758,6 +758,40 @@ static DeviceState *atari_mfp_new(AtariTTState *s, uint8_t gpip_init,
     return dev;
 }
 
+static int atari_tt_post_load(void *opaque, int version_id)
+{
+    AtariTTState *s = opaque;
+
+    atari_psg_modem(s);
+    atari_update_ipl(s);
+    return 0;
+}
+
+/* the glue and the SCU: without the interrupt masks no interrupt comes back */
+static const VMStateDescription vmstate_atari_tt = {
+    .name = "atari-tt",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = atari_tt_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(mmu_cfg, AtariTTState),
+        VMSTATE_UINT8(psg_sel, AtariTTState),
+        VMSTATE_UINT8_ARRAY(psg, AtariTTState, 16),
+        VMSTATE_UINT8_ARRAY(snd, AtariTTState, 0x40),
+        VMSTATE_UINT8_ARRAY(sccdma, AtariTTState, 0x20),
+        VMSTATE_UINT8(lines, AtariTTState),
+        VMSTATE_UINT8(sys_mask, AtariTTState),
+        VMSTATE_UINT8(sys_state, AtariTTState),
+        VMSTATE_UINT8(sys_intr, AtariTTState),
+        VMSTATE_UINT8(vme_mask, AtariTTState),
+        VMSTATE_UINT8(vme_intr, AtariTTState),
+        VMSTATE_UINT8(gpr1, AtariTTState),
+        VMSTATE_UINT8(gpr2, AtariTTState),
+        VMSTATE_TIMER_PTR(hbl_timer, AtariTTState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void atari_tt_init(MachineState *machine)
 {
     AtariTTState *s = ATARI_TT_MACHINE(machine);
@@ -992,6 +1026,9 @@ static void atari_tt_init(MachineState *machine)
             qdev_connect_gpio_out_named(dev, "irq", 0, s->irqs[IRQ_RIEBL]);
         }
     }
+
+    /* last, so that it is loaded after the devices that drive its lines */
+    vmstate_register(NULL, 0, &vmstate_atari_tt, s);
 }
 
 /* ---- machine ---- */

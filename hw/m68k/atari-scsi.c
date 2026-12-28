@@ -35,6 +35,7 @@
 #include "hw/core/sysbus.h"
 #include "hw/m68k/atari.h"
 #include "hw/scsi/scsi.h"
+#include "migration/vmstate.h"
 #include "scsi/constants.h"
 #include "system/address-spaces.h"
 #include "system/memory.h"
@@ -111,7 +112,7 @@ struct AtariTTSCSIState {
     bool lbs;
     bool busy_err;
     bool aip;
-    int dma_dir;        /* 1 send, -1 initiator receive, 0 none */
+    int32_t dma_dir;      /* 1 send, -1 initiator receive, 0 none */
     bool mismatch;
 
     /* DMA controller */
@@ -125,7 +126,7 @@ struct AtariTTSCSIState {
 
     /* the target's side */
     TState tstate;
-    int target;
+    int32_t target;
     uint8_t t_phase;
     bool t_ready;
     bool ack_pending;
@@ -142,6 +143,7 @@ struct AtariTTSCSIState {
     uint32_t buf_pos;
     bool data_in;
     bool req_done;
+    uint32_t state_vm;  /* tstate, for migration */
 };
 
 static void scsi_dma_run(AtariTTSCSIState *s);
@@ -835,11 +837,81 @@ static void ttscsi_realize(DeviceState *dev, Error **errp)
     scsi_bus_init(&s->bus, sizeof(s->bus), dev, &ttscsi_info);
 }
 
+/* a command that a target is still working on is not saved: try again later */
+static bool ttscsi_pre_save(void *opaque, Error **errp)
+{
+    AtariTTSCSIState *s = opaque;
+
+    if (s->req) {
+        error_setg(errp, "atari-ttscsi: a SCSI command is in progress");
+        return false;
+    }
+    s->state_vm = s->tstate;
+    return true;
+}
+
+static int ttscsi_post_load(void *opaque, int version_id)
+{
+    AtariTTSCSIState *s = opaque;
+
+    if (s->state_vm > T_PHASE) {
+        return -EINVAL;
+    }
+    s->tstate = s->state_vm;
+    return 0;
+}
+
+static const VMStateDescription vmstate_ttscsi = {
+    .name = "atari-ttscsi",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save_errp = ttscsi_pre_save,
+    .post_load = ttscsi_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(odr, AtariTTSCSIState),
+        VMSTATE_UINT8(icr, AtariTTSCSIState),
+        VMSTATE_UINT8(mr, AtariTTSCSIState),
+        VMSTATE_UINT8(tcr, AtariTTSCSIState),
+        VMSTATE_UINT8(ser, AtariTTSCSIState),
+        VMSTATE_UINT8(idr, AtariTTSCSIState),
+        VMSTATE_BOOL(irq_on, AtariTTSCSIState),
+        VMSTATE_BOOL(end_dma, AtariTTSCSIState),
+        VMSTATE_BOOL(lbs, AtariTTSCSIState),
+        VMSTATE_BOOL(busy_err, AtariTTSCSIState),
+        VMSTATE_BOOL(aip, AtariTTSCSIState),
+        VMSTATE_INT32(dma_dir, AtariTTSCSIState),
+        VMSTATE_BOOL(mismatch, AtariTTSCSIState),
+        VMSTATE_UINT32(dma_addr, AtariTTSCSIState),
+        VMSTATE_UINT32(dma_count, AtariTTSCSIState),
+        VMSTATE_UINT8_ARRAY(residue, AtariTTSCSIState, 4),
+        VMSTATE_UINT8(dc_hi, AtariTTSCSIState),
+        VMSTATE_UINT8(dc, AtariTTSCSIState),
+        VMSTATE_BOOL(dma_buserr, AtariTTSCSIState),
+        VMSTATE_BOOL(dma_irq_on, AtariTTSCSIState),
+        VMSTATE_UINT32(state_vm, AtariTTSCSIState),
+        VMSTATE_INT32(target, AtariTTSCSIState),
+        VMSTATE_UINT8(t_phase, AtariTTSCSIState),
+        VMSTATE_BOOL(t_ready, AtariTTSCSIState),
+        VMSTATE_BOOL(ack_pending, AtariTTSCSIState),
+        VMSTATE_UINT8(ack_byte, AtariTTSCSIState),
+        VMSTATE_UINT8(lun, AtariTTSCSIState),
+        VMSTATE_UINT8_ARRAY(cdb, AtariTTSCSIState, 16),
+        VMSTATE_UINT32(cdb_len, AtariTTSCSIState),
+        VMSTATE_UINT32(cdb_want, AtariTTSCSIState),
+        VMSTATE_UINT8(status, AtariTTSCSIState),
+        VMSTATE_UINT8(msg_in, AtariTTSCSIState),
+        VMSTATE_BOOL(data_in, AtariTTSCSIState),
+        VMSTATE_BOOL(req_done, AtariTTSCSIState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void ttscsi_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
 
     dc->realize = ttscsi_realize;
+    dc->vmsd = &vmstate_ttscsi;
     device_class_set_legacy_reset(dc, ttscsi_reset);
     dc->desc = "Atari TT SCSI (NCR 5380 and DMA)";
     set_bit(DEVICE_CATEGORY_STORAGE, dc->categories);
