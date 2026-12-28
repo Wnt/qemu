@@ -62,3 +62,6 @@ config VIRTIO_SND
 
 config SGI_HAL2
     bool
+
+config SCREAMER
+    bool
