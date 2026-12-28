@@ -94,6 +94,7 @@ struct KHPtrState {
     unsigned ptr_edge_head, ptr_edge_tail;
     uint32_t ptr_btn_state;
     int64_t ptr_edge_gap_until;
+    int64_t ptr_seen_ms;        /* virtual clock at the last window */
 
     /*
      * Where the pointer is by the counts sent since it was last known. With
@@ -108,6 +109,7 @@ struct KHPtrState {
 
     uint32_t ptr_reaims;
     uint32_t ptr_giveups;
+    int ptr_rehomes;            /* in a row, because the reckoning was off */
 };
 
 #define PTR_SPRITE_MAX      64      /* hotspot must live in here */
@@ -333,6 +335,15 @@ static void khptr_apply_edges(KHPtrState *s)
     }
 }
 
+static void khptr_home_start(KHPtrState *s)
+{
+    s->ptr_home_state = PTR_HOME_KICK;
+    s->ptr_home_win = 0;
+    s->ptr_home_kick = 0;
+    s->ptr_home_still = 0;
+    s->ptr_home_moved = false;
+}
+
 /*
  * HOME: drive the pointer into the top-left corner so the X server clamps it to
  * a KNOWN position (0,0), which makes the reading the negated hotspot.
@@ -419,14 +430,15 @@ static void khptr_home_window(KHPtrState *s)
 
     /*
      * A sprite that starts right of or below the corner would have a negative
-     * hotspot, and there is none: the guest has stopped short with counts still
-     * queued, as a busy one does right after a loadvm. Ask it for more.
+     * hotspot, and there is none: the guest has stopped short, with counts
+     * still queued or lost, as a busy one does right after a loadvm. However
+     * far out it stands, ask it for the rest.
      */
-    if (s->ptr_reject_short && s->ptr_home_moved && at_corner &&
-        (x > 0 || y > 0)) {
+    if (s->ptr_reject_short && (x > 0 || y > 0)) {
         at_corner = false;
-        if (s->ptr_home_still && s->ptr_home_still % PTR_HOME_STILL == 0) {
-            khptr_inject(s, -PTR_SPRITE_MAX, -PTR_SPRITE_MAX);
+        if (s->ptr_home_still && s->ptr_home_still % (int)s->ptr_still == 0) {
+            khptr_inject(s, -MAX(x, 0) - PTR_SPRITE_MAX,
+                         -MAX(y, 0) - PTR_SPRITE_MAX);
         }
     }
 
@@ -524,10 +536,21 @@ static bool khptr_track_glyph(KHPtrState *s, int x, int y, bool rest)
         if (hx < 0 || hy < 0 || !khptr_hot_sane(hx, hy)) {
             s->ptr_hot_exact = false;   /* honest: this glyph is unmeasured */
             s->ptr_last_sig = sig;
+            if (s->ptr_reject_short && s->ptr_linear && s->ptr_rehomes < 3) {
+                /*
+                 * No image is that far from its pointer: a packet was lost in a
+                 * full queue, and the reckoning is off. Start from the corner
+                 * again; a target waits until that is done.
+                 */
+                s->ptr_rehomes++;
+                s->ptr_last_sig = 0;
+                khptr_home_start(s);
+            }
             return false;
         }
         khptr_glyph_store(s, sig, hx, hy);
         s->ptr_hot_exact = true;
+        s->ptr_rehomes = 0;
         if (s->ptr_trace) {
             qemu_log("kh-ptr: image %08x hotspot %d,%d\n", sig, hx, hy);
         }
@@ -585,7 +608,7 @@ static void khptr_window_linear(KHPtrState *s, int x, int y)
         /* a new image, at rest where the counts put it */
         s->ptr_last_sig ^= sig == s->ptr_last_sig;
         khptr_track_glyph(s, x, y, true);
-        if (s->ptr_hot_exact) {
+        if (s->ptr_hot_exact || s->ptr_home_state != PTR_HOME_DONE) {
             return;                         /* the next window accepts it */
         }
     } else if (++s->ptr_osc < 8) {
@@ -604,8 +627,8 @@ static void khptr_window(void *opaque)
     KHPtrState *s = opaque;
     int x, y, px, py, ex, ey, sx, sy, cap;
 
-    timer_mod(s->ptr_timer,
-              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + s->ptr_window_ms);
+    s->ptr_seen_ms = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+    timer_mod(s->ptr_timer, s->ptr_seen_ms + s->ptr_window_ms);
 
     if (!s->ptr_open) {
         return;
@@ -629,6 +652,9 @@ static void khptr_window(void *opaque)
     if (!s->ptr_have_target) {
         /* At rest is the only safe moment to learn a glyph's hotspot. */
         khptr_track_glyph(s, x, y, true);
+        if (s->ptr_home_state != PTR_HOME_DONE) {
+            return;
+        }
         if (s->ptr_hot_exact) {
             s->ptr_dx = x + s->ptr_hot_x;
             s->ptr_dy = y + s->ptr_hot_y;
@@ -841,11 +867,7 @@ static void khptr_event(void *opaque, QEMUChrEvent ev)
         s->ptr_hot_exact = false;
         s->ptr_hot_x = s->ptr_hot_y = 0;
         /* Force ONE clamp per session so the hotspot is named, never guessed. */
-        s->ptr_home_state = PTR_HOME_KICK;
-        s->ptr_home_win = 0;
-        s->ptr_home_kick = 0;
-        s->ptr_home_still = 0;
-        s->ptr_home_moved = false;
+        khptr_home_start(s);
         khptr_send(s, "HELLO artistptr/1 caps=movea,btn,sync,stat "
                            "surf=%dx%d\n", khptr_w(s), khptr_h(s));
         break;
@@ -856,6 +878,36 @@ static void khptr_event(void *opaque, QEMUChrEvent ev)
     default:
         break;
     }
+}
+
+/*
+ * What the counts sent say about the pointer ends with the guest they were sent
+ * to. A restore rewinds the virtual clock, and the pointer is then where the
+ * checkpoint had it: read that off the sprite if its hotspot is known, and home
+ * again if it is not, or if the stop came before homing was done.
+ */
+static void khptr_after_stop(KHPtrState *s)
+{
+    bool restored = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) < s->ptr_seen_ms;
+    uint32_t sig = khptr_glyph_sig(s);
+    int x, y, hx, hy;
+
+    s->ptr_seen_ms = 0;
+    if (s->ptr_home_state == PTR_HOME_DONE && s->ptr_hot_exact && !restored) {
+        return;
+    }
+    if (s->ptr_home_state == PTR_HOME_DONE && khptr_reading(s, &x, &y) &&
+        khptr_glyph_recall(s, sig, &hx, &hy)) {
+        s->ptr_hot_x = hx;
+        s->ptr_hot_y = hy;
+        s->ptr_hot_exact = true;
+        s->ptr_last_sig = sig;
+        s->ptr_dx = x + hx;
+        s->ptr_dy = y + hy;
+        return;
+    }
+    s->ptr_last_sig = 0;
+    khptr_home_start(s);
 }
 
 /*
@@ -915,6 +967,9 @@ static void khptr_vm_state_change(void *opaque, bool running,
     s->ptr_osc = 0;
     s->ptr_wait = 0;
     s->ptr_edge_gap_until = 0;
+    if (s->ptr_reject_short && s->ptr_open) {
+        khptr_after_stop(s);
+    }
     timer_mod(s->ptr_timer,
               qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + s->ptr_window_ms);
 }
