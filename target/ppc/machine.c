@@ -330,6 +330,9 @@ static int cpu_post_load(void *opaque, int version_id)
         pmu_mmcr01a_updated(env);
     }
 
+    /* Interrupt controllers may have driven their lines before this. */
+    ppc_maybe_interrupt(env);
+
     return 0;
 }
 

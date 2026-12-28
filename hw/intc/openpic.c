@@ -1608,6 +1608,28 @@ static int openpic_post_load(void *opaque, int version_id)
         write_IRQreg_ivpr(opp, i, opp->src[i].ivpr);
     }
 
+    /*
+     * The CPU does not carry the state of its input lines, and the loop above
+     * only acts on changes. Drive the lines again, or an interrupt that was
+     * raised but not yet taken at the snapshot is lost, and with it every
+     * further one of a level source that nobody serves.
+     */
+    for (i = 0; i < opp->nb_cpus; i++) {
+        IRQDest *dst = &opp->dst[i];
+        int n;
+
+        for (n = 0; n < OPENPIC_OUTPUT_NB; n++) {
+            bool on = n == OPENPIC_OUTPUT_INT ?
+                dst->raised.priority > dst->ctpr &&
+                dst->raised.priority > dst->servicing.priority :
+                dst->outputs_active[n] > 0;
+
+            if (dst->irqs && on) {
+                qemu_irq_raise(dst->irqs[n]);
+            }
+        }
+    }
+
     return 0;
 }
 
