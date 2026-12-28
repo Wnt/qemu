@@ -62,6 +62,7 @@ struct PREPPCIState {
 
     int contiguous_map;
     bool prep_non_contiguous_io;
+    bool pci_device_first;
 };
 
 #define PCI_IO_BASE_ADDR    0x80000000  /* Physical address on main bus */
@@ -429,7 +430,8 @@ static void raven_pcihost_realizefn(DeviceState *d, Error **errp)
 
     /* Partial guess: create the PCI device outside of id 0-8. */
     /* Solaris doesn't list it in ID 0-8 on a real 40p. */
-    pci_create_simple(h->bus, PCI_DEVFN(11, 0), TYPE_RAVEN_PCI_DEVICE);
+    pci_create_simple(h->bus, PCI_DEVFN(s->pci_device_first ? 0 : 11, 0),
+                      TYPE_RAVEN_PCI_DEVICE);
 
     address_space_init(&s->bm_as, &s->bm, "raven-bm");
     pci_setup_iommu(h->bus, &raven_iommu_ops, s);
@@ -444,6 +446,9 @@ static void raven_pcihost_reset(DeviceState *d)
 static const Property raven_pcihost_props[] = {
     DEFINE_PROP_BOOL("prep-non-contiguous-io", PREPPCIState,
                      prep_non_contiguous_io, false),
+    /* QEMU 11.0 and older had the host bridge in slot 0 */
+    DEFINE_PROP_BOOL("x-pci-device-first", PREPPCIState,
+                     pci_device_first, false),
 };
 
 static void raven_pcihost_class_init(ObjectClass *klass, const void *data)

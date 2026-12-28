@@ -260,6 +260,22 @@ static void ibm_40p_set_vga_bar(Object *obj, bool value, Error **errp)
     prep_vga_bar = value;
 }
 
+/*
+ * QEMU 11.0 and older had the Raven in PCI slot 0 and the ISA bridge in slot
+ * 11, the other way round. AIX remembers the slots, and so does a snapshot.
+ */
+static bool prep_old_pci_slots;
+
+static bool ibm_40p_get_old_pci_slots(Object *obj, Error **errp)
+{
+    return prep_old_pci_slots;
+}
+
+static void ibm_40p_set_old_pci_slots(Object *obj, bool value, Error **errp)
+{
+    prep_old_pci_slots = value;
+}
+
 static void prep_vga_bar_assign(PCIBus *bus, PCIDevice *d, void *opaque)
 {
     if (pci_get_byte(d->config + PCI_CLASS_DEVICE + 1) != PCI_BASE_CLASS_DISPLAY ||
@@ -449,6 +465,7 @@ static void ibm_40p_init(MachineState *machine)
 
     /* PCI host */
     dev = qdev_new("raven-pcihost");
+    qdev_prop_set_bit(dev, "x-pci-device-first", prep_old_pci_slots);
     pcihost = SYS_BUS_DEVICE(dev);
     object_property_add_child(qdev_get_machine(), "raven", OBJECT(dev));
     sysbus_realize_and_unref(pcihost, &error_fatal);
@@ -459,7 +476,8 @@ static void ibm_40p_init(MachineState *machine)
     }
 
     /* PCI -> ISA bridge */
-    i82378_dev = DEVICE(pci_new(PCI_DEVFN(0, 0), "i82378"));
+    i82378_dev = DEVICE(pci_new(PCI_DEVFN(prep_old_pci_slots ? 11 : 0, 0),
+                                "i82378"));
     qdev_realize_and_unref(i82378_dev, BUS(pci_bus), &error_fatal);
     qdev_connect_gpio_out(i82378_dev, 0,
                           qdev_get_gpio_in(DEVICE(cpu), PPC6xx_INPUT_INT));
@@ -698,6 +716,11 @@ static void ibm_40p_machine_init(MachineClass *mc)
         "Assign the fixed framebuffer BAR to command-line display devices "
         "too, as the OS/2 for PowerPC Beta 1 video layer expects "
         "(default: off)");
+    object_class_property_add_bool(OBJECT_CLASS(mc), "x-old-pci-slots",
+                                   ibm_40p_get_old_pci_slots,
+                                   ibm_40p_set_old_pci_slots);
+    object_class_property_set_description(OBJECT_CLASS(mc), "x-old-pci-slots",
+        "PCI slots as in QEMU 11.0, for its snapshots (default: off)");
 }
 
 DEFINE_MACHINE("40p", ibm_40p_machine_init)
