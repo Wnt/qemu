@@ -1,3 +1,6 @@
+> This is the `museum` branch of Wnt/qemu: LEMU plus other work, for one
+> museum. Read [MUSEUM.md](MUSEUM.md) first. The text below is LEMU's own.
+
 # LEMU
 
 LEMU is a fork of [QEMU](https://www.qemu.org/).

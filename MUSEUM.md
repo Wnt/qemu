@@ -1,0 +1,43 @@
+# The `museum` branch
+
+This is the one QEMU that runs every QEMU machine of the computer museum
+[Kernel Hive](https://kernelhive.fi). It is a merge of several lines of work
+on top of a QEMU release, so that one build can start all of them.
+
+| Part | Source |
+|---|---|
+| Base | QEMU 11.2.0 |
+| Old workstations, PReP, Lisa, NeXT, MIPS, Alpha and much more | [tenox7/lemu](https://github.com/tenox7/lemu), merged with its history |
+| Power Mac G5 | [cat7/qemu](https://github.com/cat7/qemu), branch `G5-openbios`, merged with its history |
+| Museum patches | the commits after the two merges |
+
+The museum commits do these things:
+
+- **Pointer that lands where the visitor clicks**, without a guest driver:
+  `kh-ramabs` writes the position into guest memory, the HP Artist card steers
+  its hardware cursor, ADB queues button presses, and `gallery-hid-pci` is a
+  small input device for guests that have a driver for it.
+- **Snapshots that work**: `loadvm` into a fresh process for hppa, ppc, the
+  Power Mac G5, the ISA Cirrus card and rtl8139. Sections that the Proxmox VE
+  build of QEMU writes into a snapshot are read and dropped.
+- **Speed for PowerPC**: single precision on the host's FPU, and translated
+  code that is kept when the guest changes address space.
+- **Devices**: a Matrox MGA G200 for AIX 4.3 (`-vga mga`), and the Screamer
+  sound chip on `mac99`.
+- **Hooks in TCG** for a board that models its bus and caches cycle by cycle.
+  They do nothing unless a machine asks for them.
+
+## Left out on purpose
+
+- Sun's OpenBoot firmware. LEMU carries images of it; this branch does not,
+  neither in the tree nor in its history. Machines that need one take it from
+  a local file.
+- From the G5 branch: the ATI R350 card, CD audio, the changes to USB OHCI,
+  9pfs, audio, the user interface, networking and the parts for macOS and
+  Windows hosts. LEMU or QEMU has its own version of most of them.
+
+## Building
+
+`scripts/provision/build-museum-qemu.sh` in
+[Wnt/kernel-hive](https://github.com/Wnt/kernel-hive) has the configure flags
+and the library versions.
