@@ -139,7 +139,7 @@ struct HP98265AState {
 
     /* the target's side */
     TState tstate;
-    int target;
+    int32_t target;
     uint8_t t_phase;
     bool t_ready;       /* REQ */
     uint8_t lun;
@@ -156,6 +156,7 @@ struct HP98265AState {
     bool req_done;
     bool in_step;
     bool step_again;
+    uint32_t state_vm;  /* tstate, for migration */
 };
 
 static void spc_step(HP98265AState *s);
@@ -932,15 +933,87 @@ static const Property hp98265a_properties[] = {
     DEFINE_PROP_LINK("dma", HP98265AState, dma, TYPE_DEVICE, DeviceState *),
 };
 
+/* a command that a target is still working on is not saved: try again later */
+static bool hp98265a_pre_save(void *opaque, Error **errp)
+{
+    HP98265AState *s = opaque;
+
+    if (s->req) {
+        error_setg(errp, "hp98265a: a SCSI command is in progress");
+        return false;
+    }
+    s->state_vm = s->tstate;
+    return true;
+}
+
+static int hp98265a_post_load(void *opaque, int version_id)
+{
+    HP98265AState *s = opaque;
+
+    if (s->state_vm > T_PHASE || s->fifo_head >= SPC_FIFO ||
+        s->fifo_count > SPC_FIFO) {
+        return -EINVAL;
+    }
+    s->tstate = s->state_vm;
+    s->dmac.dreq[0] = s->dmac.dreq[1] = false;
+    return 0;
+}
+
+static const VMStateDescription vmstate_hp98265a = {
+    .name = "hp98265a",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save_errp = hp98265a_pre_save,
+    .post_load = hp98265a_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(csr, HP98265AState),
+        VMSTATE_UINT8(bdid, HP98265AState),
+        VMSTATE_UINT8(sctl, HP98265AState),
+        VMSTATE_UINT8(scmd, HP98265AState),
+        VMSTATE_UINT8(tmod, HP98265AState),
+        VMSTATE_UINT8(ints, HP98265AState),
+        VMSTATE_UINT8(sdgc, HP98265AState),
+        VMSTATE_UINT8(ssts, HP98265AState),
+        VMSTATE_UINT8(serr, HP98265AState),
+        VMSTATE_UINT8(pctl, HP98265AState),
+        VMSTATE_UINT8(dreg, HP98265AState),
+        VMSTATE_UINT8(temp, HP98265AState),
+        VMSTATE_UINT8(exbf, HP98265AState),
+        VMSTATE_UINT32(tc, HP98265AState),
+        VMSTATE_UINT8_ARRAY(fifo, HP98265AState, SPC_FIFO),
+        VMSTATE_UINT32(fifo_head, HP98265AState),
+        VMSTATE_UINT32(fifo_count, HP98265AState),
+        VMSTATE_BOOL(xfer, HP98265AState),
+        VMSTATE_BOOL(dma_mode, HP98265AState),
+        VMSTATE_BOOL(atn, HP98265AState),
+        VMSTATE_BOOL(ack, HP98265AState),
+        VMSTATE_BOOL(spc_irq, HP98265AState),
+        VMSTATE_UINT32(state_vm, HP98265AState),
+        VMSTATE_INT32(target, HP98265AState),
+        VMSTATE_UINT8(t_phase, HP98265AState),
+        VMSTATE_BOOL(t_ready, HP98265AState),
+        VMSTATE_UINT8(lun, HP98265AState),
+        VMSTATE_UINT8_ARRAY(cdb, HP98265AState, 16),
+        VMSTATE_UINT32(cdb_len, HP98265AState),
+        VMSTATE_UINT32(cdb_want, HP98265AState),
+        VMSTATE_UINT8(status, HP98265AState),
+        VMSTATE_UINT8(msg_in, HP98265AState),
+        VMSTATE_BOOL(data_in, HP98265AState),
+        VMSTATE_BOOL(req_done, HP98265AState),
+        VMSTATE_TIMER_PTR(sel_timer, HP98265AState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void hp98265a_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
 
     dc->realize = hp98265a_realize;
+    dc->vmsd = &vmstate_hp98265a;
     device_class_set_legacy_reset(dc, hp98265a_reset);
     device_class_set_props(dc, hp98265a_properties);
     set_bit(DEVICE_CATEGORY_STORAGE, dc->categories);
-    /* a request in progress can't be saved */
     dc->user_creatable = false;
 }
 

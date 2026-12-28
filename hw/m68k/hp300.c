@@ -31,6 +31,7 @@
 #include "qemu/log.h"
 #include "qapi/error.h"
 #include "cpu.h"
+#include "migration/vmstate.h"
 #include "hw/core/boards.h"
 #include "hw/core/irq.h"
 #include "hw/core/loader.h"
@@ -199,6 +200,18 @@ static void hp300_reset_insn(void *opaque, int n, int level)
     }
 }
 
+/* the interrupt lines: the cards do not drive them again on load */
+static const VMStateDescription vmstate_hp300 = {
+    .name = "hp300",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(levels, HP300MachineState, HP300_MAX_SOURCES),
+        VMSTATE_UINT8(led, HP300MachineState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void hp300_init(MachineState *machine)
 {
     HP300MachineState *m = HP300_MACHINE(machine);
@@ -339,6 +352,8 @@ static void hp300_init(MachineState *machine)
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_mmio_map(sbd, 0, hp300_sc_addr(9));
     hp300_connect(m, dev);
+
+    vmstate_register(NULL, 0, &vmstate_hp300, m);
 }
 
 static char *hp300_get_graphics(Object *obj, Error **errp)
