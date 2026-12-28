@@ -126,6 +126,9 @@ static const Property ohci_pci_properties[] = {
     DEFINE_PROP_UINT8("interrupt-pin", OHCIPCIState, interrupt_pin, 1),
     /* the OHCI spec's suspend and resume timing, see OHCIState */
     DEFINE_PROP_BOOL("timed-resume", OHCIPCIState, state.timed_resume, false),
+    /* to load a checkpoint of cat7's G5 branch, whose OHCI has eight packets */
+    DEFINE_PROP_BOOL("x-eight-packet-state", OHCIPCIState,
+                     state.eight_packet_state, false),
 };
 
 static const VMStateDescription vmstate_ohci = {

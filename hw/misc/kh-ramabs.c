@@ -126,6 +126,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(KhRamAbsState, KH_RAMABS)
  *   point16le_yup     int16  little      x then y     UP       Oberon display coords
  *   point16le_yup_yx  int16  little      Y THEN X     UP       Oberon display coords
  *   point16le_yx      int16  little      Y THEN X     down     Microsoft OS/2 1.3 PM
+ *   point16be         int16  BIG         x then y     down     Mac OS X 10.1 (IOHIDSystem)
  *
  * `macpoint16be` is the odd one out on BOTH byte order and field order: a Mac
  * `Point` is documented as { short v; short h; } -- VERTICAL FIRST -- on a
@@ -141,6 +142,7 @@ typedef enum {
     KH_LAYOUT_POINT16LE_YUP,   /* int16 x, int16 y -- LE, Y COUNTED UP       */
     KH_LAYOUT_POINT16LE_YUP_YX,/* int16 y, int16 x -- LE, Y FIRST and UP     */
     KH_LAYOUT_POINT16LE_YX,     /* int16 y, int16 x -- little-endian, Y FIRST*/
+    KH_LAYOUT_POINT16BE,       /* int16 x, int16 y -- BIG-endian             */
 } KhLayout;
 
 /*
@@ -170,6 +172,7 @@ static const KhLayoutDef kh_layouts[] = {
     { "point16le_yup",    KH_LAYOUT_POINT16LE_YUP,    2, false, false, true  },
     { "point16le_yup_yx", KH_LAYOUT_POINT16LE_YUP_YX, 2, false, true,  true  },
     { "point16le_yx",     KH_LAYOUT_POINT16LE_YX,     2, false, true,  false },
+    { "point16be",        KH_LAYOUT_POINT16BE,        2, true,  false, false },
 };
 
 /* How the guest is made to ACT on a coordinate we wrote. */
@@ -1045,7 +1048,7 @@ static void kh_realize(DeviceState *dev, Error **errp)
     if (!s->ldef) {
         error_setg(errp, "kh-ramabs: unknown layout=%s (have: point16le, "
                    "macpoint16be, point32le, point32le_yx, point16le_yup, "
-                   "point16le_yup_yx, point16le_yx)", s->layout);
+                   "point16le_yup_yx, point16le_yx, point16be)", s->layout);
         return;
     }
     if (strcmp(s->publish, "nudge") == 0) {

@@ -1278,11 +1278,23 @@ static const VMStateDescription vmstate_swim = {
     },
 };
 
+/*
+ * Version 1 is the state of the earlier model of the controller, which this one
+ * cannot continue from. It is skipped: the drives are idle after such a load.
+ */
+#define SWIM_V1_SIZE 35
+
+static bool swim_is_v1(void *opaque, int version_id)
+{
+    return version_id == 1;
+}
+
 static const VMStateDescription vmstate_sysbus_swim = {
     .name = "SWIM",
     .version_id = 2,
-    .minimum_version_id = 2,
+    .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
+        VMSTATE_UNUSED_TEST(swim_is_v1, SWIM_V1_SIZE),
         VMSTATE_STRUCT(ctrl, Swim, 2, vmstate_swim, SWIMCtrl),
         VMSTATE_END_OF_LIST()
     }

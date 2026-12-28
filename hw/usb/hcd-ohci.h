@@ -105,6 +105,8 @@ struct OHCIState {
     uint8_t usb_buf[8192];
     uint32_t async_td;
     bool async_complete;
+    /* checkpoints hold room for eight packets, as the G5 branch wrote them */
+    bool eight_packet_state;
 
     void (*ohci_die)(OHCIState *ohci);
     void (*media_error)(OHCIState *ohci);

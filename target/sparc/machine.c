@@ -394,15 +394,40 @@ static const VMStateDescription vmstate_sparc64_irq = {
 #define SPARC_VMSTATE_VER 10
 #endif
 
+#ifndef TARGET_SPARC64
+static bool sparc_regbase_is_v7(void *opaque, int version_id)
+{
+    return version_id == 7;
+}
+#endif
+
 const VMStateDescription vmstate_sparc_cpu = {
     .name = "cpu",
     .version_id = SPARC_VMSTATE_VER,
+#ifndef TARGET_SPARC64
+    .minimum_version_id = 7,
+#else
     .minimum_version_id = SPARC_VMSTATE_VER,
+#endif
     .pre_save = cpu_pre_save,
     .fields = (const VMStateField[]) {
         VMSTATE_UINTTL_ARRAY(env.gregs, SPARCCPU, 8),
         VMSTATE_UINT32(env.nwindows, SPARCCPU),
+#ifndef TARGET_SPARC64
+        {   /* version 7 had the CPU's windows alone; read for a CPU with 8 */
+            .name = "env.regbase",
+            .field_exists = sparc_regbase_is_v7,
+            .num = 8 * 16,
+            .info = &vmstate_info_uint32,
+            .size = sizeof(uint32_t),
+            .flags = VMS_ARRAY,
+            .offset = offsetof(SPARCCPU, env.regbase),
+        },
+        VMSTATE_UINTTL_ARRAY_V(env.regbase, SPARCCPU,
+                               MAX_NWINDOWS * 16 + 8, 8),
+#else
         VMSTATE_UINTTL_ARRAY(env.regbase, SPARCCPU, MAX_NWINDOWS * 16 + 8),
+#endif
         VMSTATE_CPUDOUBLE_ARRAY(env.fpr, SPARCCPU, TARGET_DPREGS),
         VMSTATE_UINTTL(env.pc, SPARCCPU),
         VMSTATE_UINTTL(env.npc, SPARCCPU),

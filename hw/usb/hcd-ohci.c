@@ -2526,6 +2526,18 @@ static const VMStateDescription vmstate_ohci_resume_state = {
     },
 };
 
+/*
+ * The controller of cat7's G5 branch has up to eight packets in flight and
+ * saves them all. This one has one: it takes the first and skips the others,
+ * which are empty in a machine that was saved at rest.
+ */
+static bool ohci_eight_packet_state(void *opaque, int version_id)
+{
+    OHCIState *s = opaque;
+
+    return s->eight_packet_state;
+}
+
 const VMStateDescription vmstate_ohci_state = {
     .name = "ohci-core",
     .version_id = 1,
@@ -2565,8 +2577,11 @@ const VMStateDescription vmstate_ohci_state = {
         VMSTATE_UINT32(htest, OHCIState),
         VMSTATE_UINT32(old_ctl, OHCIState),
         VMSTATE_UINT8_ARRAY(usb_buf, OHCIState, 8192),
+        VMSTATE_UNUSED_TEST(ohci_eight_packet_state, 7 * 8192),
         VMSTATE_UINT32(async_td, OHCIState),
+        VMSTATE_UNUSED_TEST(ohci_eight_packet_state, 7 * 4),
         VMSTATE_BOOL(async_complete, OHCIState),
+        VMSTATE_UNUSED_TEST(ohci_eight_packet_state, 7),
         VMSTATE_END_OF_LIST()
     },
     .subsections = (const VMStateDescription * const []) {

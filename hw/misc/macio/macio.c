@@ -106,12 +106,18 @@ static bool macio_common_realize(PCIDevice *d, Error **errp)
                                 sysbus_mmio_get_region(sbd, 0));
     DBDMA_set_address_space(&s->dbdma, pci_device_iommu_address_space(d));
 
-    if (!qdev_realize(DEVICE(&s->screamer), BUS(&s->macio_bus), errp)) {
-        return false;
+    /* the K2 of a Power Mac G5 has a sound cell of its own */
+    if (object_dynamic_cast(OBJECT(d), TYPE_NEWWORLD_MACIO) &&
+        NEWWORLD_MACIO(d)->k2) {
+        object_unparent(OBJECT(&s->screamer));
+    } else {
+        if (!qdev_realize(DEVICE(&s->screamer), BUS(&s->macio_bus), errp)) {
+            return false;
+        }
+        sbd = SYS_BUS_DEVICE(&s->screamer);
+        memory_region_add_subregion(&s->bar, 0x14000,
+                                    sysbus_mmio_get_region(sbd, 0));
     }
-    sbd = SYS_BUS_DEVICE(&s->screamer);
-    memory_region_add_subregion(&s->bar, 0x14000,
-                                sysbus_mmio_get_region(sbd, 0));
 
     qdev_prop_set_uint32(DEVICE(&s->escc), "disabled", 0);
     qdev_prop_set_uint32(DEVICE(&s->escc), "frequency", ESCC_CLOCK);
@@ -395,6 +401,10 @@ static void macio_newworld_realize(PCIDevice *d, Error **errp)
         sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(pic_dev, NEWWORLD_CUDA_IRQ));
         memory_region_add_subregion(&s->bar, 0x16000,
                                     sysbus_mmio_get_region(sbd, 0));
+    }
+
+    if (ns->k2) {
+        return;
     }
 
     /* Screamer */

@@ -208,10 +208,14 @@ static const Property macio_gpio_properties[] = {
 static const VMStateDescription vmstate_macio_gpio = {
     .name = "macio_gpio",
     .version_id = 1,
-    .minimum_version_id = 1,
+    .minimum_version_id = 0,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8_ARRAY(gpio_levels, MacIOGPIOState, 8),
-        VMSTATE_UINT8_ARRAY(gpio_regs, MacIOGPIOState, MACIO_GPIO_NB_REGS),
+        /* version 0 had the first 36 alone */
+        VMSTATE_UINT8_SUB_ARRAY(gpio_regs, MacIOGPIOState, 0, 36),
+        VMSTATE_SUB_ARRAY(gpio_regs, MacIOGPIOState, 36,
+                          MACIO_GPIO_NB_REGS - 36, 1,
+                          vmstate_info_uint8, uint8_t),
         VMSTATE_END_OF_LIST()
     }
 };
