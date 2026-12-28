@@ -1088,9 +1088,14 @@ bool qemu_input_is_absolute(const QemuConsole *con)
 {
     QemuInputHandlerState *s;
 
-    s = qemu_input_find_handler(INPUT_EVENT_MASK_REL | INPUT_EVENT_MASK_ABS,
-                                con);
-    return (s != NULL) && (s->handler->mask & INPUT_EVENT_MASK_ABS);
+    /*
+     * qemu_input_event_send() gives an absolute event to the first handler
+     * that takes one, so ask the same question here.  With a mouse and a
+     * tablet on one machine (mac99 always has a USB mouse) the handler that
+     * the guest polled last is in front, and that is a matter of luck.
+     */
+    s = qemu_input_find_handler(INPUT_EVENT_MASK_ABS, con);
+    return s != NULL;
 }
 
 bool qemu_input_has_key(const QemuConsole *con, unsigned int lnx,
