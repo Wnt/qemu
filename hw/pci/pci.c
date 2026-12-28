@@ -2193,6 +2193,8 @@ PCIDevice *pci_vga_new(void)
         return pci_new(-1, "VGA");
     case VGA_VMWARE:
         return pci_new(-1, "vmware-svga");
+    case VGA_MGA:
+        return pci_new(-1, "mga");
     case VGA_VIRTIO:
         return pci_new(-1, "virtio-vga");
     case VGA_NONE:

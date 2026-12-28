@@ -335,3 +335,7 @@ sgi_newport_dcb_write(uint32_t mode, uint32_t val) "mode 0x%08x = 0x%08x"
 sgi_newport_rate(uint32_t h_total, uint32_t v_total, uint32_t fields, uint64_t clock, int64_t period) "%ux%u, %u fields, pixel clock %"PRIu64" Hz: retrace every %"PRId64" ns"
 sgi_newport_size(int width, int height, int adjust) "%dx%d, cursor adjustment %d"
 sgi_newport_not_rgb24(int x, int y, uint32_t mode) "pixel %d,%d has mode 0x%06x"
+
+# mga.c
+mga_dwg_go(uint32_t dwgctl, uint32_t xystrt, uint32_t xyend, uint32_t fxl, uint32_t fxr, uint32_t ydst, uint32_t len, uint32_t sgn, uint32_t fcol) "dwgctl 0x%x xystrt 0x%x xyend 0x%x fxl 0x%x fxr 0x%x ydst 0x%x len 0x%x sgn 0x%x fcol 0x%x"
+mga_dwg_go2(uint32_t ar0, uint32_t ar3, uint32_t ar5, uint32_t cxl, uint32_t cxr, uint32_t ytop, uint32_t ybot, uint32_t ydstorg) "ar0 0x%x ar3 0x%x ar5 0x%x cxl 0x%x cxr 0x%x ytop 0x%x ybot 0x%x ydstorg 0x%x"

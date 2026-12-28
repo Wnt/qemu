@@ -238,6 +238,7 @@ static const struct {
     { .driver = "cirrus-vga",           .flag = &default_vga       },
     { .driver = "isa-cirrus-vga",       .flag = &default_vga       },
     { .driver = "vmware-svga",          .flag = &default_vga       },
+    { .driver = "mga",                  .flag = &default_vga       },
     { .driver = "qxl-vga",              .flag = &default_vga       },
     { .driver = "virtio-vga",           .flag = &default_vga       },
     { .driver = "ati-vga",              .flag = &default_vga       },
@@ -1023,6 +1024,11 @@ static const VGAInterfaceInfo vga_interfaces[VGA_TYPE_MAX] = {
         .opt_name = "tcx",
         .name = "TCX framebuffer",
         .class_names = { "sun-tcx" },
+    },
+    [VGA_MGA] = {
+        .opt_name = "mga",
+        .name = "Matrox MGA G200",
+        .class_names = { "mga" },
     },
     [VGA_CG3] = {
         .opt_name = "cg3",

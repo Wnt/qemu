@@ -301,6 +301,9 @@
 
 #define PCI_DEVICE_ID_INTEL_P35_MCH      0x29c0
 
+#define PCI_VENDOR_ID_MATROX             0x102b
+#define PCI_DEVICE_ID_MATROX_G200        0x0520
+
 #define PCI_VENDOR_ID_XEN                0x5853
 #define PCI_DEVICE_ID_XEN_PLATFORM       0x0001
 
