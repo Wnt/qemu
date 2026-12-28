@@ -261,6 +261,10 @@ struct EHCIState {
     uint16_t opregbase;
     uint16_t portscbase;
     uint16_t portnr;
+    bool big_endian_regs;   /* registers are 32-bit big-endian words */
+    bool big_endian_desc;   /* schedule data structures are big-endian */
+    bool vclock_work;       /* schedule runs only from the virtual clock */
+    uint32_t async_irq_ns;  /* 0: QEMU default (250 us) re-run after an async IRQ */
 
     /* properties */
     uint32_t maxframes;
@@ -407,6 +411,9 @@ struct SysBusEHCIClass {
     uint16_t opregbase;
     uint16_t portscbase;
     uint16_t portnr;
+    bool big_endian_regs;
+    bool big_endian_desc;
+    bool vclock_work;
 };
 
 OBJECT_DECLARE_SIMPLE_TYPE(FUSBH200EHCIState, FUSBH200_EHCI)

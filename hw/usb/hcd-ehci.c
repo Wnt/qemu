@@ -415,6 +415,22 @@ static inline bool ehci_periodic_enabled(EHCIState *s)
     return ehci_enabled(s) && (s->usbcmd & USBCMD_PSE);
 }
 
+/*
+ * Run the schedule soon.  Normally this is a main-loop bottom half; with
+ * vclock_work it is the frame timer armed for "now" on the virtual clock, so
+ * that under -icount all schedule processing happens in the vCPU thread at
+ * deterministic instruction counts.
+ */
+static void ehci_kick(EHCIState *s)
+{
+    if (s->vclock_work) {
+        timer_mod_anticipate_ns(s->frame_timer,
+                                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    } else {
+        qemu_bh_schedule(s->async_bh);
+    }
+}
+
 /* Get an array of dwords from main memory */
 static inline bool get_dwords(EHCIState *ehci, uint64_t addr,
                               uint32_t *buf, int num)
@@ -429,7 +445,7 @@ static inline bool get_dwords(EHCIState *ehci, uint64_t addr,
             trace_usb_ehci_dma_error();
             return false;
         }
-        *buf = le32_to_cpu(*buf);
+        *buf = ehci->big_endian_desc ? be32_to_cpu(*buf) : le32_to_cpu(*buf);
     }
 
     return true;
@@ -442,7 +458,8 @@ static inline void put_dwords(EHCIState *ehci, uint64_t addr,
     int i;
 
     for (i = 0; i < num; i++, buf++, addr += sizeof(*buf)) {
-        uint32_t tmp = cpu_to_le32(*buf);
+        uint32_t tmp = ehci->big_endian_desc ? cpu_to_be32(*buf)
+                                             : cpu_to_le32(*buf);
         if (dma_memory_write(ehci->as, addr, &tmp, sizeof(tmp),
                              MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
             ehci_raise_irq(ehci, USBSTS_HSE);
@@ -824,7 +841,7 @@ static void ehci_wakeup(USBPort *port)
         ehci_raise_irq(s, USBSTS_PCD);
     }
 
-    qemu_bh_schedule(s->async_bh);
+    ehci_kick(s);
 }
 
 static void ehci_update_companion_routing(EHCIState *s)
@@ -929,7 +946,7 @@ static void ehci_wakeup_endpoint(USBBus *bus, USBEndpoint *ep,
     }
 
     s->periodic_sched_active = PERIODIC_ACTIVE;
-    qemu_bh_schedule(s->async_bh);
+    ehci_kick(s);
 }
 
 static USBDevice *ehci_find_device(EHCIState *ehci, uint8_t addr)
@@ -1164,7 +1181,7 @@ static void ehci_opreg_write(void *ptr, hwaddr addr,
              * trigger and re-use a qh without us seeing the unlink.
              */
             s->async_stepdown = 0;
-            qemu_bh_schedule(s->async_bh);
+            ehci_kick(s);
             trace_usb_ehci_doorbell_ring();
         }
 
@@ -1176,7 +1193,7 @@ static void ehci_opreg_write(void *ptr, hwaddr addr,
             s->usbcmd = val; /* Set usbcmd for ehci_update_halt() */
             ehci_update_halt(s);
             s->async_stepdown = 0;
-            qemu_bh_schedule(s->async_bh);
+            ehci_kick(s);
         }
         break;
 
@@ -1192,7 +1209,7 @@ static void ehci_opreg_write(void *ptr, hwaddr addr,
     case USBINTR:
         val &= USBINTR_MASK;
         if (ehci_enabled(s) && (USBSTS_FLR & val)) {
-            qemu_bh_schedule(s->async_bh);
+            ehci_kick(s);
         }
         break;
 
@@ -1396,7 +1413,7 @@ static void ehci_async_complete_packet(USBPort *port, USBPacket *packet)
     if (!p->queue->async) {
         s->periodic_sched_active = PERIODIC_ACTIVE;
     }
-    qemu_bh_schedule(s->async_bh);
+    ehci_kick(s);
 }
 
 static void ehci_execute_complete(EHCIQueue *q)
@@ -2500,15 +2517,20 @@ static void ehci_work_bh(void *opaque)
          * notice any new packets queued up in response
          */
         if (ehci->int_req_by_async && (ehci->usbsts & USBSTS_INT)) {
-            expire_time = t_now +
-                NANOSECONDS_PER_SECOND / (FRAME_TIMER_FREQ * 4);
+            expire_time = t_now + (ehci->async_irq_ns ? ehci->async_irq_ns :
+                NANOSECONDS_PER_SECOND / (FRAME_TIMER_FREQ * 4));
             ehci->int_req_by_async = false;
         } else {
             expire_time = t_now
                 + (NANOSECONDS_PER_SECOND * (ehci->async_stepdown + 1) /
                    FRAME_TIMER_FREQ);
         }
-        timer_mod(ehci->frame_timer, expire_time);
+        if (ehci->vclock_work) {
+            /* keep a "now" kick that arrived while we were working */
+            timer_mod_anticipate(ehci->frame_timer, expire_time);
+        } else {
+            timer_mod(ehci->frame_timer, expire_time);
+        }
     }
 
     ehci->working = false;
@@ -2518,7 +2540,11 @@ static void ehci_work_timer(void *opaque)
 {
     EHCIState *ehci = opaque;
 
-    qemu_bh_schedule(ehci->async_bh);
+    if (ehci->vclock_work) {
+        ehci_work_bh(ehci);
+    } else {
+        qemu_bh_schedule(ehci->async_bh);
+    }
 }
 
 static const MemoryRegionOps ehci_mmio_caps_ops = {
@@ -2545,6 +2571,42 @@ static const MemoryRegionOps ehci_mmio_port_ops = {
     .valid.min_access_size = 4,
     .valid.max_access_size = 4,
     .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+/*
+ * Register blocks wired as 32-bit big-endian words (SoCs whose CPU runs
+ * big-endian data): every register keeps its EHCI value, so a word read of
+ * offset 0 gives CAPLENGTH in bits 7:0 and HCIVERSION in bits 31:16.
+ */
+static uint64_t ehci_caps_read_be32(void *ptr, hwaddr addr, unsigned size)
+{
+    EHCIState *s = ptr;
+
+    return ldl_le_p(&s->caps[addr & (CAPA_SIZE - 4)]);
+}
+
+static const MemoryRegionOps ehci_mmio_caps_be32_ops = {
+    .read = ehci_caps_read_be32,
+    .write = ehci_caps_write,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+    .endianness = DEVICE_BIG_ENDIAN,
+};
+
+static const MemoryRegionOps ehci_mmio_opreg_be32_ops = {
+    .read = ehci_opreg_read,
+    .write = ehci_opreg_write,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+    .endianness = DEVICE_BIG_ENDIAN,
+};
+
+static const MemoryRegionOps ehci_mmio_port_be32_ops = {
+    .read = ehci_port_read,
+    .write = ehci_port_write,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+    .endianness = DEVICE_BIG_ENDIAN,
 };
 
 static USBPortOps ehci_port_ops = {
@@ -2628,6 +2690,14 @@ static void usb_ehci_vm_state_change(void *opaque, bool running, RunState state)
      * USB-devices which have async handled packages have a packet in the
      * ep queue to match the completion with.
      */
+    if (ehci->vclock_work) {
+        /*
+         * Deterministic mode: never touch the schedule at a run-state change
+         * (debugger stop, snapshot); the next frame-timer tick rebuilds the
+         * queues from guest memory instead.
+         */
+        return;
+    }
     if (running) {
         ehci_advance_async_state(ehci);
     }
@@ -2772,11 +2842,17 @@ void usb_ehci_init(EHCIState *s, DeviceState *dev)
     usb_packet_init(&s->ipacket);
 
     memory_region_init(&s->mem, OBJECT(dev), "ehci", MMIO_SIZE);
-    memory_region_init_io(&s->mem_caps, OBJECT(dev), &ehci_mmio_caps_ops, s,
+    memory_region_init_io(&s->mem_caps, OBJECT(dev),
+                          s->big_endian_regs ? &ehci_mmio_caps_be32_ops
+                                             : &ehci_mmio_caps_ops, s,
                           "capabilities", CAPA_SIZE);
-    memory_region_init_io(&s->mem_opreg, OBJECT(dev), &ehci_mmio_opreg_ops, s,
+    memory_region_init_io(&s->mem_opreg, OBJECT(dev),
+                          s->big_endian_regs ? &ehci_mmio_opreg_be32_ops
+                                             : &ehci_mmio_opreg_ops, s,
                           "operational", s->portscbase);
-    memory_region_init_io(&s->mem_ports, OBJECT(dev), &ehci_mmio_port_ops, s,
+    memory_region_init_io(&s->mem_ports, OBJECT(dev),
+                          s->big_endian_regs ? &ehci_mmio_port_be32_ops
+                                             : &ehci_mmio_port_ops, s,
                           "ports", 4 * s->portnr);
 }
 

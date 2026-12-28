@@ -31,6 +31,7 @@ static const VMStateDescription vmstate_ehci_sysbus = {
 };
 
 static const Property ehci_sysbus_properties[] = {
+    DEFINE_PROP_UINT32("async-irq-ns", EHCISysBusState, ehci.async_irq_ns, 0),
     DEFINE_EHCI_COMMON_PROPERTIES(EHCISysBusState),
     DEFINE_PROP_BOOL("companion-enable", EHCISysBusState, ehci.companion_enable,
                      false),
@@ -66,6 +67,9 @@ static void ehci_sysbus_init(Object *obj)
     s->opregbase = sec->opregbase;
     s->portscbase = sec->portscbase;
     s->portnr = sec->portnr;
+    s->big_endian_regs = sec->big_endian_regs;
+    s->big_endian_desc = sec->big_endian_desc;
+    s->vclock_work = sec->vclock_work;
     s->as = &address_space_memory;
 
     usb_ehci_init(s, DEVICE(obj));
