@@ -106,8 +106,18 @@ headerless
   cg6-off-bt /cg6-off-bt do-map-in to cg6-bt
 ;
 
+\ OpenBIOS has 768 KB of address space for a frame buffer. More than that comes
+\ out of the addresses that the kernel uses, and Solaris 2.6 then dies as soon as
+\ it prints through the PROM. So the text console has the lines that fit, as on
+\ the cg3; the operating system maps the whole frame buffer by itself.
+h# c0000 constant /cg6-console
+
+: console-height ( -- lines )
+  /cg6-console cg6-w / cg6-h min
+;
+
 : fb-map
-  cg6-off-fb vm-size h# 100000 * do-map-in to fb-addr
+  cg6-off-fb cg6-w console-height * do-map-in to fb-addr
 ;
 
 : map-regs
@@ -136,7 +146,7 @@ headerless
 
     frame-buffer-adr encode-int " address" property
 
-    cg6-w cg6-h over char-width / over char-height /
+    cg6-w console-height over char-width / over char-height /
     fb8-install
   then
 ;
