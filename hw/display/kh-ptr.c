@@ -60,6 +60,7 @@ struct KHPtrState {
     uint32_t ptr_tries;
     uint32_t ptr_btn_gap_ms;
     uint32_t ptr_gain_x100;
+    bool ptr_reject_short;
     bool ptr_trace;
     bool ptr_trace_pos;
 
@@ -416,6 +417,19 @@ static void khptr_home_window(KHPtrState *s)
      */
     at_corner = abs(x) < PTR_SPRITE_MAX && abs(y) < PTR_SPRITE_MAX;
 
+    /*
+     * A sprite that starts right of or below the corner would have a negative
+     * hotspot, and there is none: the guest has stopped short with counts still
+     * queued, as a busy one does right after a loadvm. Ask it for more.
+     */
+    if (s->ptr_reject_short && s->ptr_home_moved && at_corner &&
+        (x > 0 || y > 0)) {
+        at_corner = false;
+        if (s->ptr_home_still && s->ptr_home_still % PTR_HOME_STILL == 0) {
+            khptr_inject(s, -PTR_SPRITE_MAX, -PTR_SPRITE_MAX);
+        }
+    }
+
     if (s->ptr_home_moved && at_corner &&
         s->ptr_home_still >= (s->ptr_linear ? 2 * (int)s->ptr_still
                                           : PTR_HOME_STILL)) {
@@ -435,7 +449,8 @@ static void khptr_home_window(KHPtrState *s)
         s->ptr_home_state = PTR_HOME_DONE;
         return;
     }
-    if (++s->ptr_home_win >= PTR_HOME_MAX_WIN) {
+    if (++s->ptr_home_win >=
+        PTR_HOME_MAX_WIN * (s->ptr_reject_short ? 4 : 1)) {
         /* Never converged. Say "I do not know" instead of inventing a number. */
         s->ptr_hot_x = s->ptr_hot_y = 0;
         s->ptr_hot_exact = false;
@@ -955,6 +970,8 @@ static const Property khptr_props[] = {
     DEFINE_PROP_UINT32("knee-gain-x100", KHPtrState, ptr_knee_gain, 100),
     /* windows without motion that mean the mouse has passed every count */
     DEFINE_PROP_UINT32("still",        KHPtrState, ptr_still, 10),
+    /* never take a stop short of the corner for the corner, and wait longer */
+    DEFINE_PROP_BOOL("reject-short",   KHPtrState, ptr_reject_short, false),
     DEFINE_PROP_BOOL("trace",          KHPtrState, ptr_trace, false),
     DEFINE_PROP_BOOL("trace-pos",      KHPtrState, ptr_trace_pos, false),
 };
