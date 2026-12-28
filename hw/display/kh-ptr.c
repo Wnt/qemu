@@ -1,0 +1,985 @@
+/*
+ * kernel-hive: closed-loop absolute pointer for any card with a hardware cursor
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ *
+ * The engine of kernel-hive's artist closed-loop patch
+ * (streamhost/qemu-patches/0008), moved out of the Artist: the sensor is the
+ * console's cursor_state(), which the Artist, the ATI Rage Pro, the ATI
+ * ES1000/RV100 and other LEMU cards have. It injects relative motion into
+ * the guest's own mouse and reads back where the guest put its cursor.
+ *
+ *   -chardev socket,id=ptr0,path=ptr.sock,server=on,wait=off
+ *   -device kh-ptr,chardev=ptr0
+ *
+ * It speaks artistptr/1, so the daemon's artistctl backend drives it as is:
+ *      <- HELLO artistptr/1 caps=movea,btn,sync,stat surf=1280x1024
+ *      -> <seq> MOVEA <x> <y>        <- <seq> OK   (acks on target-ACCEPT)
+ *      -> <seq> DOWN1|UP1|DOWN2|...  <- <seq> OK   (acks when the edge APPLIES)
+ *      -> <seq> SYNC | STAT          <- <seq> OK [k=v ...]
+ *
+ * While the socket is connected this is the only injector of pointer motion.
+ * The device has no vmstate: checkpoints load with and without it.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/log.h"
+#include "qemu/module.h"
+#include "qemu/timer.h"
+#include "qapi/error.h"
+#include "chardev/char-fe.h"
+#include "hw/core/qdev.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
+#include "system/runstate.h"
+#include "ui/console.h"
+#include "ui/input.h"
+#include "qom/object.h"
+
+#define TYPE_KH_PTR "kh-ptr"
+OBJECT_DECLARE_SIMPLE_TYPE(KHPtrState, KH_PTR)
+
+#define PTR_GLYPH_SLOTS     16
+#define PTR_EDGE_CAP        64
+
+struct KHPtrState {
+    DeviceState parent_obj;
+
+    QemuConsole *con;
+    uint32_t head;
+
+    CharFrontend ptrctl;
+    QEMUTimer *ptr_timer;
+    bool ptr_open;
+    char ptr_rx[256];
+    int ptr_rxlen;
+
+    uint32_t ptr_window_ms;
+    uint32_t ptr_deadband;
+    uint32_t ptr_move_step;
+    uint32_t ptr_tries;
+    uint32_t ptr_btn_gap_ms;
+    uint32_t ptr_gain_x100;
+    bool ptr_trace;
+    bool ptr_trace_pos;
+
+    bool ptr_have_target;
+    int ptr_tx, ptr_ty;
+    int ptr_win;
+    int ptr_osc;
+    int ptr_sign_x, ptr_sign_y;
+    int ptr_infl_x, ptr_infl_y;
+    int ptr_wait;
+    int ptr_last_x, ptr_last_y;
+    bool ptr_have_last;
+
+    int ptr_hot_x, ptr_hot_y;
+    bool ptr_hot_exact;
+    uint32_t ptr_last_sig;
+    uint32_t ptr_glyph_sig[PTR_GLYPH_SLOTS];
+    int ptr_glyph_hx[PTR_GLYPH_SLOTS];
+    int ptr_glyph_hy[PTR_GLYPH_SLOTS];
+
+    int ptr_home_state;
+    int ptr_home_win;
+    int ptr_home_kick;
+    int ptr_home_still;
+    int ptr_home_lx, ptr_home_ly;
+    bool ptr_home_moved;
+
+    uint8_t ptr_edge_btn[PTR_EDGE_CAP];
+    bool ptr_edge_down[PTR_EDGE_CAP];
+    uint64_t ptr_edge_seq[PTR_EDGE_CAP];
+    unsigned ptr_edge_head, ptr_edge_tail;
+    uint32_t ptr_btn_state;
+    int64_t ptr_edge_gap_until;
+
+    /*
+     * Where the pointer is by the counts sent since it was last known. With
+     * linear=on (a guest without pointer acceleration, 1 count = 1 px) it
+     * tells the hotspot of a cursor image first seen on the way.
+     */
+    bool ptr_linear;
+    uint32_t ptr_knee, ptr_knee_gain;
+    uint32_t ptr_still;
+    int ptr_dx, ptr_dy;
+    int ptr_blind;
+
+    uint32_t ptr_reaims;
+    uint32_t ptr_giveups;
+};
+
+#define PTR_SPRITE_MAX      64      /* hotspot must live in here */
+#define PTR_HOME_STILL      3       /* windows of stillness that mean "pinned" */
+#define PTR_HOME_MAX_WIN    96      /* give-up bound, NOT a success criterion  */
+#define PTR_INFL_DECAY      2       /* in-flight halves each window            */
+#define PTR_OSC_LIMIT       6
+/*
+ * HARD IN-FLIGHT GATE. Never issue a step while the previous one is still on
+ * the wire. TCG hppa absorbs PS/2 packets on its own schedule, so a window can
+ * elapse with the last step unconsumed; without this gate the loop keeps
+ * issuing against a stale reading, overshoots, reverses, trips the oscillation
+ * latch and gives up several pixels short. BOUNDED, because an unbounded wait
+ * wedges the pointer wherever the guest legitimately cannot move it -- at a
+ * screen clamp the step never lands and the loop would never issue again.
+ */
+#define PTR_INFL_GATE_WIN   6       /* sign reversals that mean "accept here"  */
+
+enum {
+    PTR_HOME_IDLE = 0,
+    PTR_HOME_KICK,      /* move AWAY from the corner so homing can prove motion */
+    PTR_HOME_RUN,
+    PTR_HOME_DONE,
+};
+
+/* The console is not there yet when the device is realized */
+static QemuConsole *khptr_con(KHPtrState *s)
+{
+    if (!s->con) {
+        s->con = qemu_console_lookup_by_index(s->head);
+    }
+    return s->con;
+}
+
+static int khptr_w(KHPtrState *s)
+{
+    return qemu_console_get_width(khptr_con(s), 1280);
+}
+
+static int khptr_h(KHPtrState *s)
+{
+    return qemu_console_get_height(khptr_con(s), 1024);
+}
+
+/* The card's own signature of the cursor image; 0 if it gives none */
+static uint32_t khptr_glyph_sig(KHPtrState *s)
+{
+    QemuCursorState cs;
+
+    if (!qemu_console_hw_cursor_state(khptr_con(s), &cs)) {
+        return s->ptr_last_sig;
+    }
+    return cs.shape ? cs.shape : 1;
+}
+
+/* The sprite origin as the card's model itself computes it */
+static bool khptr_reading(KHPtrState *s, int *x, int *y)
+{
+    QemuCursorState cs;
+
+    if (!qemu_console_hw_cursor_state(khptr_con(s), &cs) || !cs.visible) {
+        return false;               /* a hidden cursor's registers stop tracking */
+    }
+    *x = cs.x;
+    *y = cs.y;
+    return true;
+}
+
+static bool khptr_hot_sane(int hx, int hy)
+{
+    /*
+     * A hotspot lives INSIDE the sprite. Bound it AT EVERY PATH THAT RECORDS
+     * ONE, not only where one is used: an engine that can store an impossible
+     * value and then report it as exact is an engine whose health signal is
+     * worthless precisely when it matters.
+     */
+    return hx > -PTR_SPRITE_MAX && hx < PTR_SPRITE_MAX &&
+           hy > -PTR_SPRITE_MAX && hy < PTR_SPRITE_MAX;
+}
+
+static void khptr_glyph_store(KHPtrState *s, uint32_t sig, int hx, int hy)
+{
+    int i;
+
+    if (!khptr_hot_sane(hx, hy)) {
+        return;
+    }
+    for (i = 0; i < PTR_GLYPH_SLOTS; i++) {
+        if (s->ptr_glyph_sig[i] == sig || s->ptr_glyph_sig[i] == 0) {
+            s->ptr_glyph_sig[i] = sig;
+            s->ptr_glyph_hx[i] = hx;
+            s->ptr_glyph_hy[i] = hy;
+            return;
+        }
+    }
+    s->ptr_glyph_sig[0] = sig;      /* bank full: evict slot 0 */
+    s->ptr_glyph_hx[0] = hx;
+    s->ptr_glyph_hy[0] = hy;
+}
+
+static bool khptr_glyph_recall(KHPtrState *s, uint32_t sig, int *hx, int *hy)
+{
+    int i;
+
+    for (i = 0; i < PTR_GLYPH_SLOTS; i++) {
+        if (s->ptr_glyph_sig[i] == sig) {
+            *hx = s->ptr_glyph_hx[i];
+            *hy = s->ptr_glyph_hy[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+static void G_GNUC_PRINTF(2, 3) khptr_send(KHPtrState *s,
+                                               const char *fmt, ...)
+{
+    char buf[256];
+    va_list ap;
+    int n;
+
+    if (!s->ptr_open) {
+        return;
+    }
+    va_start(ap, fmt);
+    n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        qemu_chr_fe_write_all(&s->ptrctl, (const uint8_t *)buf, MIN(n, (int)sizeof(buf) - 1));
+    }
+}
+
+static void khptr_ack(KHPtrState *s, uint64_t seq)
+{
+    khptr_send(s, "%" PRIu64 " OK\n", seq);
+}
+
+/*
+ * The counts of one mouse packet that move the pointer towards @px pixels
+ * without passing it, and in *@did how far they move it: gain-x100 up to
+ * knee counts, from there knee-gain-x100 (AIX's X server: 1/2 px a count,
+ * from the 65th count 8 px; it takes them so whatever xset m says).
+ */
+static int khptr_counts(KHPtrState *s, int px, int *did)
+{
+    int a = abs(px), g = MAX(1, (int)s->ptr_gain_x100), n, m;
+    int k = (int)s->ptr_knee, kpx = (k * g + 99) / 100;
+
+    if (k && a >= kpx) {
+        n = MIN(k + (a - kpx) * 100 / (int)s->ptr_knee_gain, 127);
+        m = kpx + (n - k) * (int)s->ptr_knee_gain / 100;
+    } else {
+        n = MIN(a * 100 / g, k ? k - 1 : (int)s->ptr_move_step);
+        m = n * g / 100;
+        n = (m * 100 + g - 1) / g;
+    }
+    *did = px < 0 ? -m : m;
+    return px < 0 ? -n : n;
+}
+
+static void khptr_inject(KHPtrState *s, int dx, int dy)
+{
+    int mx = dx, my = dy;
+
+    if (s->ptr_linear) {
+        /* above the knee the larger axis sets the gain of both: one at a time */
+        if (s->ptr_knee && MAX(abs(dx), abs(dy)) * 100 >=
+                           (int)(s->ptr_knee * s->ptr_gain_x100)) {
+            if (abs(dx) >= abs(dy)) {
+                dy = 0;
+            } else {
+                dx = 0;
+            }
+        }
+        dx = khptr_counts(s, dx, &mx);
+        dy = khptr_counts(s, dy, &my);
+    }
+    if (dx) {
+        qemu_input_queue_rel(khptr_con(s), INPUT_AXIS_X, dx);
+    }
+    if (dy) {
+        qemu_input_queue_rel(khptr_con(s), INPUT_AXIS_Y, dy);
+    }
+    if (dx || dy) {
+        qemu_input_event_sync();
+    }
+    /* the guest clamps the pointer to its screen */
+    s->ptr_dx = MAX(0, MIN(khptr_w(s) - 1, s->ptr_dx + mx));
+    s->ptr_dy = MAX(0, MIN(khptr_h(s) - 1, s->ptr_dy + my));
+}
+
+/*
+ * Apply one pending button edge. Edges are deferred behind a converging target
+ * so a click can never be delivered while the pointer is still walking -- that
+ * is how a press-at-A / motion / release-at-B DRAG gets manufactured out of an
+ * ordinary click.
+ */
+static void khptr_apply_edges(KHPtrState *s)
+{
+    static const InputButton map[3] = {
+        INPUT_BUTTON_LEFT, INPUT_BUTTON_MIDDLE, INPUT_BUTTON_RIGHT
+    };
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+
+    while (s->ptr_edge_head != s->ptr_edge_tail) {
+        int i = s->ptr_edge_head % PTR_EDGE_CAP;
+
+        if (now < s->ptr_edge_gap_until) {
+            return;                 /* pace consecutive edges apart */
+        }
+        qemu_input_queue_btn(khptr_con(s), map[s->ptr_edge_btn[i]], s->ptr_edge_down[i]);
+        qemu_input_event_sync();
+        s->ptr_btn_state = s->ptr_edge_down[i]
+            ? (s->ptr_btn_state | (1u << s->ptr_edge_btn[i]))
+            : (s->ptr_btn_state & ~(1u << s->ptr_edge_btn[i]));
+        if (s->ptr_trace) {
+            qemu_log("kh-ptr: edge btn%d %s applied\n",
+                     s->ptr_edge_btn[i] + 1, s->ptr_edge_down[i] ? "DOWN" : "UP");
+        }
+        khptr_ack(s, s->ptr_edge_seq[i]);   /* ack when it APPLIES */
+        s->ptr_edge_gap_until = now + s->ptr_btn_gap_ms;
+        s->ptr_edge_head++;
+    }
+}
+
+/*
+ * HOME: drive the pointer into the top-left corner so the X server clamps it to
+ * a KNOWN position (0,0), which makes the reading the negated hotspot.
+ *
+ * A QUIESCENT SENSOR IS NOT A CONVERGED SENSOR. An unchanged reading means
+ * "pinned against the edge" only if the reading CHANGED FIRST. Stillness from a
+ * standing start is indistinguishable from a guest that has simply not consumed
+ * the injected motion yet, and concluding on it records `hot = -(wherever the
+ * pointer happened to be)` -- an impossible value, reported as exact. So:
+ * require proof of motion, THEN require stillness.
+ */
+/*
+ * KICK: shove the pointer AWAY from the corner before homing into it.
+ *
+ * Homing proves it is pinned by watching the reading stop changing, which is
+ * only meaningful if the reading changed in the first place. A session that
+ * reconnects while the pointer is ALREADY parked in the corner -- the ordinary
+ * case, since the previous session left it there -- would otherwise see perfect
+ * stillness from the very first window, never satisfy proof-of-motion, and burn
+ * its whole budget before honestly reporting "I do not know". One kick outward
+ * makes the subsequent stillness mean something.
+ */
+static void khptr_home_kick(KHPtrState *s)
+{
+    int x, y, step = (int)s->ptr_move_step;
+
+    if (!khptr_reading(s, &x, &y)) {
+        /* Hidden until the mouse moves, as after a loadvm: move it */
+        if (++s->ptr_blind % 8 == 1) {
+            khptr_inject(s, 4, 4);
+        }
+        return;
+    }
+    if (s->ptr_home_kick > 0 &&
+        (x != s->ptr_home_lx || y != s->ptr_home_ly)) {
+        s->ptr_home_state = PTR_HOME_RUN;   /* it moved; now home for real */
+        s->ptr_home_win = 0;
+        s->ptr_home_still = 0;
+        s->ptr_home_moved = false;
+        return;
+    }
+    if (++s->ptr_home_kick >= 16) {
+        s->ptr_home_state = PTR_HOME_RUN;   /* proceed; RUN still proves motion */
+        s->ptr_home_win = 0;
+        s->ptr_home_still = 0;
+        s->ptr_home_moved = false;
+        return;
+    }
+    s->ptr_home_lx = x;
+    s->ptr_home_ly = y;
+    khptr_inject(s, step, step);
+}
+
+static void khptr_home_window(KHPtrState *s)
+{
+    int x, y, step;
+    bool at_corner, changed;
+
+    if (!khptr_reading(s, &x, &y)) {
+        return;
+    }
+    changed = s->ptr_home_win > 0 &&
+              (x != s->ptr_home_lx || y != s->ptr_home_ly);
+    if (changed) {
+        s->ptr_home_moved = true;       /* the guest really did move it */
+        s->ptr_home_still = 0;
+    } else if (s->ptr_home_win > 0) {
+        s->ptr_home_still++;
+    }
+    s->ptr_home_lx = x;
+    s->ptr_home_ly = y;
+
+    /*
+     * "Pinned" is VERIFIED, not inferred. At the top-left clamp the pointer is
+     * (0,0), so the sprite origin must be -hotspot -- which lives inside the
+     * sprite. If the reading is not within a sprite of the corner we are not
+     * pinned, however still the sensor looks: under TCG the guest consumes PS/2
+     * packets on its own schedule, and three windows can pass with motion still
+     * queued. That is exactly how a home step records an impossible hotspot and
+     * then reports it as exact. Requiring proof of MOTION and proof of PLACE
+     * makes both failure modes non-conclusive instead of silently wrong.
+     */
+    at_corner = abs(x) < PTR_SPRITE_MAX && abs(y) < PTR_SPRITE_MAX;
+
+    if (s->ptr_home_moved && at_corner &&
+        s->ptr_home_still >= (s->ptr_linear ? 2 * (int)s->ptr_still
+                                          : PTR_HOME_STILL)) {
+        int hx = -x, hy = -y;
+
+        if (khptr_hot_sane(hx, hy)) {
+            s->ptr_hot_x = hx;
+            s->ptr_hot_y = hy;
+            s->ptr_hot_exact = true;
+            s->ptr_dx = s->ptr_dy = 0;
+            s->ptr_last_sig = khptr_glyph_sig(s);
+            khptr_glyph_store(s, s->ptr_last_sig, hx, hy);
+        } else {
+            s->ptr_hot_x = s->ptr_hot_y = 0;
+            s->ptr_hot_exact = false;
+        }
+        s->ptr_home_state = PTR_HOME_DONE;
+        return;
+    }
+    if (++s->ptr_home_win >= PTR_HOME_MAX_WIN) {
+        /* Never converged. Say "I do not know" instead of inventing a number. */
+        s->ptr_hot_x = s->ptr_hot_y = 0;
+        s->ptr_hot_exact = false;
+        s->ptr_home_state = PTR_HOME_DONE;
+        return;
+    }
+
+    if (s->ptr_linear) {
+        /* as many counts as the screen takes, and no more: none may wait */
+        int far = -MAX(khptr_w(s), khptr_h(s)), px, n;
+
+        khptr_counts(s, far, &px);
+        n = far / MIN(px, -1) + 2;
+        if (!s->ptr_knee && s->ptr_home_win <= n) {
+            khptr_inject(s, far, far);
+            s->ptr_home_still = 0;
+        } else if (s->ptr_knee && s->ptr_home_win <= 2 * n) {
+            khptr_inject(s, s->ptr_home_win & 1 ? far : 0,
+                         s->ptr_home_win & 1 ? 0 : far);
+            s->ptr_home_still = 0;
+        }
+        return;
+    }
+
+    /*
+     * Pace the drive to the guest rather than to the window: inject when the
+     * last step was visibly consumed, and nudge again if we have stalled short
+     * of the corner. Injecting every window instead floods the PS/2 queue with
+     * thousands of counts that keep shoving at the clamp long after homing.
+     */
+    if (s->ptr_home_still != 0 && s->ptr_home_still < 2) {
+        return;
+    }
+    if (at_corner && s->ptr_home_still) {
+        return;                         /* pinned: let stillness accumulate */
+    }
+    step = -(int)s->ptr_move_step;
+    khptr_inject(s, step, step);
+}
+
+/*
+ * A glyph swap moves the DRAWN SPRITE without moving the POINTER. A known
+ * image's hotspot is used at once, also on the way. A new one is measured at
+ * rest: by the counts sent since the pointer was last known (linear=on), or,
+ * if the swap came while the pointer stood still, by how far the sprite moved.
+ * Returns true if the hotspot in use changed.
+ */
+static bool khptr_track_glyph(KHPtrState *s, int x, int y, bool rest)
+{
+    uint32_t sig = khptr_glyph_sig(s);
+    int ox = s->ptr_hot_x, oy = s->ptr_hot_y, hx, hy;
+
+    if (sig == s->ptr_last_sig || s->ptr_last_sig == 0) {
+        s->ptr_last_sig = sig;
+        return false;
+    }
+    if (khptr_glyph_recall(s, sig, &hx, &hy)) {
+        s->ptr_hot_exact = true;
+    } else if (!rest) {
+        return false;                   /* the old hotspot is the guess */
+    } else {
+        if (s->ptr_linear) {
+            hx = s->ptr_dx - x;
+            hy = s->ptr_dy - y;
+        } else if (!s->ptr_have_target && s->ptr_have_last) {
+            hx = ox - (x - s->ptr_last_x);
+            hy = oy - (y - s->ptr_last_y);
+        } else {
+            hx = hy = PTR_SPRITE_MAX;
+        }
+        if (hx < 0 || hy < 0 || !khptr_hot_sane(hx, hy)) {
+            s->ptr_hot_exact = false;   /* honest: this glyph is unmeasured */
+            s->ptr_last_sig = sig;
+            return false;
+        }
+        khptr_glyph_store(s, sig, hx, hy);
+        s->ptr_hot_exact = true;
+        if (s->ptr_trace) {
+            qemu_log("kh-ptr: image %08x hotspot %d,%d\n", sig, hx, hy);
+        }
+    }
+    s->ptr_hot_x = hx;
+    s->ptr_hot_y = hy;
+    s->ptr_last_sig = sig;
+    return hx != ox || hy != oy;
+}
+
+/*
+ * linear=on: 1 count moves the pointer 1 px, so the counts sent say where it
+ * will be, however slowly the guest's mouse takes them (a serial Sun mouse
+ * passes 24 packets a second). Send the whole way at once, wait until the
+ * cursor stands still, and check: a known image that is not on the target
+ * means lost counts, so go on from where it really is.
+ */
+static void khptr_window_linear(KHPtrState *s, int x, int y)
+{
+    int ex = s->ptr_tx - s->ptr_dx, ey = s->ptr_ty - s->ptr_dy;
+    uint32_t sig;
+    int px, py;
+
+    if (ex || ey) {
+        khptr_inject(s, ex, ey);        /* as much as one packet takes */
+        s->ptr_wait = 0;
+        s->ptr_last_x = x;
+        s->ptr_last_y = y;
+        return;
+    }
+    khptr_track_glyph(s, x, y, false);
+    sig = khptr_glyph_sig(s);
+    px = x + s->ptr_hot_x;
+    py = y + s->ptr_hot_y;
+    if (sig == s->ptr_last_sig && s->ptr_hot_exact &&
+        abs(px - s->ptr_tx) <= (int)s->ptr_deadband &&
+        abs(py - s->ptr_ty) <= (int)s->ptr_deadband) {
+        s->ptr_have_target = false;
+        s->ptr_have_last = true;
+        khptr_apply_edges(s);
+        return;
+    }
+    if (x != s->ptr_last_x || y != s->ptr_last_y) {
+        s->ptr_wait = 0;                    /* still on its way */
+    } else {
+        s->ptr_wait++;
+    }
+    s->ptr_last_x = x;
+    s->ptr_last_y = y;
+    if (s->ptr_wait < (int)s->ptr_still) {
+        return;
+    }
+    s->ptr_wait = 0;
+    if (sig != s->ptr_last_sig || !s->ptr_hot_exact) {
+        /* a new image, at rest where the counts put it */
+        s->ptr_last_sig ^= sig == s->ptr_last_sig;
+        khptr_track_glyph(s, x, y, true);
+        if (s->ptr_hot_exact) {
+            return;                         /* the next window accepts it */
+        }
+    } else if (++s->ptr_osc < 8) {
+        s->ptr_dx = px;
+        s->ptr_dy = py;
+        return;
+    }
+    s->ptr_giveups++;
+    s->ptr_have_target = false;
+    s->ptr_have_last = true;
+    khptr_apply_edges(s);
+}
+
+static void khptr_window(void *opaque)
+{
+    KHPtrState *s = opaque;
+    int x, y, px, py, ex, ey, sx, sy, cap;
+
+    timer_mod(s->ptr_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + s->ptr_window_ms);
+
+    if (!s->ptr_open) {
+        return;
+    }
+    if (s->ptr_home_state == PTR_HOME_KICK) {
+        khptr_home_kick(s);
+        return;
+    }
+    if (s->ptr_home_state == PTR_HOME_RUN) {
+        khptr_home_window(s);
+        return;
+    }
+    if (!khptr_reading(s, &x, &y)) {
+        /* A guest that hides its pointer shows it again as the mouse moves */
+        if (s->ptr_have_target && ++s->ptr_blind % 8 == 0) {
+            khptr_inject(s, s->ptr_dx > 8 ? -1 : 1, 0);
+        }
+        return;                     /* untrusted this window; do NOT guess */
+    }
+
+    if (!s->ptr_have_target) {
+        /* At rest is the only safe moment to learn a glyph's hotspot. */
+        khptr_track_glyph(s, x, y, true);
+        if (s->ptr_hot_exact) {
+            s->ptr_dx = x + s->ptr_hot_x;
+            s->ptr_dy = y + s->ptr_hot_y;
+        }
+        s->ptr_last_x = x;
+        s->ptr_last_y = y;
+        s->ptr_have_last = true;
+        khptr_apply_edges(s);
+        return;
+    }
+
+    if (s->ptr_linear) {
+        khptr_window_linear(s, x, y);
+        return;
+    }
+    if (khptr_track_glyph(s, x, y, false)) {
+        s->ptr_have_last = false;       /* the sprite jumped, not the pointer */
+    }
+
+    /* Retire in-flight by pixels we OBSERVED move, then decay the remainder. */
+    if (s->ptr_have_last) {
+        s->ptr_infl_x -= (x - s->ptr_last_x);
+        s->ptr_infl_y -= (y - s->ptr_last_y);
+    }
+    s->ptr_infl_x /= PTR_INFL_DECAY;
+    s->ptr_infl_y /= PTR_INFL_DECAY;
+    s->ptr_last_x = x;
+    s->ptr_last_y = y;
+    s->ptr_have_last = true;
+
+    px = x + s->ptr_hot_x;
+    py = y + s->ptr_hot_y;
+    ex = s->ptr_tx - px - (int)s->ptr_infl_x;
+    ey = s->ptr_ty - py - (int)s->ptr_infl_y;
+
+    if (s->ptr_trace_pos) {
+        qemu_log("kh-ptr: r=%d,%d hot=%d,%d(%s) p=%d,%d t=%d,%d e=%d,%d w=%d\n",
+                 x, y, s->ptr_hot_x, s->ptr_hot_y,
+                 s->ptr_hot_exact ? "exact" : "UNKNOWN",
+                 px, py, s->ptr_tx, s->ptr_ty, ex, ey, s->ptr_win);
+    }
+
+    /*
+     * Converged means AT REST at the target, not merely predicted to arrive.
+     * The error already has the in-flight estimate subtracted, so a target can
+     * look reached while counts are still queued in the guest's PS/2 buffer --
+     * and those counts then carry the pointer PAST it, typically into a screen
+     * clamp where it cannot come back on its own. Settling the in-flight before
+     * declaring victory costs a couple of windows and is the difference between
+     * landing on the pixel and landing near it.
+     */
+    if (abs(ex) <= (int)s->ptr_deadband && abs(ey) <= (int)s->ptr_deadband &&
+        !s->ptr_infl_x && !s->ptr_infl_y) {
+        if (khptr_track_glyph(s, x, y, true)) {
+            return;                 /* a new image's hotspot: aim again */
+        }
+        s->ptr_have_target = false;
+        s->ptr_infl_x = s->ptr_infl_y = 0;
+        khptr_apply_edges(s);
+        return;
+    }
+
+    /*
+     * OSCILLATION LATCH. Repeated sign reversal means the READING is moving
+     * with the pointer (a glyph swap under the cursor), not that we keep
+     * missing: accept where we are rather than hunt forever.
+     */
+    if ((ex > 0) != (s->ptr_sign_x > 0) || (ey > 0) != (s->ptr_sign_y > 0)) {
+        s->ptr_osc++;
+    }
+    s->ptr_sign_x = ex;
+    s->ptr_sign_y = ey;
+    if (s->ptr_osc >= PTR_OSC_LIMIT || ++s->ptr_win >= (int)s->ptr_tries) {
+        s->ptr_have_target = false;
+        s->ptr_giveups++;
+        s->ptr_infl_x = s->ptr_infl_y = 0;
+        khptr_apply_edges(s);
+        return;
+    }
+
+    if ((s->ptr_infl_x || s->ptr_infl_y) && ++s->ptr_wait < PTR_INFL_GATE_WIN) {
+        return;                     /* last step still unconsumed; do not stack */
+    }
+
+    /*
+     * GAIN IS A STEP SIZER ONLY. A wrong gain costs convergence speed, never
+     * accuracy, because the next window re-reads the truth. The margin keeps
+     * the step just short of the error so we never extrapolate ahead of real
+     * observed movement.
+     */
+    sx = (ex * 100) / (int)(s->ptr_gain_x100 * 110 / 100);
+    sy = (ey * 100) / (int)(s->ptr_gain_x100 * 110 / 100);
+    cap = (int)s->ptr_move_step;
+    sx = MAX(-cap, MIN(cap, sx));
+    sy = MAX(-cap, MIN(cap, sy));
+    if (sx == 0 && ex) {
+        sx = ex > 0 ? 1 : -1;       /* never a step OPPOSING the measured error */
+    }
+    if (sy == 0 && ey) {
+        sy = ey > 0 ? 1 : -1;
+    }
+    if (s->ptr_trace) {
+        qemu_log("kh-ptr: step %+d,%+d (err %+d,%+d, infl %+d,%+d)\n",
+                 sx, sy, ex, ey, s->ptr_infl_x, s->ptr_infl_y);
+    }
+    khptr_inject(s, sx, sy);
+    s->ptr_infl_x += sx;
+    s->ptr_infl_y += sy;
+    s->ptr_wait = 0;
+}
+
+static void khptr_line(KHPtrState *s, char *line)
+{
+    uint64_t seq = 0;
+    char verb[16];
+    int x, y, n;
+
+    if (s->ptr_trace) {
+        qemu_log("kh-ptr: rx %s\n", line);
+    }
+    if (sscanf(line, "%" SCNu64 " %15s%n", &seq, verb, &n) < 2) {
+        return;
+    }
+    if (!strcmp(verb, "MOVEA")) {
+        if (sscanf(line + n, " %d %d", &x, &y) == 2) {
+            s->ptr_tx = MAX(0, MIN(khptr_w(s) - 1, x));
+            s->ptr_ty = MAX(0, MIN(khptr_h(s) - 1, y));
+            s->ptr_have_target = true;
+            s->ptr_win = 0;
+            s->ptr_osc = 0;
+            s->ptr_wait = 0;
+            s->ptr_reaims++;
+        }
+        khptr_ack(s, seq);             /* acks on ACCEPT, not on arrival */
+    } else if (!strncmp(verb, "DOWN", 4) || !strncmp(verb, "UP", 2)) {
+        bool down = verb[0] == 'D';
+        int btn = (down ? verb[4] : verb[2]) - '1';
+        int slot;
+
+        if (btn < 0 || btn > 2) {
+            khptr_ack(s, seq);
+            return;
+        }
+        if (s->ptr_edge_tail - s->ptr_edge_head >= PTR_EDGE_CAP) {
+            khptr_ack(s, seq);         /* bounded queue: drop, never block */
+            return;
+        }
+        slot = s->ptr_edge_tail % PTR_EDGE_CAP;
+        s->ptr_edge_btn[slot] = btn;
+        s->ptr_edge_down[slot] = down;
+        s->ptr_edge_seq[slot] = seq;
+        s->ptr_edge_tail++;
+    } else if (!strcmp(verb, "STAT")) {
+        int rx = 0, ry = 0;
+        bool ok = khptr_reading(s, &rx, &ry);
+
+        khptr_send(s,
+            "%" PRIu64 " OK reading=%d,%d valid=%d hot=%d,%d hot_exact=%d "
+            "home=%s target=%d,%d aiming=%d gain=%u queue=%d reaims=%u "
+            "giveups=%u running=%d\n",
+            seq, rx, ry, ok, s->ptr_hot_x, s->ptr_hot_y, s->ptr_hot_exact,
+            s->ptr_home_state == PTR_HOME_DONE
+                ? (s->ptr_hot_exact ? "measured" : "UNKNOWN")
+                : (s->ptr_home_state == PTR_HOME_KICK ? "kick" : "running"),
+            s->ptr_tx, s->ptr_ty, s->ptr_have_target, s->ptr_gain_x100,
+            (int)(s->ptr_edge_tail - s->ptr_edge_head), s->ptr_reaims,
+            s->ptr_giveups, runstate_is_running());
+    } else {
+        khptr_ack(s, seq);             /* SYNC and anything else */
+    }
+}
+
+static int khptr_can_receive(void *opaque)
+{
+    KHPtrState *s = opaque;
+    return sizeof(s->ptr_rx) - s->ptr_rxlen - 1;
+}
+
+static void khptr_receive(void *opaque, const uint8_t *buf, int size)
+{
+    KHPtrState *s = opaque;
+    int i;
+
+    for (i = 0; i < size; i++) {
+        if (buf[i] == '\n' || s->ptr_rxlen >= (int)sizeof(s->ptr_rx) - 1) {
+            s->ptr_rx[s->ptr_rxlen] = '\0';
+            if (s->ptr_rxlen) {
+                khptr_line(s, s->ptr_rx);
+            }
+            s->ptr_rxlen = 0;
+        } else {
+            s->ptr_rx[s->ptr_rxlen++] = buf[i];
+        }
+    }
+}
+
+static void khptr_event(void *opaque, QEMUChrEvent ev)
+{
+    KHPtrState *s = opaque;
+
+    switch (ev) {
+    case CHR_EVENT_OPENED:
+        s->ptr_open = true;
+        s->ptr_rxlen = 0;
+        s->ptr_have_target = false;
+        s->ptr_have_last = false;
+        s->ptr_edge_head = s->ptr_edge_tail = 0;
+        s->ptr_btn_state = 0;
+        s->ptr_last_sig = 0;
+        s->ptr_hot_exact = false;
+        s->ptr_hot_x = s->ptr_hot_y = 0;
+        /* Force ONE clamp per session so the hotspot is named, never guessed. */
+        s->ptr_home_state = PTR_HOME_KICK;
+        s->ptr_home_win = 0;
+        s->ptr_home_kick = 0;
+        s->ptr_home_still = 0;
+        s->ptr_home_moved = false;
+        khptr_send(s, "HELLO artistptr/1 caps=movea,btn,sync,stat "
+                           "surf=%dx%d\n", khptr_w(s), khptr_h(s));
+        break;
+    case CHR_EVENT_CLOSED:
+        s->ptr_open = false;
+        s->ptr_have_target = false;
+        break;
+    default:
+        break;
+    }
+}
+
+/*
+ * RESTORE IS NOT A PAUSE, AND THE VIRTUAL CLOCK IS WHY.
+ *
+ * The window timer is a QEMU_CLOCK_VIRTUAL timer that re-arms itself, from
+ * inside its own callback, to `virtual_now + ptr_window_ms`. A `loadvm` REWINDS
+ * QEMU_CLOCK_VIRTUAL to the value stored in the snapshot -- which, on a station
+ * that was itself started `-loadvm golden -S`, is earlier than the live clock by
+ * the whole elapsed session. The already-pending expiry therefore lands that
+ * same elapsed session IN THE FUTURE of the restored clock, and
+ * khptr_window() simply never runs again.
+ *
+ * Nothing else heals it. MOVEA is acked from the receive path, so the daemon
+ * keeps getting OKs and its ack watchdog stays quiet on move-only traffic; the
+ * reconnect that watchdog eventually forces re-runs CHR_EVENT_OPENED, which
+ * resets engine STATE but does not re-arm this timer. What the visitor sees is
+ * a pointer frozen mid-target (STAT reports `aiming=1` with `giveups=0` -- it is
+ * not giving up, it never gets a window), button edges that pile up unapplied
+ * because applying them is this timer's job, and -- because a click is what
+ * moves keyboard focus -- a keyboard that "stopped working". One stalled timer,
+ * all three symptoms.
+ *
+ * Measured on a clone with the live device set: a 60 s session before the
+ * restore froze the pointer for 63 s; a real visitor's session freezes it for
+ * as long as they had been there.
+ *
+ * So re-arm whenever the machine (re-)enters `running`. That covers loadvm+cont
+ * -- the Restore button, via scripts/serve/reset-tile.sh -- and is a harmless
+ * re-arm on an ordinary idle-auto-pause resume.
+ */
+static void khptr_vm_state_change(void *opaque, bool running,
+                                       RunState state)
+{
+    KHPtrState *s = opaque;
+
+    if (!running || !s->ptr_timer) {
+        return;
+    }
+    /*
+     * Drop the reckoning that described the PRE-RESTORE guest. The cursor has
+     * teleported to wherever the checkpoint had it, and every count we had in
+     * flight died with the PS/2 queue the restore replaced, so retiring
+     * in-flight against the next reading would charge the engine for a jump it
+     * did not cause. ptr_edge_gap_until is a deadline denominated in the OLD
+     * clock and would block edges for the same interval, so it goes too.
+     *
+     * The measured hotspot deliberately SURVIVES: it is a property of the cursor
+     * GLYPH, not of its position, and a loadvm of this station's own checkpoint
+     * restores the same glyph. Re-homing here would clamp the pointer into the
+     * corner on every Restore, in front of the visitor, to re-learn a number we
+     * already hold.
+     */
+    s->ptr_have_last = false;
+    s->ptr_infl_x = s->ptr_infl_y = 0;
+    s->ptr_win = 0;
+    s->ptr_osc = 0;
+    s->ptr_wait = 0;
+    s->ptr_edge_gap_until = 0;
+    timer_mod(s->ptr_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + s->ptr_window_ms);
+}
+
+static void khptr_init(KHPtrState *s)
+{
+    if (!qemu_chr_fe_backend_connected(&s->ptrctl)) {
+        return;                     /* loop not armed; station runs dbus-rel */
+    }
+    qemu_chr_fe_set_handlers(&s->ptrctl, khptr_can_receive,
+                             khptr_receive, khptr_event,
+                             NULL, s, NULL, true);
+    /*
+     * QEMU_CLOCK_VIRTUAL is deliberate: the window measures GUEST time, and the
+     * loop must not advance while the guest is not running -- it would burn its
+     * try budget against a pointer that cannot move. The consequence is that a
+     * paused guest acks nothing, which matters on this station more than on any
+     * other: hpuxvue starts `-loadvm golden -S` AND idle-auto-pauses after 60 s,
+     * so a returning visitor is the COMMON path, not an edge case. MOVEA acks on
+     * ACCEPT rather than on convergence precisely so that a pause cannot stall
+     * the daemon's ack pipeline; only button edges wait for the guest, and the
+     * daemon resumes it on input well inside the ack deadline.
+     */
+    s->ptr_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, khptr_window, s);
+    timer_mod(s->ptr_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + s->ptr_window_ms);
+    qemu_add_vm_change_state_handler(khptr_vm_state_change, s);
+}
+
+static void khptr_realize(DeviceState *dev, Error **errp)
+{
+    KHPtrState *s = KH_PTR(dev);
+
+    if (!qemu_chr_fe_backend_connected(&s->ptrctl)) {
+        error_setg(errp, "kh-ptr needs chardev=");
+        return;
+    }
+    khptr_init(s);
+}
+
+static const Property khptr_props[] = {
+    DEFINE_PROP_CHR("chardev",         KHPtrState, ptrctl),
+    DEFINE_PROP_UINT32("head",         KHPtrState, head, 0),
+    DEFINE_PROP_UINT32("window-ms",    KHPtrState, ptr_window_ms, 16),
+    DEFINE_PROP_UINT32("deadband",     KHPtrState, ptr_deadband, 0),
+    DEFINE_PROP_UINT32("move-step",    KHPtrState, ptr_move_step, 120),
+    DEFINE_PROP_UINT32("tries",        KHPtrState, ptr_tries, 90),
+    DEFINE_PROP_UINT32("btn-gap-ms",   KHPtrState, ptr_btn_gap_ms, 24),
+    /* px per count x100; it only sizes the steps */
+    DEFINE_PROP_UINT32("gain-x100",    KHPtrState, ptr_gain_x100, 100),
+    DEFINE_PROP_BOOL("linear",         KHPtrState, ptr_linear, true),
+    DEFINE_PROP_UINT32("knee",         KHPtrState, ptr_knee, 0),
+    DEFINE_PROP_UINT32("knee-gain-x100", KHPtrState, ptr_knee_gain, 100),
+    /* windows without motion that mean the mouse has passed every count */
+    DEFINE_PROP_UINT32("still",        KHPtrState, ptr_still, 10),
+    DEFINE_PROP_BOOL("trace",          KHPtrState, ptr_trace, false),
+    DEFINE_PROP_BOOL("trace-pos",      KHPtrState, ptr_trace_pos, false),
+};
+
+static void khptr_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->realize = khptr_realize;
+    dc->desc = "closed-loop absolute pointer over the card's hardware cursor";
+    dc->user_creatable = true;
+    dc->hotpluggable = false;
+    device_class_set_props(dc, khptr_props);
+    set_bit(DEVICE_CATEGORY_INPUT, dc->categories);
+}
+
+static const TypeInfo khptr_info = {
+    .name = TYPE_KH_PTR,
+    .parent = TYPE_DEVICE,
+    .instance_size = sizeof(KHPtrState),
+    .class_init = khptr_class_init,
+};
+
+static void khptr_register(void)
+{
+    type_register_static(&khptr_info);
+}
+type_init(khptr_register)

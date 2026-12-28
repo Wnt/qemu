@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Natalia Portillo <claunia@claunia.com>
 hw_display_modules = {}
 
+system_ss.add(files('kh-ptr.c'))
 system_ss.add(when: 'CONFIG_DDC', if_true: files('i2c-ddc.c'))
 system_ss.add(when: 'CONFIG_EDID', if_true: files('edid-generate.c', 'edid-region.c'))
 
