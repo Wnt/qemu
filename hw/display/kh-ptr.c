@@ -544,6 +544,19 @@ static bool khptr_track_glyph(KHPtrState *s, int x, int y, bool rest)
                  */
                 s->ptr_rehomes++;
                 s->ptr_last_sig = 0;
+                if (!s->ptr_have_target) {
+                    /* It had arrived: go back there, do not stay in the corner */
+                    s->ptr_tx = MAX(0, MIN(khptr_w(s) - 1, s->ptr_dx));
+                    s->ptr_ty = MAX(0, MIN(khptr_h(s) - 1, s->ptr_dy));
+                    s->ptr_have_target = true;
+                    s->ptr_osc = 0;
+                    s->ptr_wait = 0;
+                }
+                if (s->ptr_trace) {
+                    qemu_log("kh-ptr: image %08x at %d,%d is not at %d,%d: "
+                             "home, then %d,%d\n", sig, x, y, s->ptr_dx,
+                             s->ptr_dy, s->ptr_tx, s->ptr_ty);
+                }
                 khptr_home_start(s);
             }
             return false;
