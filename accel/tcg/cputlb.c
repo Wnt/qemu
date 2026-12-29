@@ -855,11 +855,12 @@ static bool tlb_flush_range_locked(CPUState *cpu, int midx,
     }
 
     /*
-     * Check if we need to flush due to large pages.
-     * Because large_page_mask contains all 1's from the msb,
-     * we only need to test the end of the range.
+     * Check if we need to flush due to large pages.  Test both ends of
+     * the range: a large page that holds neither lies all inside it, and
+     * its entries are found below like any other.
      */
-    if (((addr + len - 1) & d->large_page_mask) == d->large_page_addr) {
+    if ((addr & d->large_page_mask) == d->large_page_addr ||
+        ((addr + len - 1) & d->large_page_mask) == d->large_page_addr) {
         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
         return true;
     }
