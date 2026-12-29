@@ -30,6 +30,8 @@ The museum commits do these things:
 - **HP Color LaserJet MFP M477** (`-M hp-neptune`): the printer's own SoC, with
   panel, scanner, fax modem and print pipeline. It needs a firmware that this
   tree does not have.
+- **KVM for old systems**: `-accel kvm,lenient-msrs=on`. An MSR that KVM does
+  not know reads as 0 instead of faulting in the guest, for this machine alone.
 - **Hooks in TCG** for a board that models its bus and caches cycle by cycle.
   They do nothing unless a machine asks for them.
 

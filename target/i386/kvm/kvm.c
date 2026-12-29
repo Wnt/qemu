@@ -3361,10 +3361,13 @@ static int kvm_vm_enable_notify_vmexit(KVMState *s)
 
 static int kvm_vm_enable_userspace_msr(KVMState *s)
 {
+    uint64_t reasons = KVM_MSR_EXIT_REASON_FILTER;
     int ret;
 
-    ret = kvm_vm_enable_cap(s, KVM_CAP_X86_USER_SPACE_MSR, 0,
-                            KVM_MSR_EXIT_REASON_FILTER);
+    if (s->lenient_msrs) {
+        reasons |= KVM_MSR_EXIT_REASON_UNKNOWN | KVM_MSR_EXIT_REASON_INVAL;
+    }
+    ret = kvm_vm_enable_cap(s, KVM_CAP_X86_USER_SPACE_MSR, 0, reasons);
     if (ret < 0) {
         error_report("Could not enable user space MSRs: %s",
                      strerror(-ret));
@@ -6410,6 +6413,33 @@ static int kvm_filter_msr(KVMState *s, uint32_t msr, QEMURDMSRHandler *rdmsr,
     return ret;
 }
 
+/*
+ * lenient-msrs=on: an MSR that KVM does not know, or a value it refuses, does
+ * not fault in the guest. Reads give 0 and writes are dropped, as in TCG. Old
+ * systems touch the test registers of the CPU of their day without a handler
+ * for #GP. The kvm module's ignore_msrs does the same for the whole host.
+ */
+static int kvm_handle_lenient_msr(struct kvm_run *run, bool write)
+{
+    static uint32_t told[16];
+    static unsigned int n_told;
+    unsigned int i;
+
+    for (i = 0; i < n_told && told[i] != run->msr.index; i++) {
+        /* look for it */
+    }
+    if (i == n_told && n_told < ARRAY_SIZE(told)) {
+        told[n_told++] = run->msr.index;
+        warn_report("kvm: lenient-msrs: %s MSR 0x%x", write ? "write to" :
+                    "read of", run->msr.index);
+    }
+    if (!write) {
+        run->msr.data = 0;
+    }
+    run->msr.error = 0;
+    return 0;
+}
+
 static int kvm_handle_rdmsr(X86CPU *cpu, struct kvm_run *run)
 {
     int i;
@@ -6632,11 +6662,21 @@ int kvm_arch_handle_exit(CPUState *cs, struct kvm_run *run)
         }
         break;
     case KVM_EXIT_X86_RDMSR:
+        if (cs->kvm_state->lenient_msrs &&
+            run->msr.reason != KVM_MSR_EXIT_REASON_FILTER) {
+            ret = kvm_handle_lenient_msr(run, false);
+            break;
+        }
         /* We only enable MSR filtering, any other exit is bogus */
         assert(run->msr.reason == KVM_MSR_EXIT_REASON_FILTER);
         ret = kvm_handle_rdmsr(cpu, run);
         break;
     case KVM_EXIT_X86_WRMSR:
+        if (cs->kvm_state->lenient_msrs &&
+            run->msr.reason != KVM_MSR_EXIT_REASON_FILTER) {
+            ret = kvm_handle_lenient_msr(run, true);
+            break;
+        }
         /* We only enable MSR filtering, any other exit is bogus */
         assert(run->msr.reason == KVM_MSR_EXIT_REASON_FILTER);
         ret = kvm_handle_wrmsr(cpu, run);
@@ -7121,8 +7161,25 @@ static void kvm_arch_set_honor_guest_pat(Object *obj, int value, Error **errp)
     s->honor_guest_pat = value;
 }
 
+static bool kvm_arch_get_lenient_msrs(Object *obj, Error **errp)
+{
+    return KVM_STATE(obj)->lenient_msrs;
+}
+
+static void kvm_arch_set_lenient_msrs(Object *obj, bool value, Error **errp)
+{
+    KVM_STATE(obj)->lenient_msrs = value;
+}
+
 void kvm_arch_accel_class_init(ObjectClass *oc)
 {
+    object_class_property_add_bool(oc, "lenient-msrs",
+                                   kvm_arch_get_lenient_msrs,
+                                   kvm_arch_set_lenient_msrs);
+    object_class_property_set_description(oc, "lenient-msrs",
+                                          "Unknown MSRs read as 0 instead of "
+                                          "faulting in the guest");
+
     object_class_property_add_enum(oc, "notify-vmexit", "NotifyVMexitOption",
                                    &NotifyVmexitOption_type_info,
                                    kvm_arch_get_notify_vmexit,

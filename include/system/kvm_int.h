@@ -161,6 +161,7 @@ struct KVMState
     struct KVMDirtyRingReaper reaper;
     struct KVMMsrEnergy msr_energy;
     NotifyVmexitOption notify_vmexit;
+    bool lenient_msrs;
     uint32_t notify_window;
     uint32_t xen_version;
     uint32_t xen_caps;
