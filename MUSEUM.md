@@ -43,9 +43,11 @@ The museum commits do these things:
 - **Port I/O of old drivers under KVM costs less**: a string instruction finds
   its port once, and the Cirrus card maps its bank window only when the guest
   has stopped moving it.
-- **ET4000 under KVM**: the bank window is host memory of its own, a second
-  mapping of the video memory, and a bank switch moves that mapping instead of
-  a KVM memory slot. X draws 4 to 44 times faster.
+- **ET4000 and standard VGA under KVM**: the bank window is host memory of its
+  own, a second mapping of the video memory, and a bank switch moves that
+  mapping instead of a KVM memory slot. X draws 4 to 44 times faster on the
+  ET4000, and PC/GEOS redraws a window in 0.3 s instead of 3 s.
+- **sb16,reset-irq=off**: no interrupt pulse at a DSP reset, for Rhapsody.
 - **AC97** lets go of its interrupt line when only bits with their interrupt
   disabled are left. BeOS R5 hung in its first sound without this.
 - **Hooks in TCG** for a board that models its bus and caches cycle by cycle.
