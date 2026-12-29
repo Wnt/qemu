@@ -1083,6 +1083,21 @@ static void save_state(DisasContext *dc)
     save_npc(dc);
 }
 
+/*
+ * Before a helper that may take a window trap. These are frequent, and with
+ * PC and NPC in place the trap needs no unwinding of the translated code.
+ * A pending conditional branch stays pending.
+ */
+static void save_state_window(DisasContext *dc)
+{
+    if (dc->npc == JUMP_PC) {
+        tcg_gen_movi_tl(cpu_pc, dc->pc);
+        gen_generic_branch(dc);
+    } else {
+        save_state(dc);
+    }
+}
+
 static void gen_exception(DisasContext *dc, int which)
 {
     finishing_insn(dc);
@@ -4570,6 +4585,7 @@ TRANS(RETT, 32, do_add_special, a, do_rett)
 static bool do_return(DisasContext *dc, int rd, TCGv src)
 {
     gen_check_align(dc, src, 3);
+    save_state_window(dc);
     gen_helper_restore(tcg_env);
 
     gen_mov_pc_npc(dc);
@@ -4584,6 +4600,7 @@ TRANS(RETURN, 64, do_add_special, a, do_return)
 
 static bool do_save(DisasContext *dc, int rd, TCGv src)
 {
+    save_state_window(dc);
     gen_helper_save(tcg_env);
     gen_store_gpr(dc, rd, src);
     return advance_pc(dc);
@@ -4593,6 +4610,7 @@ TRANS(SAVE, ALL, do_add_special, a, do_save)
 
 static bool do_restore(DisasContext *dc, int rd, TCGv src)
 {
+    save_state_window(dc);
     gen_helper_restore(tcg_env);
     gen_store_gpr(dc, rd, src);
     return advance_pc(dc);

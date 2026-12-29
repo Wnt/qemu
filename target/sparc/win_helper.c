@@ -146,7 +146,7 @@ void HELPER(save)(CPUSPARCState *env)
 
     cwp = cpu_cwp_dec(env, env->cwp - 1);
     if (env->wim & (1 << cwp)) {
-        cpu_raise_exception_ra(env, TT_WIN_OVF, GETPC());
+        cpu_raise_exception_ra(env, TT_WIN_OVF, 0);
     }
     cpu_set_cwp(env, cwp);
 }
@@ -157,7 +157,7 @@ void HELPER(restore)(CPUSPARCState *env)
 
     cwp = cpu_cwp_inc(env, env->cwp + 1);
     if (env->wim & (1 << cwp)) {
-        cpu_raise_exception_ra(env, TT_WIN_UNF, GETPC());
+        cpu_raise_exception_ra(env, TT_WIN_UNF, 0);
     }
     cpu_set_cwp(env, cwp);
 }
@@ -196,11 +196,11 @@ void HELPER(save)(CPUSPARCState *env)
         int tt = TT_SPILL | (env->otherwin != 0
                              ? (TT_WOTHER | ((env->wstate & 0x38) >> 1))
                              : ((env->wstate & 0x7) << 2));
-        cpu_raise_exception_ra(env, tt, GETPC());
+        cpu_raise_exception_ra(env, tt, 0);
     } else {
         if (env->cleanwin - env->canrestore == 0) {
             /* XXX Clean windows without trap */
-            cpu_raise_exception_ra(env, TT_CLRWIN, GETPC());
+            cpu_raise_exception_ra(env, TT_CLRWIN, 0);
         } else {
             env->cansave--;
             env->canrestore++;
@@ -218,7 +218,7 @@ void HELPER(restore)(CPUSPARCState *env)
         int tt = TT_FILL | (env->otherwin != 0
                             ? (TT_WOTHER | ((env->wstate & 0x38) >> 1))
                             : ((env->wstate & 0x7) << 2));
-        cpu_raise_exception_ra(env, tt, GETPC());
+        cpu_raise_exception_ra(env, tt, 0);
     } else {
         env->cansave++;
         env->canrestore--;
