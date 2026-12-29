@@ -202,7 +202,8 @@ static void tcg_synchronize_pre_loadvm(CPUState *cpu)
     /*
      * loadvm will update the content of RAM, bypassing the usual
      * mechanisms that ensure we flush TBs for writes to memory
-     * we've translated code from, so we must flush all TBs.
+     * we've translated code from, so we must flush all TBs, or with
+     * keep-tbs=on those of the pages that changed (tb_loadvm_end).
      *
      * Do it here and not from a vm_change_state handler: vm_stop() does not
      * notify when the VM is already stopped, so a loadvm into a paused guest
@@ -212,7 +213,14 @@ static void tcg_synchronize_pre_loadvm(CPUState *cpu)
      * once is enough.
      */
     if (cpu == first_cpu) {
-        tb_flush__exclusive_or_serial();
+        tb_loadvm_begin();
+    }
+}
+
+static void tcg_synchronize_post_init(CPUState *cpu)
+{
+    if (cpu == first_cpu) {
+        tb_loadvm_end();
     }
 }
 
@@ -238,6 +246,7 @@ static void tcg_accel_ops_init(AccelClass *ac)
     }
 
     ops->synchronize_pre_loadvm = tcg_synchronize_pre_loadvm;
+    ops->synchronize_post_init = tcg_synchronize_post_init;
     ops->cpu_reset_hold = tcg_cpu_reset_hold;
     ops->insert_gdbstub_breakpoint = tcg_insert_gdbstub_breakpoint;
     ops->remove_gdbstub_breakpoint = tcg_remove_gdbstub_breakpoint;

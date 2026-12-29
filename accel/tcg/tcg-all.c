@@ -40,6 +40,7 @@
 #ifndef CONFIG_USER_ONLY
 #include "hw/core/boards.h"
 #include "system/runstate.h"
+#include "exec/tb-flush.h"
 #endif
 #include "accel/accel-ops.h"
 #include "accel/accel-cpu-ops.h"
@@ -237,6 +238,18 @@ static void tcg_set_one_insn_per_tb(Object *obj, bool value, Error **errp)
     qatomic_set(&one_insn_per_tb, value);
 }
 
+#ifndef CONFIG_USER_ONLY
+static bool tcg_get_keep_tbs(Object *obj, Error **errp)
+{
+    return tb_keep_on_loadvm;
+}
+
+static void tcg_set_keep_tbs(Object *obj, bool value, Error **errp)
+{
+    tb_keep_on_loadvm = value;
+}
+#endif
+
 static void tcg_accel_class_init(ObjectClass *oc, const void *data)
 {
     AccelClass *ac = ACCEL_CLASS(oc);
@@ -267,6 +280,13 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
                                    tcg_set_one_insn_per_tb);
     object_class_property_set_description(oc, "one-insn-per-tb",
         "Only put one guest insn in each translation block");
+
+#ifndef CONFIG_USER_ONLY
+    object_class_property_add_bool(oc, "keep-tbs",
+                                   tcg_get_keep_tbs, tcg_set_keep_tbs);
+    object_class_property_set_description(oc, "keep-tbs",
+        "Keep the translations of unchanged pages over loadvm");
+#endif
 }
 
 static const TypeInfo tcg_accel_type = {

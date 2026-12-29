@@ -25,6 +25,16 @@
  */
 void tb_flush__exclusive_or_serial(void);
 
+/*
+ * tb_loadvm_begin(), tb_loadvm_end() - around the loading of a snapshot
+ *
+ * All vCPUs are stopped. Without tb_keep_on_loadvm the first flushes all TBs;
+ * with it, the second drops the TBs of the pages that the load has changed.
+ */
+extern bool tb_keep_on_loadvm;
+void tb_loadvm_begin(void);
+void tb_loadvm_end(void);
+
 /**
  * queue_tb_flush() - add flush to the cpu work queue
  * @cs: CPUState

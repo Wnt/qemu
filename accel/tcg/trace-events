@@ -28,3 +28,4 @@ store_atom16_fallback(uint32_t memop, uintptr_t ra) "mop:0x%"PRIx32", ra:0x%"PRI
 
 # tb-maint.c
 tb_flush(void) ""
+tb_loadvm(size_t kept, size_t dropped) "pages with code kept %zu dropped %zu"

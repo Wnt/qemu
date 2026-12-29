@@ -245,6 +245,7 @@ DEF("accel", HAS_ARG, QEMU_OPTION_accel,
     "                igd-passthru=on|off (enable Xen integrated Intel graphics passthrough, default=off)\n"
     "                kernel-irqchip=on|off|split controls accelerated irqchip support (default=on)\n"
     "                kvm-shadow-mem=size of KVM shadow MMU in bytes\n"
+    "                keep-tbs=on|off (TCG: keep the translations of unchanged pages over loadvm, default=off)\n"
     "                one-insn-per-tb=on|off (one guest instruction per TCG translation block)\n"
     "                split-wx=on|off (enable TCG split w^x mapping)\n"
     "                tb-size=n (TCG translation block cache size)\n"
@@ -272,6 +273,12 @@ SRST
         reduces the kernel attack surface, at a performance cost for
         non-MSI interrupts. Disabling the in-kernel irqchip completely
         is not recommended except for debugging purposes.
+
+    ``keep-tbs=on|off``
+        With the TCG accelerator, a loadvm drops only the translation blocks
+        of pages whose contents it changed. The guest is as quick after it as
+        before. Off by default: a target whose translations depend on state
+        outside the lookup key must not use it.
 
     ``kvm-shadow-mem=size``
         Defines the size of the KVM shadow MMU.

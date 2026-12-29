@@ -40,6 +40,7 @@
 #else
 #include "system-page-protection.h"
 #include "system/runstate.h"
+#include "system/memory.h"
 #endif
 #include "trace.h"
 
@@ -790,6 +791,101 @@ void tb_flush__exclusive_or_serial(void)
     qatomic_inc(&tb_ctx.tb_flush_count);
     qemu_plugin_flush_cb();
 }
+
+#ifndef CONFIG_USER_ONLY
+/*
+ * loadvm writes RAM behind the back of the TB maintenance. Flushing every TB
+ * is safe, but a museum machine is reset to the same snapshot again and
+ * again, and each time the guest crawls until its code is translated anew.
+ * Most pages with code hold the same bytes afterwards: keep a copy of them
+ * over the load, and drop the TBs only of those that differ.
+ *
+ * This relies on a TB depending on nothing but the guest's code and what is
+ * in its lookup key. Targets that queue a TB flush when some other state
+ * changes must not use it.
+ */
+bool tb_keep_on_loadvm;
+static GHashTable *loadvm_code_pages; /* page index -> copy of the page */
+
+static void tb_loadvm_copy(int level, void **lp, tb_page_addr_t index)
+{
+    if (*lp == NULL) {
+        return;
+    }
+    if (level == 0) {
+        PageDesc *pd = *lp;
+
+        for (int i = 0; i < V_L2_SIZE; i++) {
+            if (pd[i].first_tb) {
+                tb_page_addr_t page = index + i;
+                void *host = qemu_map_ram_ptr(NULL, page << TARGET_PAGE_BITS);
+
+                g_hash_table_insert(loadvm_code_pages,
+                                    GSIZE_TO_POINTER((gsize)page),
+                                    g_memdup2(host, TARGET_PAGE_SIZE));
+            }
+        }
+    } else {
+        void **pp = *lp;
+
+        for (int i = 0; i < V_L2_SIZE; i++) {
+            tb_loadvm_copy(level - 1, pp + i,
+                           index + ((tb_page_addr_t)i << (level * V_L2_BITS)));
+        }
+    }
+}
+
+void tb_loadvm_begin(void)
+{
+    /* A load that failed half-way never came to tb_loadvm_end(). */
+    if (!tb_keep_on_loadvm || loadvm_code_pages) {
+        g_clear_pointer(&loadvm_code_pages, g_hash_table_destroy);
+        tb_flush__exclusive_or_serial();
+        return;
+    }
+
+    loadvm_code_pages = g_hash_table_new_full(NULL, NULL, NULL, g_free);
+    RCU_READ_LOCK_GUARD();
+    for (int i = 0; i < v_l1_size; i++) {
+        tb_loadvm_copy(v_l2_levels, l1_map + i,
+                       (tb_page_addr_t)i << v_l1_shift);
+    }
+}
+
+void tb_loadvm_end(void)
+{
+    GHashTableIter it;
+    gpointer key, copy;
+    CPUState *cpu;
+    size_t kept = 0, dropped = 0;
+
+    if (!loadvm_code_pages) {
+        return;
+    }
+
+    CPU_FOREACH(cpu) {
+        tcg_flush_jmp_cache(cpu);
+    }
+
+    RCU_READ_LOCK_GUARD();
+    g_hash_table_iter_init(&it, loadvm_code_pages);
+    while (g_hash_table_iter_next(&it, &key, &copy)) {
+        tb_page_addr_t addr = (tb_page_addr_t)GPOINTER_TO_SIZE(key)
+                              << TARGET_PAGE_BITS;
+
+        if (memcmp(copy, qemu_map_ram_ptr(NULL, addr), TARGET_PAGE_SIZE)) {
+            tb_invalidate_phys_range(NULL, addr, addr + TARGET_PAGE_SIZE - 1);
+            dropped++;
+        } else {
+            /* The load may have marked the page as written. */
+            tlb_protect_code(addr);
+            kept++;
+        }
+    }
+    g_clear_pointer(&loadvm_code_pages, g_hash_table_destroy);
+    trace_tb_loadvm(kept, dropped);
+}
+#endif /* !CONFIG_USER_ONLY */
 
 static void do_tb_flush(CPUState *cpu, run_on_cpu_data tb_flush_count)
 {
