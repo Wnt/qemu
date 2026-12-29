@@ -22,8 +22,9 @@ The museum commits do these things:
   build of QEMU writes into a snapshot are read and dropped.
 - **Speed for PowerPC**: single precision on the host's FPU, and translated
   code that is kept when the guest changes address space.
-- **Devices**: a Matrox MGA G200 for AIX 4.3 (`-vga mga`), and the Screamer
-  sound chip on `mac99`.
+- **Devices**: a Matrox MGA G200 for AIX 4.3 (`-vga mga`), the Screamer
+  sound chip on `mac99`, and `usb-modem`, a CDC ACM modem whose line is a
+  character device. It can be migrated.
 - **HP Color LaserJet MFP M477** (`-M hp-neptune`): the printer's own SoC, with
   panel, scanner, fax modem and print pipeline. It needs a firmware that this
   tree does not have.
