@@ -128,11 +128,135 @@ static uint64_t ultrasparc_tag_target(uint64_t tag_access_register)
     return ((tag_access_register & 0x1fff) << 48) | (tag_access_register >> 22);
 }
 
+/*
+ * UltraSPARC I and II have 64 instruction and 64 data TLB entries.  The
+ * softmmu TLB has room for many more, and to the guest it may just as well be
+ * a larger TLB: which entry a "data in" write replaces is up to the CPU, so
+ * the guest demaps a page or a context when it changes a translation, whether
+ * it still finds it in the TLB or not.  So the translation of an entry that is
+ * replaced for want of room stays in the softmmu TLB, and a demap drops it
+ * there.  This saves the guest most of its TLB miss traps.
+ *
+ * The translations of the last primary contexts are kept as well.  Solaris
+ * changes to context 0 and back on every entry to the kernel.  They live in
+ * the banks of tlb_bank_swap(), each with its own jump cache.
+ *
+ * With a hypervisor (UltraSPARC T1 and T2) none of this is used.
+ */
+#define SPARC64_ALL_MMUIDX MAKE_64BIT_MASK(0, NB_MMU_MODES)
+
+static MMUIdxMap sparc64_ctx_idxmap(CPUSPARCState *env, unsigned int ctx)
+{
+    MMUIdxMap map = 0;
+
+    if (ctx == 0) {
+        map |= 1 << MMU_NUCLEUS_IDX;
+    }
+    if (ctx == (env->dmmu.mmu_primary_context & 0x1fff)) {
+        map |= (1 << MMU_USER_IDX) | (1 << MMU_KERNEL_IDX);
+    }
+    if (ctx == (env->dmmu.mmu_secondary_context & 0x1fff)) {
+        map |= (1 << MMU_USER_SECONDARY_IDX) |
+               (1 << MMU_KERNEL_SECONDARY_IDX);
+    }
+    for (int b = 0; b < TLB_NB_BANKS; b++) {
+        if (env->ctx_bank.used[b] && env->ctx_bank.ctx[b] == ctx) {
+            map |= 3 << TLB_BANK_IDX(b);
+        }
+    }
+    return map;
+}
+
+static void sparc64_flush_range(CPUSPARCState *env, bool code, target_ulong va,
+                                target_ulong size, MMUIdxMap map)
+{
+    CPUState *cs = env_cpu(env);
+
+    va &= -size;
+    if (code) {
+        tlb_flush_range_by_mmuidx(cs, va, size, map, TARGET_LONG_BITS);
+    } else {
+        /* Instructions are never fetched through the data TLB. */
+        tlb_flush_range_by_mmuidx_no_jmp_cache(cs, va, size, map,
+                                               TARGET_LONG_BITS);
+    }
+}
+
+/*
+ * The guest looks into the TLB. Sun's OpenBoot does so to find the entry of a
+ * translation it changes, and writes only that entry: when it finds none there
+ * must be none.
+ */
+static void sparc64_drop_kept(CPUSPARCState *env)
+{
+    if (env->ctx_bank.kept) {
+        env->ctx_bank.kept = env->ctx_bank.big = false;
+        tlb_flush(env_cpu(env));
+    }
+}
+
+static void sparc64_set_primary_context(CPUSPARCState *env, uint64_t val)
+{
+    CPUState *cs = env_cpu(env);
+    unsigned int old = env->dmmu.mmu_primary_context & 0x1fff;
+    unsigned int new = val & 0x1fff;
+    int b, pick = 0;
+
+    env->dmmu.mmu_primary_context = val;
+    if (cpu_has_hypervisor(env)) {
+        tlb_flush(cs);
+        return;
+    }
+    if (new == old) {
+        return;
+    }
+    for (b = 0; b < TLB_NB_BANKS; b++) {
+        if (env->ctx_bank.used[b] && env->ctx_bank.ctx[b] == new) {
+            pick = b;
+            break;
+        }
+        if (env->ctx_bank.used[b] < env->ctx_bank.used[pick]) {
+            pick = b;
+        }
+    }
+    tlb_bank_swap(cs, pick);
+    if (b == TLB_NB_BANKS) {
+        /* The oldest one makes room. */
+        tlb_bank_flush_active(cs);
+    }
+    env->ctx_bank.ctx[pick] = old;
+    if (unlikely(++env->ctx_bank.clock == 0)) {
+        memset(env->ctx_bank.used, 0, sizeof(env->ctx_bank.used));
+        env->ctx_bank.clock = 1;
+        tlb_flush(cs);
+    }
+    env->ctx_bank.used[pick] = env->ctx_bank.clock;
+}
+
+static void sparc64_set_secondary_context(CPUSPARCState *env, uint64_t val)
+{
+    uint64_t old = env->dmmu.mmu_secondary_context;
+
+    env->dmmu.mmu_secondary_context = val;
+    if (cpu_has_hypervisor(env)) {
+        tlb_flush(env_cpu(env));
+    } else if ((old ^ val) & 0x1fff) {
+        /* No instruction is fetched from the secondary context. */
+        tlb_flush_by_mmuidx_no_jmp_cache(env_cpu(env),
+                                         (1 << MMU_USER_SECONDARY_IDX) |
+                                         (1 << MMU_KERNEL_SECONDARY_IDX));
+    }
+}
+
+/*
+ * @evict: the CPU itself chose the entry, to make room for another one.
+ */
 static void replace_tlb_entry(SparcTLBEntry *tlb,
                               uint64_t tlb_tag, uint64_t tlb_tte,
-                              CPUSPARCState *env)
+                              CPUSPARCState *env, bool evict)
 {
-    target_ulong mask, size, va;
+    target_ulong size;
+    unsigned int pgsz;
 
     /*
      * Flush the page range if the translation is valid. One range flush,
@@ -141,18 +265,38 @@ static void replace_tlb_entry(SparcTLBEntry *tlb,
      * third of the CPU's time while Solaris 10 booted.
      */
     if (TTE_IS_VALID(tlb->tte)) {
-        size = 8192ULL << 3 * TTE_PGSIZE(tlb->tte);
-        mask = 1ULL + ~size;
+        pgsz = TTE_PGSIZE(tlb->tte);
+        size = 8192ULL << 3 * pgsz;
 
-        va = tlb->tag & mask;
-
-        tlb_flush_range_by_mmuidx(env_cpu(env), va, size,
-                                  MAKE_64BIT_MASK(0, MMU_PHYS_IDX + 1),
-                                  TARGET_LONG_BITS);
+        if (cpu_has_hypervisor(env)) {
+            tlb_flush_range_by_mmuidx(env_cpu(env), tlb->tag & -size, size,
+                                      MAKE_64BIT_MASK(0, MMU_PHYS_IDX + 1),
+                                      TARGET_LONG_BITS);
+        } else if (evict && pgsz <= 1 && !TTE_IS_LOCKED(tlb->tte)) {
+            env->ctx_bank.kept = true;
+            env->ctx_bank.big |= pgsz == 1;
+        } else {
+            sparc64_flush_range(env, tlb >= env->itlb && tlb < env->itlb + 64,
+                                tlb->tag, size,
+                                TTE_IS_GLOBAL(tlb->tte) ? SPARC64_ALL_MMUIDX :
+                                sparc64_ctx_idxmap(env, tlb->tag & 0x1fff));
+        }
     }
 
     tlb->tag = tlb_tag;
     tlb->tte = tlb_tte;
+}
+
+/* A "data access" write: the guest names the entry. */
+static void write_tlb_entry(SparcTLBEntry *tlb,
+                            uint64_t tlb_tag, uint64_t tlb_tte,
+                            CPUSPARCState *env)
+{
+    replace_tlb_entry(tlb, tlb_tag, tlb_tte, env, false);
+    if (!TTE_IS_VALID(tlb_tte) && !cpu_has_hypervisor(env)) {
+        /* It empties the TLB entry by entry: drop what it cannot see, too. */
+        sparc64_drop_kept(env);
+    }
 }
 
 static void demap_tlb(SparcTLBEntry *tlb, target_ulong demap_addr,
@@ -178,6 +322,19 @@ static void demap_tlb(SparcTLBEntry *tlb, target_ulong demap_addr,
     case 3: /* reserved */
     default:
         return;
+    }
+
+    if (!cpu_has_hypervisor(env1)) {
+        /* The translations that are no longer in the TLB */
+        if (is_demap_context) {
+            tlb_flush_by_mmuidx(env_cpu(env1),
+                                sparc64_ctx_idxmap(env1, context & 0x1fff));
+        } else {
+            /* All contexts, as the translation may be a global one. */
+            sparc64_flush_range(env1, tlb == env1->itlb, demap_addr,
+                                env1->ctx_bank.big ? 65536 : 8192,
+                                SPARC64_ALL_MMUIDX);
+        }
     }
 
     for (i = 0; i < 64; i++) {
@@ -206,7 +363,7 @@ static void demap_tlb(SparcTLBEntry *tlb, target_ulong demap_addr,
                 }
             }
 
-            replace_tlb_entry(&tlb[i], 0, 0, env1);
+            replace_tlb_entry(&tlb[i], 0, 0, env1, false);
 #ifdef DEBUG_MMU
             DPRINTF_MMU("%s demap invalidated entry [%02u]\n", strmmu, i);
             dump_mmu(env1);
@@ -256,7 +413,7 @@ static void replace_tlb_1bit_lru(SparcTLBEntry *tlb,
                 if (ranges_overlap(new_vaddr, new_size, vaddr, size)) {
                     DPRINTF_MMU("auto demap entry [%d] %lx->%lx\n", i, vaddr,
                                 new_vaddr);
-                    replace_tlb_entry(&tlb[i], tlb_tag, tlb_tte, env1);
+                    replace_tlb_entry(&tlb[i], tlb_tag, tlb_tte, env1, false);
                     return;
                 }
             }
@@ -266,7 +423,7 @@ static void replace_tlb_1bit_lru(SparcTLBEntry *tlb,
     /* Try replacing invalid entry */
     for (i = 0; i < 64; i++) {
         if (!TTE_IS_VALID(tlb[i].tte)) {
-            replace_tlb_entry(&tlb[i], tlb_tag, tlb_tte, env1);
+            replace_tlb_entry(&tlb[i], tlb_tag, tlb_tte, env1, true);
 #ifdef DEBUG_MMU
             DPRINTF_MMU("%s lru replaced invalid entry [%i]\n", strmmu, i);
             dump_mmu(env1);
@@ -284,7 +441,7 @@ static void replace_tlb_1bit_lru(SparcTLBEntry *tlb,
         for (i = 0; i < 64; i++) {
             if (!TTE_IS_LOCKED(tlb[i].tte) && !TTE_IS_USED(tlb[i].tte)) {
 
-                replace_tlb_entry(&tlb[i], tlb_tag, tlb_tte, env1);
+                replace_tlb_entry(&tlb[i], tlb_tag, tlb_tte, env1, true);
 #ifdef DEBUG_MMU
                 DPRINTF_MMU("%s lru replaced unlocked %s entry [%i]\n",
                             strmmu, (replace_used ? "used" : "unused"), i);
@@ -306,7 +463,7 @@ static void replace_tlb_1bit_lru(SparcTLBEntry *tlb,
                 "replacing the last one\n", strmmu);
 #endif
     /* corner case: the last entry is replaced anyway */
-    replace_tlb_entry(&tlb[63], tlb_tag, tlb_tte, env1);
+    replace_tlb_entry(&tlb[63], tlb_tag, tlb_tte, env1, false);
 }
 
 #endif
@@ -1793,6 +1950,7 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
         {
             int reg = (addr >> 3) & 0x3f;
 
+            sparc64_drop_kept(env);
             ret = env->itlb[reg].tte;
             break;
         }
@@ -1800,6 +1958,7 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
         {
             int reg = (addr >> 3) & 0x3f;
 
+            sparc64_drop_kept(env);
             ret = env->itlb[reg].tag;
             break;
         }
@@ -1859,6 +2018,7 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
         {
             int reg = (addr >> 3) & 0x3f;
 
+            sparc64_drop_kept(env);
             ret = env->dtlb[reg].tte;
             break;
         }
@@ -1866,6 +2026,7 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
         {
             int reg = (addr >> 3) & 0x3f;
 
+            sparc64_drop_kept(env);
             ret = env->dtlb[reg].tag;
             break;
         }
@@ -2165,8 +2326,8 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, target_ulong val,
 
             /* ignore real translation entries */
             if (!(addr & TLB_UST1_IS_REAL_BIT)) {
-                replace_tlb_entry(&env->itlb[i], env->immu.tag_access,
-                                  sun4v_tte_to_sun4u(env, addr, val), env);
+                write_tlb_entry(&env->itlb[i], env->immu.tag_access,
+                                sun4v_tte_to_sun4u(env, addr, val), env);
             }
 #ifdef DEBUG_MMU
             DPRINTF_MMU("immu data access replaced entry [%i]\n", i);
@@ -2195,16 +2356,10 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, target_ulong val,
                 env->dmmu.sfsr = val;
                 break;
             case 1: /* Primary context */
-                env->dmmu.mmu_primary_context = val;
-                /* can be optimized to only flush MMU_USER_IDX
-                   and MMU_KERNEL_IDX entries */
-                tlb_flush(cs);
+                sparc64_set_primary_context(env, val);
                 break;
             case 2: /* Secondary context */
-                env->dmmu.mmu_secondary_context = val;
-                /* can be optimized to only flush MMU_USER_SECONDARY_IDX
-                   and MMU_KERNEL_SECONDARY_IDX entries */
-                tlb_flush(cs);
+                sparc64_set_secondary_context(env, val);
                 break;
             case 5: /* TSB access */
                 DPRINTF_MMU("dmmu TSB write: 0x%016" PRIx64 " -> 0x%016"
@@ -2247,8 +2402,8 @@ void HELPER(st_asi)(CPUSPARCState *env, target_ulong addr, target_ulong val,
 
             /* ignore real translation entries */
             if (!(addr & TLB_UST1_IS_REAL_BIT)) {
-                replace_tlb_entry(&env->dtlb[i], env->dmmu.tag_access,
-                                  sun4v_tte_to_sun4u(env, addr, val), env);
+                write_tlb_entry(&env->dtlb[i], env->dmmu.tag_access,
+                                sun4v_tte_to_sun4u(env, addr, val), env);
             }
 #ifdef DEBUG_MMU
             DPRINTF_MMU("dmmu data access replaced entry [%i]\n", i);

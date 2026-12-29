@@ -608,6 +608,17 @@ struct CPUArchState {
     SparcTLBEntry itlb[64];
     SparcTLBEntry dtlb[64];
     uint32_t mmu_version;
+    /*
+     * Translations kept in the softmmu TLB, beyond the 64 entries of itlb and
+     * dtlb (ldst_helper.c).  Not migrated: the softmmu TLB starts empty.
+     */
+    struct {
+        uint16_t ctx[TLB_NB_BANKS];  /* primary context of a saved bank */
+        uint32_t used[TLB_NB_BANKS]; /* 0: never */
+        uint32_t clock;
+        bool kept;                   /* there may be some without an entry */
+        bool big;                    /* 64K ones among them */
+    } ctx_bank;
 #else
     uint32_t mmuregs[32];
     uint64_t mxccdata[4];
@@ -999,11 +1010,14 @@ hwaddr cpu_get_phys_page_nofault(CPUSPARCState *env, target_ulong addr,
 
 #define CPU_RESOLVING_TYPE TYPE_SPARC_CPU
 
-/* MMU modes definitions */
+/*
+ * MMU modes definitions.  The two modes of the primary context are the pair
+ * that tlb_bank_swap() exchanges, see sparc64_set_primary_context().
+ */
 #if defined (TARGET_SPARC64)
 #define MMU_USER_IDX   0
-#define MMU_USER_SECONDARY_IDX   1
-#define MMU_KERNEL_IDX 2
+#define MMU_KERNEL_IDX 1
+#define MMU_USER_SECONDARY_IDX   2
 #define MMU_KERNEL_SECONDARY_IDX 3
 #define MMU_NUCLEUS_IDX 4
 #define MMU_PHYS_IDX   5
