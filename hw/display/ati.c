@@ -234,6 +234,8 @@ typedef struct ATICursorParams {
     bool enabled;
 } ATICursorParams;
 
+static void ati_cursor_swap(ATIVGAState *s, bool on);
+
 static void ati_cursor_commit(ATIVGAState *s)
 {
     s->cursor_active.offset = s->regs.cur_offset & 0x07fffff0;
@@ -739,11 +741,36 @@ static bool ati_cursor_state(void *opaque, QemuCursorState *cs)
             (int)extract32(cursor->hv_offs, 0, 6);
     cs->w = ATI_CURSOR_DIMENSION;
     cs->h = ATI_CURSOR_DIMENSION;
+    cs->has_jump = true;
+    cs->jump_x = s->cursor_jump_x;
+    cs->jump_y = s->cursor_jump_y;
     if (cursor->offset + len <= s->vga.vram_size) {
         cs->shape = qemu_cursor_shape(0, s->vga.vram_ptr + cursor->offset,
                                       len);
     }
     return true;
+}
+
+/*
+ * AIX moves the cursor first, then turns it off, loads the next image, places
+ * it and turns it on: the way from off to on is the hotspots' difference.
+ */
+static void ati_cursor_swap(ATIVGAState *s, bool on)
+{
+    QemuCursorState cs = { 0 };
+    int dx, dy;
+
+    ati_cursor_state(s, &cs);
+    if (on && s->cursor_swap && cs.shape != s->cursor_swap_from.shape) {
+        dx = cs.x - s->cursor_swap_from.x;
+        dy = cs.y - s->cursor_swap_from.y;
+        if (abs(dx) < ATI_CURSOR_DIMENSION && abs(dy) < ATI_CURSOR_DIMENSION) {
+            s->cursor_jump_x += dx;
+            s->cursor_jump_y += dy;
+        }
+    }
+    s->cursor_swap = !on;
+    s->cursor_swap_from = cs;
 }
 
 static void ati_graphic_invalidate(void *opaque)
@@ -1858,6 +1885,9 @@ void ati_mmio_write(ATIVGAState *s, hwaddr addr, uint64_t data,
                 ati_cursor_update_host(s, true);
             }
         }
+        if ((val ^ s->regs.crtc_gen_cntl) & CRTC2_CUR_EN) {
+            ati_cursor_swap(s, s->regs.crtc_gen_cntl & CRTC2_CUR_EN);
+        }
         if (was_enabled != ati_crtc_enabled(s)) {
             if (ati_crtc_enabled(s)) {
                 ati_crtc_start(s);
@@ -2735,6 +2765,7 @@ static int ati_vga_post_load(void *opaque, int version_id)
     s->cursor_host_visible = false;
     s->cursor_host_x = 0;
     s->cursor_host_y = 0;
+    s->cursor_swap = false;
     ati_cursor_hide_host(s);
     if (s->cursor_guest_mode) {
         s->vga.force_shadow = false;

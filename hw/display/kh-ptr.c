@@ -39,7 +39,7 @@
 #define TYPE_KH_PTR "kh-ptr"
 OBJECT_DECLARE_SIMPLE_TYPE(KHPtrState, KH_PTR)
 
-#define PTR_GLYPH_SLOTS     16
+#define PTR_GLYPH_SLOTS     64
 #define PTR_EDGE_CAP        64
 
 struct KHPtrState {
@@ -81,11 +81,13 @@ struct KHPtrState {
     uint32_t ptr_glyph_sig[PTR_GLYPH_SLOTS];
     int ptr_glyph_hx[PTR_GLYPH_SLOTS];
     int ptr_glyph_hy[PTR_GLYPH_SLOTS];
+    unsigned ptr_glyph_next;    /* the slot a full bank gives up next */
 
     int ptr_home_state;
     int ptr_home_win;
     int ptr_home_kick;
     int ptr_home_still;
+    int ptr_home_taps;
     int ptr_home_lx, ptr_home_ly;
     bool ptr_home_moved;
 
@@ -108,6 +110,16 @@ struct KHPtrState {
     int ptr_dx, ptr_dy;
     int ptr_blind;
 
+    /* knee: one packet at a time, see khptr_window_knee() */
+    bool ptr_step_out;          /* a packet is on its way */
+    int ptr_step_win;           /* windows since it was sent */
+    bool ptr_step_seen;         /* the cursor has changed since */
+    int ptr_calm;               /* windows without a change of the cursor */
+    uint32_t ptr_calm_sig;
+    bool ptr_odd;               /* one count less in the next packet */
+    bool ptr_jump_ok;           /* the hotspot in use belongs to this jump */
+    int ptr_jump_x, ptr_jump_y;
+
     uint32_t ptr_reaims;
     uint32_t ptr_giveups;
     int ptr_rehomes;            /* in a row, because the reckoning was off */
@@ -119,6 +131,9 @@ struct KHPtrState {
 #define PTR_HOME_KICK_WIN   128     /* reject-short: windows between two kicks */
 #define PTR_INFL_DECAY      2       /* in-flight halves each window            */
 #define PTR_OSC_LIMIT       6
+#define PTR_STEP_MAX_WIN    30      /* knee: a packet that moves nothing */
+#define PTR_NEW_CALM        3       /* knee: a new image is in place */
+#define PTR_HOME_TAPS       4       /* knee: small packets to end with */
 /*
  * HARD IN-FLIGHT GATE. Never issue a step while the previous one is still on
  * the wire. TCG hppa absorbs PS/2 packets on its own schedule, so a window can
@@ -207,9 +222,10 @@ static void khptr_glyph_store(KHPtrState *s, uint32_t sig, int hx, int hy)
             return;
         }
     }
-    s->ptr_glyph_sig[0] = sig;      /* bank full: evict slot 0 */
-    s->ptr_glyph_hx[0] = hx;
-    s->ptr_glyph_hy[0] = hy;
+    i = s->ptr_glyph_next++ % PTR_GLYPH_SLOTS;      /* bank full */
+    s->ptr_glyph_sig[i] = sig;
+    s->ptr_glyph_hx[i] = hx;
+    s->ptr_glyph_hy[i] = hy;
 }
 
 static bool khptr_glyph_recall(KHPtrState *s, uint32_t sig, int *hx, int *hy)
@@ -267,6 +283,7 @@ static int khptr_counts(KHPtrState *s, int px, int *did)
         n = MIN(a * 100 / g, k ? k - 1 : (int)s->ptr_move_step);
         m = n * g / 100;
         n = (m * 100 + g - 1) / g;
+        n -= s->ptr_odd && n > 1;
     }
     *did = px < 0 ? -m : m;
     return px < 0 ? -n : n;
@@ -339,6 +356,8 @@ static void khptr_apply_edges(KHPtrState *s)
 
 static void khptr_home_start(KHPtrState *s)
 {
+    s->ptr_step_out = s->ptr_odd = s->ptr_jump_ok = false;
+    s->ptr_home_taps = 0;
     s->ptr_home_state = PTR_HOME_KICK;
     s->ptr_home_win = 0;
     s->ptr_home_kick = 0;
@@ -520,6 +539,12 @@ static void khptr_home_window(KHPtrState *s)
             khptr_inject(s, s->ptr_home_win & 1 ? far : 0,
                          s->ptr_home_win & 1 ? 0 : far);
             s->ptr_home_still = 0;
+        } else if (s->ptr_knee && s->ptr_home_taps < PTR_HOME_TAPS &&
+                   s->ptr_home_still >= 4) {
+            /* a packet for one axis can bring the other a pixel back out */
+            s->ptr_home_taps++;
+            khptr_inject(s, -8, -8);
+            s->ptr_home_still = 0;
         }
         return;
     }
@@ -672,6 +697,99 @@ static void khptr_window_linear(KHPtrState *s, int x, int y)
     khptr_apply_edges(s);
 }
 
+/*
+ * knee: a guest that accelerates. Two packets it has not read yet become one
+ * in the USB mouse's queue, and the sum moves the pointer by another gain, so
+ * the counts say little about a way of many packets. Send one, wait until the
+ * cursor shows it, and read the position again off the image: an error never
+ * outlives a step. The hotspot of an image not seen before comes from the card,
+ * which saw how far the change of the image moved it (QemuCursorState.jump_x);
+ * if it does not say, from where that single packet took the pointer.
+ */
+static void khptr_window_knee(KHPtrState *s, int x, int y)
+{
+    uint32_t sig = khptr_glyph_sig(s);
+    int hx, hy, calm = 1;
+    QemuCursorState cs;
+    bool known, jump;
+
+    if (s->ptr_have_last && x == s->ptr_last_x && y == s->ptr_last_y &&
+        sig == s->ptr_calm_sig) {
+        s->ptr_calm++;
+    } else {
+        s->ptr_step_seen |= s->ptr_have_last;
+        s->ptr_calm = 0;
+    }
+    s->ptr_last_x = x;
+    s->ptr_last_y = y;
+    s->ptr_calm_sig = sig;
+    s->ptr_have_last = true;
+
+    qemu_console_hw_cursor_state(khptr_con(s), &cs);
+    jump = cs.has_jump && s->ptr_jump_ok;
+    known = khptr_glyph_recall(s, sig, &hx, &hy);
+    if (!known && jump) {
+        hx = s->ptr_hot_x - (cs.jump_x - s->ptr_jump_x);
+        hy = s->ptr_hot_y - (cs.jump_y - s->ptr_jump_y);
+    } else if (!known) {
+        hx = s->ptr_dx - x;
+        hy = s->ptr_dy - y;
+        calm = PTR_NEW_CALM;
+    }
+    if (s->ptr_step_out) {
+        s->ptr_step_win++;
+        if (!((known || jump) && x + hx == s->ptr_dx && y + hy == s->ptr_dy) &&
+            !(s->ptr_step_seen && s->ptr_calm >= calm) &&
+            s->ptr_step_win < PTR_STEP_MAX_WIN) {
+            return;
+        }
+    } else if (s->ptr_calm < calm) {
+        return;
+    }
+
+    if (!known && hx >= 0 && hy >= 0 && khptr_hot_sane(hx, hy)) {
+        khptr_glyph_store(s, sig, hx, hy);
+        known = true;
+        if (s->ptr_trace) {
+            qemu_log("kh-ptr: image %08x hotspot %d,%d%s\n", sig, hx, hy,
+                     jump ? "" : " by the counts");
+        }
+    }
+    /* Off by a pixel: the guest keeps halves. An odd count takes them away. */
+    s->ptr_odd = s->ptr_step_out && !s->ptr_odd &&
+                 (x + hx != s->ptr_dx || y + hy != s->ptr_dy);
+    s->ptr_step_out = false;
+    s->ptr_last_sig = sig;
+    s->ptr_hot_exact = known;
+    if (known) {
+        s->ptr_hot_x = hx;
+        s->ptr_hot_y = hy;
+        s->ptr_dx = x + hx;
+        s->ptr_dy = y + hy;
+        s->ptr_jump_ok = cs.has_jump;
+        s->ptr_jump_x = cs.jump_x;
+        s->ptr_jump_y = cs.jump_y;
+    }
+
+    if (!s->ptr_have_target) {
+        khptr_apply_edges(s);
+        return;
+    }
+    hx = s->ptr_tx - s->ptr_dx;
+    hy = s->ptr_ty - s->ptr_dy;
+    if ((abs(hx) <= (int)s->ptr_deadband && abs(hy) <= (int)s->ptr_deadband) ||
+        ++s->ptr_win >= (int)s->ptr_tries) {
+        s->ptr_giveups += s->ptr_win >= (int)s->ptr_tries;
+        s->ptr_have_target = false;
+        khptr_apply_edges(s);
+        return;
+    }
+    khptr_inject(s, hx, hy);
+    s->ptr_step_out = true;
+    s->ptr_step_seen = false;
+    s->ptr_step_win = 0;
+}
+
 static void khptr_window(void *opaque)
 {
     KHPtrState *s = opaque;
@@ -697,6 +815,11 @@ static void khptr_window(void *opaque)
             khptr_inject(s, s->ptr_dx > 8 ? -1 : 1, 0);
         }
         return;                     /* untrusted this window; do NOT guess */
+    }
+
+    if (s->ptr_linear && s->ptr_knee) {
+        khptr_window_knee(s, x, y);
+        return;
     }
 
     if (!s->ptr_have_target) {
@@ -948,6 +1071,7 @@ static void khptr_after_stop(KHPtrState *s)
                        s->ptr_hot_exact))) {
         return;
     }
+    s->ptr_jump_ok = false;
     if (s->ptr_home_state == PTR_HOME_DONE && khptr_reading(s, &x, &y) &&
         khptr_glyph_recall(s, sig, &hx, &hy)) {
         s->ptr_hot_x = hx;
@@ -1019,6 +1143,7 @@ static void khptr_vm_state_change(void *opaque, bool running,
      * khptr_after_stop() reads it off a known image, or homes once.
      */
     s->ptr_have_last = false;
+    s->ptr_step_out = s->ptr_odd = false;
     s->ptr_infl_x = s->ptr_infl_y = 0;
     s->ptr_win = 0;
     s->ptr_osc = 0;

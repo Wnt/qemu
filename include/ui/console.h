@@ -361,6 +361,15 @@ typedef struct QemuCursorState {
      * hotspot to learn and a target anywhere in the box is reached.
      */
     bool exact;
+    /*
+     * How far the guest has moved the corner of the image by changing the
+     * image, summed up since the start: it turned the cursor off, loaded
+     * another image, placed it and turned it on. The pointer stands still
+     * meanwhile, so the hotspot has moved inside the image by as much the
+     * other way. Only if @has_jump.
+     */
+    bool has_jump;
+    int jump_x, jump_y;
 } QemuCursorState;
 
 /*

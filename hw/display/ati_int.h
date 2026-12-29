@@ -266,6 +266,10 @@ struct ATIVGAState {
     uint8_t cursor_x_offset;
     uint32_t cursor_offset;
     ATICursorState cursor_active;
+    /* the cursor when the guest turned it off, see ati_cursor_swap() */
+    bool cursor_swap;
+    QemuCursorState cursor_swap_from;
+    int cursor_jump_x, cursor_jump_y;
     QEMUCursor *cursor;
     uint8_t cursor_image[ATI_CURSOR_MAX_BYTES];
     uint32_t cursor_image_offset;
