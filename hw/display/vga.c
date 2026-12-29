@@ -2554,7 +2554,9 @@ bool vga_common_init(VGACommonState *s, Object *obj, Error **errp)
     }
 
     memory_region_init_ram_flags_nomigrate(&s->vram, obj, "vga.vram",
-                                           s->vram_size, 0, &local_err);
+                                           s->vram_size,
+                                           s->vram_shared ? RAM_SHARED : 0,
+                                           &local_err);
     if (local_err) {
         error_propagate(errp, local_err);
         return false;

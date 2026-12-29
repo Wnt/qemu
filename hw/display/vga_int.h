@@ -161,6 +161,7 @@ typedef struct VGACommonState {
     bool partial_init;
     bool default_endian_fb;
     bool global_vmstate;
+    bool vram_shared;   /* a device maps the video memory a second time */
     /* hardware mouse cursor support */
     uint32_t invalidated_y_table[VGA_MAX_HEIGHT / 32];
     uint32_t hw_cursor_x;

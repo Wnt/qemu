@@ -53,7 +53,11 @@
  */
 
 #include "qemu/osdep.h"
+#ifdef CONFIG_LINUX
+#include <sys/mman.h>
+#endif
 #include "qapi/error.h"
+#include "qemu/error-report.h"
 #include "qemu/module.h"
 #include "qemu/units.h"
 #include "hw/core/loader.h"
@@ -61,6 +65,7 @@
 #include "hw/isa/isa.h"
 #include "migration/vmstate.h"
 #include "system/kvm.h"
+#include "system/ramblock.h"
 #include "ui/console.h"
 #include "vga_int.h"
 #include "vga_regs.h"
@@ -107,9 +112,13 @@ struct ET3000State {
     uint8_t segment_hi;  /* 3CBh (ET4000 with 2 MB) */
     uint32_t read_offset;
     uint32_t write_offset;
-    bool split;          /* read segment != write segment */
-    bool lazy;           /* KVM: the RAM window waits for bank_uses */
-    unsigned bank_uses;  /* accesses since the segment last changed */
+    /* KVM only, see et4000_window_move() */
+    MemoryRegion window; /* A0000-AFFFF: the segment in use */
+    uint8_t *window_ptr; /* its host memory, mapped from window_fd */
+    int window_fd;       /* the video memory */
+    uint32_t window_offset;
+    uint64_t window_segs; /* segments it has shown since the last redraw */
+    bool (*gfx_update)(void *opaque);
 };
 
 static ET3000State *et3000_of(VGACommonState *vga)
@@ -296,26 +305,98 @@ static const MemoryRegionOps et4000_linear_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 1 },
 };
 
-/*
- * With KVM each new place for the RAM window makes the kernel change its memory
- * slots, about 1.5 ms, and an X server moves the segment for a few bytes at a
- * time. So the window takes the accesses itself until the guest has made this
- * many (in bytes) without another change, as in cirrus_vga.c.
- */
-#define ET4000_BANK_USES 64
+#define ET4000_SEG (64 * KiB)
 
-/* Put the core's RAM window at the write segment. */
-static void et4000_map_ram(ET3000State *s)
+/*
+ * With KVM a new place for the RAM window at A0000 makes the kernel change its
+ * memory slots: 0.7 ms, and it forgets the mappings of all guest memory, which
+ * then fault in again one page at a time. An X server moves the segment for
+ * each few lines that it draws. So the slot stays as it is, on 64K of host
+ * memory that is a second mapping of the video memory, and only that mapping
+ * moves: the kernel drops at most 16 pages.
+ */
+static void et4000_window_move(ET3000State *s)
 {
+#ifdef CONFIG_LINUX
+    if (s->window_offset != s->write_offset) {
+        if (mmap(s->window_ptr, ET4000_SEG, PROT_READ | PROT_WRITE,
+                 MAP_SHARED | MAP_FIXED, s->window_fd,
+                 s->write_offset) == MAP_FAILED) {
+            error_report("et4000: cannot map segment 0x%x: %s",
+                         s->write_offset, strerror(errno));
+            abort();
+        }
+        s->window_offset = s->write_offset;
+    }
+    s->window_segs |= 1ULL << (s->window_offset / ET4000_SEG);
+#endif
+}
+
+/*
+ * The dirty log of the window says which of its 16 pages were written, not
+ * through which segment: mark them in each segment shown since the last time.
+ */
+static void et4000_window_sync(ET3000State *s)
+{
+    DirtyBitmapSnapshot *snap;
+    uint64_t segs = s->window_segs;
+    size_t page = qemu_real_host_page_size();
+    hwaddr off;
+
+    if (!segs) {
+        return;
+    }
+    snap = memory_region_snapshot_and_clear_dirty(&s->window, 0, ET4000_SEG,
+                                                  DIRTY_MEMORY_VGA);
+    s->window_segs = memory_region_is_mapped(&s->window) && s->window.enabled ?
+                     1ULL << (s->window_offset / ET4000_SEG) : 0;
+    for (off = 0; off < ET4000_SEG; off += page) {
+        if (memory_region_snapshot_get_dirty(&s->window, snap, off, page)) {
+            for (uint64_t m = segs; m; m &= m - 1) {
+                memory_region_set_dirty(&s->vga.vram,
+                                        ctz64(m) * ET4000_SEG + off, page);
+            }
+        }
+    }
+    g_free(snap);
+}
+
+static bool et4000_gfx_update(void *opaque)
+{
+    ET3000State *s = et3000_of(opaque);
+
+    et4000_window_sync(s);
+    return s->gfx_update(opaque);
+}
+
+static void et4000_window_init(ET3000State *s)
+{
+#ifdef CONFIG_LINUX
+    static GraphicHwOps ops;
     VGACommonState *vga = &s->vga;
 
-    s->lazy = false;
-    memory_region_transaction_begin();
-    /* The segment may be in bank_offset already, without the window. */
-    vga->bank_offset = ~s->write_offset;
-    vga_set_bank_offset(vga, s->write_offset);
-    memory_region_set_enabled(&s->bank, s->split);
-    memory_region_transaction_commit();
+    s->window_fd = qemu_ram_get_fd(vga->vram.ram_block);
+    if (s->window_fd < 0) {
+        return;
+    }
+    s->window_ptr = mmap(NULL, ET4000_SEG, PROT_READ | PROT_WRITE, MAP_SHARED,
+                         s->window_fd, 0);
+    if (s->window_ptr == MAP_FAILED) {
+        s->window_ptr = NULL;
+        return;
+    }
+    memory_region_init_ram_ptr(&s->window, OBJECT(s), "et4000-window",
+                               ET4000_SEG, s->window_ptr);
+    memory_region_set_log(&s->window, true, DIRTY_MEMORY_VGA);
+    memory_region_set_enabled(&s->window, false);
+    /* Above the core's chain 4 alias (2), below the split window (4). */
+    memory_region_add_subregion_overlap(vga->legacy_address_space, 0xa0000,
+                                        &s->window, 3);
+    ops = *vga->hw_ops;
+    s->gfx_update = ops.gfx_update;
+    ops.gfx_update = et4000_gfx_update;
+    vga->hw_ops = &ops;
+#endif
 }
 
 static void et3000_update_bank(ET3000State *s)
@@ -323,7 +404,7 @@ static void et3000_update_bank(ET3000State *s)
     VGACommonState *vga = &s->vga;
     unsigned segs = vga->vram_size >> 16;
     unsigned rd, wr;
-    bool packed, moved;
+    bool packed, split, window;
 
     if (!s->et4000) {
         /*
@@ -337,7 +418,6 @@ static void et3000_update_bank(ET3000State *s)
     }
     wr = ((s->segment & 0x0f) | (s->segment_hi & 0x03) << 4) & (segs - 1);
     rd = ((s->segment >> 4) | (s->segment_hi & 0x30)) & (segs - 1);
-    moved = s->write_offset != wr << 16 || s->read_offset != rd << 16;
     s->read_offset = rd << 16;
     s->write_offset = wr << 16;
     /*
@@ -347,37 +427,34 @@ static void et3000_update_bank(ET3000State *s)
      */
     packed = (vga->sr[VGA_SEQ_MEMORY_MODE] & VGA_SR04_CHN_4M) &&
              ((vga->gr[VGA_GFX_MISC] >> 2) & 3) == 1;
-    s->split = packed && rd != wr;
-    if (kvm_enabled() && packed && (moved || s->lazy)) {
-        /* The window takes all accesses until the segment is in real use. */
-        if (moved) {
-            s->bank_uses = 0;
+    split = packed && rd != wr;
+    window = s->window_ptr && packed && !split &&
+             (vga->sr[VGA_SEQ_PLANE_WRITE] & VGA_SR02_ALL_PLANES) ==
+             VGA_SR02_ALL_PLANES;
+    if (window) {
+        et4000_window_move(s);
+        vga->bank_offset = s->write_offset;     /* the core's RAM is hidden */
+        if (s->window.enabled && !s->bank.enabled) {
+            return;
         }
-        s->lazy = true;
-        vga->bank_offset = s->write_offset;
-        memory_region_set_enabled(&s->bank, true);
-        return;
     }
-    if (s->lazy) {
-        et4000_map_ram(s);
-        return;
+    memory_region_transaction_begin();
+    if (s->window_ptr && !window) {
+        /* bank_offset may be right already while the core's RAM is not. */
+        vga->bank_offset = ~s->write_offset;
     }
     vga_set_bank_offset(vga, s->write_offset);
-    memory_region_set_enabled(&s->bank, s->split);
-}
-
-static void et4000_bank_use(ET3000State *s)
-{
-    if (s->lazy && !s->split && ++s->bank_uses >= ET4000_BANK_USES) {
-        et4000_map_ram(s);
+    if (s->window_ptr) {
+        memory_region_set_enabled(&s->window, window);
     }
+    memory_region_set_enabled(&s->bank, split);
+    memory_region_transaction_commit();
 }
 
 static uint64_t et4000_bank_read(void *opaque, hwaddr addr, unsigned size)
 {
     ET3000State *s = opaque;
 
-    et4000_bank_use(s);
     return s->vga.vram_ptr[(s->read_offset + addr) & (s->vga.vram_size - 1)];
 }
 
@@ -387,7 +464,6 @@ static void et4000_bank_write(void *opaque, hwaddr addr, uint64_t val,
     ET3000State *s = opaque;
     uint32_t off = (s->write_offset + addr) & (s->vga.vram_size - 1);
 
-    et4000_bank_use(s);
     if (s->vga.sr[VGA_SEQ_PLANE_WRITE] & (1 << (off & 3))) {
         s->vga.vram_ptr[off] = val;
         memory_region_set_dirty(&s->vga.vram, off, 1);
@@ -585,6 +661,7 @@ static void et3000_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "linear, dac and dac-8bit are for the ET4000");
         return;
     }
+    vga->vram_shared = s->et4000 && kvm_enabled();
     if (!vga_common_init(vga, OBJECT(dev), errp)) {
         return;
     }
@@ -616,25 +693,28 @@ static void et3000_realize(DeviceState *dev, Error **errp)
                                         lowmem, 1);
     memory_region_set_coalescing(lowmem);
     if (s->et4000) {
-        /* Above the core's chain 4 alias (priority 2). */
+        if (vga->vram_shared) {
+            et4000_window_init(s);
+        }
+        /* Above the core's chain 4 alias and the window for KVM. */
         memory_region_init_io(&s->bank, OBJECT(dev), &et4000_bank_ops, s,
                               "et4000-bank", 64 * KiB);
         memory_region_set_enabled(&s->bank, false);
         memory_region_add_subregion_overlap(isa_address_space(isa), 0xa0000,
-                                            &s->bank, 3);
+                                            &s->bank, 4);
     }
     if (s->linear) {
         memory_region_init_alias(&s->linear_ram, OBJECT(dev), "et4000-linear",
                                  &vga->vram, 0, vga->vram_size);
         memory_region_set_enabled(&s->linear_ram, false);
         memory_region_add_subregion_overlap(isa_address_space(isa), 0,
-                                            &s->linear_ram, 4);
+                                            &s->linear_ram, 5);
         memory_region_init_io(&s->linear_planes, OBJECT(dev),
                               &et4000_linear_ops, s, "et4000-linear-planes",
                               vga->vram_size);
         memory_region_set_enabled(&s->linear_planes, false);
         memory_region_add_subregion_overlap(isa_address_space(isa), 0,
-                                            &s->linear_planes, 4);
+                                            &s->linear_planes, 5);
     }
     /* No VBE: the ET3000 and ET4000 have none. */
     memory_region_init_io(&s->ports, OBJECT(dev), &et3000_port_ops, s,
