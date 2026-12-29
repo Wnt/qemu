@@ -24,6 +24,10 @@ The museum commits do these things:
   code that is kept when the guest changes address space.
 - **Speed for SPARC**: translations that outlive the 64 entries of an
   UltraSPARC II and a change of context, and a direct lookup of the next block.
+- **A reset that keeps the translations**: `-accel tcg,keep-tbs=on`. A `loadvm`
+  drops only the translated code of pages whose contents it changed, so a
+  machine that is reset to one snapshot all day is quick from the start. Off by
+  default; ppc and mips must not use it.
 - **Devices**: a Matrox MGA G200 for AIX 4.3 (`-vga mga`), the Screamer
   sound chip on `mac99`, and `usb-modem`, a CDC ACM modem whose line is a
   character device. It can be migrated.
