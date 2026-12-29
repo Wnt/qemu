@@ -14,7 +14,9 @@
  *   the clock, port 2 selects them; its OBF flag on P24 is interrupt 1,
  *   P26 low is the keyboard NMI (level 7).
  * - the MLC sends HIL frames round the loop: an HP 46021A (ITF) keyboard
- *   and an HP 46060B mouse, both high level, fed by QEMU's input.
+ *   and an HP 46060B mouse, both high level, fed by QEMU's input. With
+ *   tablet=on an HP 46087A graphics tablet takes the place of the mouse:
+ *   absolute positions, which HP's Windows/9000 and X map to the screen.
  * - an OKI MSM58321 clock behind the 8042, from the host's time.
  * - a TMS9914A HP-IB controller with nothing on the bus: bytes sent go
  *   nowhere and raise the "no listener" error, as on an empty bus.
@@ -145,6 +147,10 @@ struct HP300HIState {
     int32_t mouse_dx;
     int32_t mouse_dy;
     uint32_t mouse_buttons;
+    bool tablet;
+    bool tablet_moved;
+    uint16_t tablet_x;
+    uint16_t tablet_y;
     QemuInputHandlerState *input;
 
     /* MSM58321 */
@@ -335,6 +341,44 @@ static int kbd_poll(HP300HIState *s)
     return frames;
 }
 
+/* The size of the tablet's surface in counts, 0 at the lower left */
+#define TABLET_MAX_X    10240
+#define TABLET_MAX_Y    8192
+
+static int tablet_poll(HP300HIState *s)
+{
+    HILDev *d = &s->mouse;
+    uint16_t id = d->id << 8;
+    int frames = 0;
+    uint8_t reports = 0;
+
+    if (s->tablet_moved) {
+        reports |= 2;
+    }
+    if (d->count) {
+        reports |= 0x40;
+    }
+    if (!reports) {
+        return 0;
+    }
+    mlc_hil_write(s, id | reports);
+    frames++;
+    if (s->tablet_moved) {
+        mlc_hil_write(s, id | (s->tablet_x & 0xff));
+        mlc_hil_write(s, id | (s->tablet_x >> 8));
+        mlc_hil_write(s, id | (s->tablet_y & 0xff));
+        mlc_hil_write(s, id | (s->tablet_y >> 8));
+        s->tablet_moved = false;
+        frames += 4;
+    }
+    for (uint32_t i = 0; i < d->count; i++) {
+        mlc_hil_write(s, id | d->fifo[i]);
+        frames++;
+    }
+    d->count = 0;
+    return frames;
+}
+
 static int mouse_poll(HP300HIState *s)
 {
     HILDev *d = &s->mouse;
@@ -378,6 +422,16 @@ static void dev_idd(HP300HIState *s, HILDev *d)
     if (d == &s->kbd) {
         mlc_hil_write(s, id | 0xdf);    /* ITF keyboard, US */
         mlc_hil_write(s, id | 0x04);
+    } else if (s->tablet) {
+        mlc_hil_write(s, id | 0x95);    /* 46087A tablet */
+        mlc_hil_write(s, id | 0x72);    /* two axes, absolute, 16 bits */
+        mlc_hil_write(s, id | 0x20);    /* resolution, counts per cm */
+        mlc_hil_write(s, id | 0x03);
+        mlc_hil_write(s, id | (TABLET_MAX_X & 0xff));
+        mlc_hil_write(s, id | (TABLET_MAX_X >> 8));
+        mlc_hil_write(s, id | (TABLET_MAX_Y & 0xff));
+        mlc_hil_write(s, id | (TABLET_MAX_Y >> 8));
+        mlc_hil_write(s, id | 0x03);    /* three buttons */
     } else {
         mlc_hil_write(s, id | 0x68);    /* 46060B mouse */
         mlc_hil_write(s, id | 0x12);    /* two axes */
@@ -412,7 +466,8 @@ static bool dev_hil_write(HP300HIState *s, HILDev *d, uint16_t *pf)
         *pf += data - 7;
         break;
     case HIL_POL ... HIL_POL + 15:
-        *pf += (d == &s->kbd) ? kbd_poll(s) : mouse_poll(s);
+        *pf += (d == &s->kbd) ? kbd_poll(s) :
+               s->tablet ? tablet_poll(s) : mouse_poll(s);
         break;
     case HIL_DSR:
         d->id = 0;
@@ -996,6 +1051,20 @@ static void hi_input_event(DeviceState *dev, QemuConsole *src,
             s->mouse_dy -= evt->rel.value;
         }
         break;
+    case INPUT_EVENT_KIND_ABS:
+        /* A little more than the exact point: the guest rounds down */
+        if (evt->abs.axis == INPUT_AXIS_X) {
+            s->tablet_x = MIN(TABLET_MAX_X - 1,
+                              evt->abs.value * TABLET_MAX_X /
+                              INPUT_EVENT_ABS_MAX + 2);
+        } else if (evt->abs.axis == INPUT_AXIS_Y) {
+            s->tablet_y = TABLET_MAX_Y - 1 -
+                          MIN(TABLET_MAX_Y - 1,
+                              evt->abs.value * TABLET_MAX_Y /
+                              INPUT_EVENT_ABS_MAX + 2);
+        }
+        s->tablet_moved = true;
+        break;
     default:
         break;
     }
@@ -1019,6 +1088,13 @@ static const QemuInputHandler hi_input_handler = {
              INPUT_EVENT_MASK_REL,
     .event = hi_input_event,
     .backlog = hi_mouse_backlog,
+};
+
+static const QemuInputHandler hi_tablet_handler = {
+    .name  = "HP-HIL tablet",
+    .mask  = INPUT_EVENT_MASK_KEY | INPUT_EVENT_MASK_BTN |
+             INPUT_EVENT_MASK_ABS,
+    .event = hi_input_event,
 };
 
 /* ---- device ---- */
@@ -1078,6 +1154,7 @@ static void hi_reset(DeviceState *dev)
     s->kbd.passthru = s->mouse.passthru = false;
     s->kbd.count = s->mouse.count = 0;
     s->mouse_dx = s->mouse_dy = 0;
+    s->tablet_moved = false;
     hi_reset_all(s);
     s->kbc_hold = s->kbc_ns + NANOSECONDS_PER_SECOND;
     timer_mod(s->kbc_timer, s->kbc_ns + KBC_SLICE_NS);
@@ -1124,7 +1201,8 @@ static void hi_realize(DeviceState *dev, Error **errp)
     rtc_from_tm(s, &tm);
     timer_mod(s->rtc_timer, qemu_clock_get_ms(rtc_clock) + 1000);
 
-    s->input = qemu_input_handler_register(dev, &hi_input_handler);
+    s->input = qemu_input_handler_register(dev, s->tablet ? &hi_tablet_handler
+                                                    : &hi_input_handler);
 }
 
 static const VMStateDescription vmstate_hil_dev = {
@@ -1137,6 +1215,26 @@ static const VMStateDescription vmstate_hil_dev = {
         VMSTATE_BOOL(powerup, HILDev),
         VMSTATE_UINT8_ARRAY(fifo, HILDev, HIL_DEV_FIFO),
         VMSTATE_UINT32(count, HILDev),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool hi_tablet_needed(void *opaque)
+{
+    HP300HIState *s = opaque;
+
+    return s->tablet;
+}
+
+static const VMStateDescription vmstate_hi_tablet = {
+    .name = "hp300-hi/tablet",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = hi_tablet_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(tablet_moved, HP300HIState),
+        VMSTATE_UINT16(tablet_x, HP300HIState),
+        VMSTATE_UINT16(tablet_y, HP300HIState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -1182,11 +1280,16 @@ static const VMStateDescription vmstate_hi = {
         VMSTATE_UINT8(ppoll_mask, HP300HIState),
         VMSTATE_BOOL(gpib_dma_en, HP300HIState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_hi_tablet,
+        NULL
     }
 };
 
 static const Property hi_properties[] = {
     DEFINE_PROP_STRING("keyboard-rom", HP300HIState, romfile),
+    DEFINE_PROP_BOOL("tablet", HP300HIState, tablet, false),
 };
 
 static void hi_class_init(ObjectClass *oc, const void *data)
