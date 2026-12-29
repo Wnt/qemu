@@ -112,6 +112,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(KhRamAbsState, KH_RAMABS)
 #define PUBLISH_TRIES   6      /* re-issues before a target is given up on */
 #define WRITE_TRIES     64     /* read-back mismatches before it is no RAM  */
 #define POLL_MS         4      /* how often an issued publish is read back  */
+#define UNREAD_MS       1000   /* the longest wait for the guest to read   */
 #define QUIET_MS        100    /* the longest wait for a filler byte to go */
 #define PROBE_TRIES     8      /* verification attempts before failing closed */
 
@@ -212,6 +213,7 @@ struct KhRamAbsState {
     char *publish;             /* "nudge" | "crsrnew"                       */
     uint32_t width, height;    /* surface bounds, for the sanity check      */
     int32_t nudge_units;       /* units injected to publish one write       */
+    int32_t nudge_units_y;     /* 0: as nudge-units; some guests scale y down */
     bool ps2_resync;           /* bring a PS/2 driver back in step            */
     int32_t nudge_px;          /* pixels that many units are expected to move */
     uint32_t settle_ms;        /* how long a publish may take before retry  */
@@ -279,6 +281,7 @@ struct KhRamAbsState {
 
     QEMUTimer *timer;
     int64_t deadline;          /* when the publish in flight is a miss      */
+    int64_t unread_until;      /* wait no longer for the guest to read it   */
 };
 
 /* ------------------------------------------------------------------ */
@@ -499,6 +502,7 @@ static void kh_arm_poll(KhRamAbsState *s)
     int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
 
     s->deadline = now + s->settle_ms;
+    s->unread_until = now + UNREAD_MS;
     timer_mod(s->timer, now + MIN(POLL_MS, s->settle_ms));
 }
 
@@ -606,7 +610,8 @@ static void kh_issue(KhRamAbsState *s)
     qemu_input_queue_rel(NULL, INPUT_AXIS_X,
                          (dx / s->nudge_px) * s->nudge_units);
     qemu_input_queue_rel(NULL, INPUT_AXIS_Y,
-                         (dy / s->nudge_px) * s->nudge_units);
+                         (dy / s->nudge_px) *
+                         (s->nudge_units_y ?: s->nudge_units));
     qemu_input_event_sync();
     s->issued = true;
     s->published = true;
@@ -615,7 +620,8 @@ static void kh_issue(KhRamAbsState *s)
         info_report("kh-ramabs: issue target=%d,%d wrote=%d,%d nudge=%d,%d try=%d",
                     s->tgt_x, s->tgt_y, s->tgt_x - dx, s->tgt_y - dy,
                     (dx / s->nudge_px) * s->nudge_units,
-                    (dy / s->nudge_px) * s->nudge_units, s->publish_tries);
+                    (dy / s->nudge_px) * (s->nudge_units_y ?: s->nudge_units),
+                    s->publish_tries);
     }
     kh_arm_poll(s);
 }
@@ -660,6 +666,14 @@ static void kh_release_btn(KhRamAbsState *s, const char *why)
     s->have_btn = false;
 }
 
+/* The guest has not read all bytes of the mouse yet. */
+static bool kh_unread(void)
+{
+    Object *mouse = object_resolve_path_type("", TYPE_PS2_MOUSE_DEVICE, NULL);
+
+    return mouse && !ps2_queue_empty(PS2_DEVICE(mouse));
+}
+
 /*
  * Rhapsody's PS/2 driver can miss a byte when the guest is busy. From then on
  * it reads the flag byte as motion: every nudge moves the pointer, but by a
@@ -671,7 +685,7 @@ static bool kh_ps2_filler(KhRamAbsState *s)
 {
     Object *mouse = object_resolve_path_type("", TYPE_PS2_MOUSE_DEVICE, NULL);
 
-    if (!mouse || !ps2_queue_empty(PS2_DEVICE(mouse))) {
+    if (!mouse || kh_unread()) {
         return false;
     }
     ps2_queue(PS2_DEVICE(mouse), 0);
@@ -782,11 +796,8 @@ static void kh_tick(void *opaque)
     }
 
     if (s->filler) {
-        Object *mouse = object_resolve_path_type("", TYPE_PS2_MOUSE_DEVICE,
-                                                 NULL);
-
         /* the guest must have moved for the filler before the next write */
-        if (mouse && !ps2_queue_empty(PS2_DEVICE(mouse)) &&
+        if (kh_unread() &&
             qemu_clock_get_ms(QEMU_CLOCK_REALTIME) < s->deadline) {
             timer_mod(s->timer,
                       qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + POLL_MS);
@@ -797,6 +808,30 @@ static void kh_tick(void *opaque)
         return;
     }
     if (s->probing || s->issued || (s->have_target && s->published)) {
+        int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+
+        /*
+         * A nudge that the guest has not even read is not lost, and a repeat
+         * would add up with it: PC/GEOS leaves the mouse alone for 300 ms and
+         * more while it draws. The time to a miss starts when it has read it.
+         * Until then a newer target can still take the place of this one.
+         */
+        if (s->issued && now < s->unread_until && kh_unread()) {
+            int dx = s->want_x - s->wrote_x, dy = s->want_y - s->wrote_y;
+            int nx = s->tgt_x - dx, ny = s->tgt_y - dy;
+
+            if ((s->tgt_x != s->want_x || s->tgt_y != s->want_y) &&
+                kh_onscreen(s, nx, ny) && kh_write_point(s, nx, ny)) {
+                s->want_x = s->tgt_x;
+                s->want_y = s->tgt_y;
+                s->wrote_x = nx;
+                s->wrote_y = ny;
+                s->published = true;
+            }
+            s->deadline = now + s->settle_ms;
+            timer_mod(s->timer, now + POLL_MS);
+            return;
+        }
         kh_read_point(s, &x, &y);
         if ((x != s->want_x || y != s->want_y) &&
             qemu_clock_get_ms(QEMU_CLOCK_REALTIME) < s->deadline) {
@@ -1199,6 +1234,7 @@ static const Property kh_ramabs_props[] = {
     DEFINE_PROP_UINT32("height", KhRamAbsState, height, 768),
     DEFINE_PROP_INT32("nudge-units", KhRamAbsState, nudge_units, 2),
     DEFINE_PROP_INT32("nudge-px", KhRamAbsState, nudge_px, 1),
+    DEFINE_PROP_INT32("nudge-units-y", KhRamAbsState, nudge_units_y, 0),
     DEFINE_PROP_BOOL("ps2-resync", KhRamAbsState, ps2_resync, false),
     DEFINE_PROP_UINT32("settle-ms", KhRamAbsState, settle_ms, 24),
     DEFINE_PROP_BOOL("trace", KhRamAbsState, trace, false),
