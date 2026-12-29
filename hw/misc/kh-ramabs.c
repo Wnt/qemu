@@ -92,6 +92,7 @@
 #include "exec/cpu-common.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/core/qdev-properties-system.h"
+#include "hw/input/ps2.h"
 #include "migration/vmstate.h"
 #include "qapi/error.h"
 #include "qemu/bswap.h"
@@ -111,6 +112,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(KhRamAbsState, KH_RAMABS)
 #define PUBLISH_TRIES   6      /* re-issues before a target is given up on */
 #define WRITE_TRIES     64     /* read-back mismatches before it is no RAM  */
 #define POLL_MS         4      /* how often an issued publish is read back  */
+#define QUIET_MS        100    /* the longest wait for a filler byte to go */
 #define PROBE_TRIES     8      /* verification attempts before failing closed */
 
 /*
@@ -210,6 +212,7 @@ struct KhRamAbsState {
     char *publish;             /* "nudge" | "crsrnew"                       */
     uint32_t width, height;    /* surface bounds, for the sanity check      */
     int32_t nudge_units;       /* units injected to publish one write       */
+    bool ps2_resync;           /* bring a PS/2 driver back in step            */
     int32_t nudge_px;          /* pixels that many units are expected to move */
     uint32_t settle_ms;        /* how long a publish may take before retry  */
     bool trace;
@@ -256,6 +259,8 @@ struct KhRamAbsState {
     bool have_target;
     int tgt_x, tgt_y;
     int want_x, want_y;        /* what we wrote, plus the expected nudge   */
+    int wrote_x, wrote_y;      /* what we wrote                            */
+    bool filler;               /* a filler byte is out, the publish waits  */
     int publish_tries;
     uint64_t tgt_seq;
 
@@ -270,7 +275,7 @@ struct KhRamAbsState {
     int pos_x, pos_y;
 
     uint64_t stat_refused, stat_reissued, stat_probe_fail;
-    uint64_t stat_gaveup, stat_converged, stat_paused;
+    uint64_t stat_gaveup, stat_converged, stat_paused, stat_fillers;
 
     QEMUTimer *timer;
     int64_t deadline;          /* when the publish in flight is a miss      */
@@ -595,6 +600,8 @@ static void kh_issue(KhRamAbsState *s)
     }
     s->want_x = s->tgt_x;
     s->want_y = s->tgt_y;
+    s->wrote_x = s->tgt_x - dx;
+    s->wrote_y = s->tgt_y - dy;
 
     qemu_input_queue_rel(NULL, INPUT_AXIS_X,
                          (dx / s->nudge_px) * s->nudge_units);
@@ -653,6 +660,52 @@ static void kh_release_btn(KhRamAbsState *s, const char *why)
     s->have_btn = false;
 }
 
+/*
+ * Rhapsody's PS/2 driver can miss a byte when the guest is busy. From then on
+ * it reads the flag byte as motion: every nudge moves the pointer, but by a
+ * wrong amount (28 px), and only 200 to 400 ms without a byte bring it back.
+ * A visitor's hand never leaves that silence. One byte too many does the same
+ * as the silence: after one or two of them the driver is in step again.
+ */
+static bool kh_ps2_filler(KhRamAbsState *s)
+{
+    Object *mouse = object_resolve_path_type("", TYPE_PS2_MOUSE_DEVICE, NULL);
+
+    if (!mouse || !ps2_queue_empty(PS2_DEVICE(mouse))) {
+        return false;
+    }
+    ps2_queue(PS2_DEVICE(mouse), 0);
+    s->stat_fillers++;
+    return true;
+}
+
+/* A nudge that got lost, or landed on one axis only, is never this far off. */
+static bool kh_astray(int got, int wrote, int want)
+{
+    return got < MIN(wrote, want) - 1 || got > MAX(wrote, want) + 1;
+}
+
+/* The publish did not land where it should: write and nudge once more. */
+static void kh_retry(KhRamAbsState *s, int x, int y)
+{
+    if (s->trace) {
+        info_report("kh-ramabs: miss want=%d,%d wrote=%d,%d got=%d,%d",
+                    s->want_x, s->want_y, s->wrote_x, s->wrote_y, x, y);
+    }
+    /* A driver in step must never get a filler: that puts it out of step. */
+    if (s->ps2_resync && (kh_astray(x, s->wrote_x, s->want_x) ||
+                          kh_astray(y, s->wrote_y, s->want_y)) &&
+        kh_ps2_filler(s)) {
+        int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+
+        s->filler = true;
+        s->deadline = now + QUIET_MS;
+        timer_mod(s->timer, now + 2 * POLL_MS);
+        return;
+    }
+    kh_issue(s);
+}
+
 static void kh_probe_step(KhRamAbsState *s)
 {
     int x, y;
@@ -680,7 +733,7 @@ static void kh_probe_step(KhRamAbsState *s)
                      s->addr, s->want_x, s->want_y, x, y);
         return;
     }
-    kh_issue(s);
+    kh_retry(s, x, y);
 }
 
 static void kh_tick(void *opaque)
@@ -719,6 +772,7 @@ static void kh_tick(void *opaque)
          * stranded click; the missing release was only its symptom.
          */
         s->issued = false;
+        s->filler = false;
         if (s->have_btn) {
             s->stat_paused++;
             kh_release_btn(s, "paused=1");
@@ -727,6 +781,21 @@ static void kh_tick(void *opaque)
         return;
     }
 
+    if (s->filler) {
+        Object *mouse = object_resolve_path_type("", TYPE_PS2_MOUSE_DEVICE,
+                                                 NULL);
+
+        /* the guest must have moved for the filler before the next write */
+        if (mouse && !ps2_queue_empty(PS2_DEVICE(mouse)) &&
+            qemu_clock_get_ms(QEMU_CLOCK_REALTIME) < s->deadline) {
+            timer_mod(s->timer,
+                      qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + POLL_MS);
+            return;
+        }
+        s->filler = false;
+        kh_issue(s);
+        return;
+    }
     if (s->probing || s->issued || (s->have_target && s->published)) {
         kh_read_point(s, &x, &y);
         if ((x != s->want_x || y != s->want_y) &&
@@ -775,7 +844,7 @@ static void kh_tick(void *opaque)
         kh_release_btn(s, NULL);
         return;
     }
-    if (++s->publish_tries >= PUBLISH_TRIES) {
+    if (++s->publish_tries >= (s->ps2_resync ? 2 : 1) * PUBLISH_TRIES) {
         /*
          * The publish never took. Say so rather than pretending: an unknown
          * position is a legitimate answer and STAT reports it.
@@ -799,7 +868,7 @@ static void kh_tick(void *opaque)
         return;
     }
     s->stat_reissued++;
-    kh_issue(s);
+    kh_retry(s, x, y);
 }
 
 /* ------------------------------------------------------------------ */
@@ -865,20 +934,22 @@ static void kh_stat(KhRamAbsState *s, uint64_t seq)
         kh_send(s, "%" PRIu64 " OK addr=0x%" PRIx64 " layout=%s verified=%s "
                 "pos=%d,%d nudge=%d/%dpx refused=%" PRIu64 " reissued=%" PRIu64
                 " probefail=%" PRIu64 " converged=%" PRIu64 " gaveup=%" PRIu64
-                " paused=%" PRIu64 "\n",
+                " paused=%" PRIu64 " fillers=%" PRIu64 "\n",
                 seq, s->addr, s->layout, s->verified ? "yes" : "no",
                 s->pos_x, s->pos_y, s->nudge_units, s->nudge_px,
                 s->stat_refused, s->stat_reissued, s->stat_probe_fail,
-                s->stat_converged, s->stat_gaveup, s->stat_paused);
+                s->stat_converged, s->stat_gaveup, s->stat_paused,
+                s->stat_fillers);
     } else {
         kh_send(s, "%" PRIu64 " OK addr=0x%" PRIx64 " layout=%s verified=%s "
                 "pos=unknown nudge=%d/%dpx refused=%" PRIu64 " reissued=%"
                 PRIu64 " probefail=%" PRIu64 " converged=%" PRIu64 " gaveup=%" PRIu64
-                " paused=%" PRIu64 "\n",
+                " paused=%" PRIu64 " fillers=%" PRIu64 "\n",
                 seq, s->addr, s->layout, s->verified ? "yes" : "no",
                 s->nudge_units, s->nudge_px,
                 s->stat_refused, s->stat_reissued, s->stat_probe_fail,
-                s->stat_converged, s->stat_gaveup, s->stat_paused);
+                s->stat_converged, s->stat_gaveup, s->stat_paused,
+                s->stat_fillers);
     }
 }
 
@@ -1031,6 +1102,7 @@ static void kh_chr_event(void *opaque, QEMUChrEvent event)
         s->rx_len = 0;
         s->have_target = false;
         s->issued = false;
+        s->filler = false;
         s->have_btn = false;
         /* Nothing is known until this connection's own probe says so. */
         s->pos_known = false;
@@ -1040,6 +1112,7 @@ static void kh_chr_event(void *opaque, QEMUChrEvent event)
         s->connected = false;
         s->have_target = false;
         s->issued = false;
+        s->filler = false;
         s->have_btn = false;
         s->verified = false;
         s->probing = false;
@@ -1126,6 +1199,7 @@ static const Property kh_ramabs_props[] = {
     DEFINE_PROP_UINT32("height", KhRamAbsState, height, 768),
     DEFINE_PROP_INT32("nudge-units", KhRamAbsState, nudge_units, 2),
     DEFINE_PROP_INT32("nudge-px", KhRamAbsState, nudge_px, 1),
+    DEFINE_PROP_BOOL("ps2-resync", KhRamAbsState, ps2_resync, false),
     DEFINE_PROP_UINT32("settle-ms", KhRamAbsState, settle_ms, 24),
     DEFINE_PROP_BOOL("trace", KhRamAbsState, trace, false),
 };

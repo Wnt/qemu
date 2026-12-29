@@ -68,6 +68,7 @@ if have_user
 endif
 
 if have_system
+  stub_ss.add(files('ps2.c'))
   # Symbols that are only needed in some configurations.  Try not
   # adding more of these.  If the symbol is used in specific_ss,
   # in particular, consider defining a preprocessor macro via
