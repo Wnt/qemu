@@ -32,6 +32,12 @@ The museum commits do these things:
   tree does not have.
 - **KVM for old systems**: `-accel kvm,lenient-msrs=on`. An MSR that KVM does
   not know reads as 0 instead of faulting in the guest, for this machine alone.
+- **A checkpoint saved under TCG loads under KVM**: the busy bit of the task
+  register, the level of the timer's line in the PIC, and XSTATE_BV, without
+  which KVM clears the FPU.
+- **Port I/O of old drivers under KVM costs less**: a string instruction finds
+  its port once, and the Cirrus card maps its bank window only when the guest
+  has stopped moving it.
 - **Hooks in TCG** for a board that models its bus and caches cycle by cycle.
   They do nothing unless a machine asks for them.
 
