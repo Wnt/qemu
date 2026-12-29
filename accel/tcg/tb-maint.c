@@ -1211,6 +1211,36 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
 }
 
 /*
+ * Does a store to [start, last] have to be looked at in full?  True also when
+ * the page has no TB at all: the caller must then make the page writable.
+ */
+static bool page_range_has_tb__locked(PageDesc *p, tb_page_addr_t start,
+                                      tb_page_addr_t last)
+{
+    TranslationBlock *tb;
+    PageForEachNext n;
+
+    if (!p->first_tb) {
+        return true;
+    }
+    PAGE_FOR_EACH_TB(start, last, p, tb, n) {
+        tb_page_addr_t tb_start = tb_page_addr0(tb);
+        tb_page_addr_t tb_last = tb_start + tb->size - 1;
+
+        if (n == 0) {
+            tb_last = MIN(tb_last, tb_start | ~TARGET_PAGE_MASK);
+        } else {
+            tb_start = tb_page_addr1(tb);
+            tb_last = tb_start + (tb_last & ~TARGET_PAGE_MASK);
+        }
+        if (!(tb_last < start || tb_start > last)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
  * len must be <= 8 and start must be a multiple of len.
  * Called via softmmu_template.h when code areas are written to with
  * iothread mutex not held.
@@ -1222,7 +1252,21 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
 
     if (p) {
         ram_addr_t last = start + len - 1;
-        struct page_collection *pages = page_collection_lock(start, last);
+        struct page_collection *pages;
+        bool hit;
+
+        /*
+         * Most of these stores are data that shares a page with code.  The
+         * lock of this one page is enough to see that no TB is touched.
+         */
+        page_lock(p);
+        hit = page_range_has_tb__locked(p, start, last);
+        page_unlock(p);
+        if (!hit) {
+            return;
+        }
+
+        pages = page_collection_lock(start, last);
 
         tb_invalidate_phys_page_range__locked(cpu, pages, p,
                                               start, last, ra);
