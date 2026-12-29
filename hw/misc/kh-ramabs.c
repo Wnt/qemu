@@ -110,6 +110,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(KhRamAbsState, KH_RAMABS)
 #define TX_MAX          512
 #define PUBLISH_TRIES   6      /* re-issues before a target is given up on */
 #define WRITE_TRIES     64     /* read-back mismatches before it is no RAM  */
+#define POLL_MS         4      /* how often an issued publish is read back  */
 #define PROBE_TRIES     8      /* verification attempts before failing closed */
 
 /*
@@ -210,7 +211,7 @@ struct KhRamAbsState {
     uint32_t width, height;    /* surface bounds, for the sanity check      */
     int32_t nudge_units;       /* units injected to publish one write       */
     int32_t nudge_px;          /* pixels that many units are expected to move */
-    uint32_t settle_ms;        /* wait before the read-back                 */
+    uint32_t settle_ms;        /* how long a publish may take before retry  */
     bool trace;
 
     /* --- derived ------------------------------------------------------ */
@@ -272,6 +273,7 @@ struct KhRamAbsState {
     uint64_t stat_gaveup, stat_converged, stat_paused;
 
     QEMUTimer *timer;
+    int64_t deadline;          /* when the publish in flight is a miss      */
 };
 
 /* ------------------------------------------------------------------ */
@@ -482,6 +484,19 @@ static void kh_arm(KhRamAbsState *s)
     timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + s->settle_ms);
 }
 
+/*
+ * A publish is out: look for its arrival soon and often, and call it a miss
+ * only after settle-ms. The written value differs from the wanted one by the
+ * nudge, so finding the wanted one early is proof and not luck.
+ */
+static void kh_arm_poll(KhRamAbsState *s)
+{
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+
+    s->deadline = now + s->settle_ms;
+    timer_mod(s->timer, now + MIN(POLL_MS, s->settle_ms));
+}
+
 /* A write that did not land means the address is not writable guest RAM.
  * There is nothing to retry and nothing safe to assume, so stop writing. */
 static void kh_write_failed(KhRamAbsState *s)
@@ -567,7 +582,7 @@ static void kh_issue(KhRamAbsState *s)
                         "couple=%u try=%d", s->tgt_x, s->tgt_y, couple,
                         s->publish_tries);
         }
-        kh_arm(s);
+        kh_arm_poll(s);
         return;
     }
 
@@ -595,7 +610,7 @@ static void kh_issue(KhRamAbsState *s)
                     (dx / s->nudge_px) * s->nudge_units,
                     (dy / s->nudge_px) * s->nudge_units, s->publish_tries);
     }
-    kh_arm(s);
+    kh_arm_poll(s);
 }
 
 /*
@@ -712,6 +727,14 @@ static void kh_tick(void *opaque)
         return;
     }
 
+    if (s->probing || s->issued || (s->have_target && s->published)) {
+        kh_read_point(s, &x, &y);
+        if ((x != s->want_x || y != s->want_y) &&
+            qemu_clock_get_ms(QEMU_CLOCK_REALTIME) < s->deadline) {
+            timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + POLL_MS);
+            return;
+        }
+    }
     if (s->probing) {
         kh_probe_step(s);
         return;
@@ -722,9 +745,10 @@ static void kh_tick(void *opaque)
     /*
      * Written while stopped, never published. The guest is running now, so
      * publish it for real rather than reading back our own write and calling
-     * that arrival.
+     * that arrival. A target that came in behind a publish in flight is not
+     * this case: the read-back below settles that publish first.
      */
-    if (!s->published) {
+    if (!s->published && !s->issued) {
         s->publish_tries = 0;
         kh_issue(s);
         return;
@@ -886,9 +910,13 @@ static void kh_movea(KhRamAbsState *s, uint64_t seq, int x, int y)
          * A publish is in flight, so this target waits -- but it must not wait
          * on nothing. kh_arm is otherwise only reached through kh_issue, so
          * skipping the issue would also skip the arm and leave a target with no
-         * tick pending to resolve it.
+         * tick pending to resolve it. Never push a pending tick back: targets
+         * come faster than settle-ms, and the pointer then stood still for as
+         * long as the visitor kept moving, a window in a drag along with it.
          */
-        kh_arm(s);
+        if (!timer_pending(s->timer)) {
+            kh_arm(s);
+        }
     }
     kh_ok(s, seq);            /* acks on ACCEPT, never on arrival */
 }
