@@ -97,6 +97,14 @@ static void kvm_i8259_put(I8259CommonState *cs)
     kpic = &chip.chip.pic;
 
     kpic->last_irr = cs->last_irr;
+    if (cs->master) {
+        /*
+         * QEMU's own PIT holds IRQ0 high between two ticks, KVM's only pulses
+         * it. After a snapshot from the first, the pulse would be no edge, and
+         * KVM's PIT waits for the acknowledge of its first tick for ever.
+         */
+        kpic->last_irr &= ~1;
+    }
     kpic->irr = cs->irr;
     kpic->imr = cs->imr;
     kpic->isr = cs->isr;
