@@ -1016,7 +1016,13 @@ static void sun4u_obp_nvram_init(Nvram *nvram)
  * keeps them: a string is a length byte, its text and a zero; max is its
  * longest text, 0 for a boolean (0xff true). Byte 0 is a checksum, 0x17
  * XOR every byte from 0x10 on; diag-switch? (byte 1) is outside it.
+ *
+ * nvramrc is kept apart, at the end of the free space: its text and then its
+ * length, big-endian in two bytes, which OpenBoot has at 0x2bc as well.
  */
+#define SUN4U_OBP_NVRAMRC_LEN 0x2bc
+#define SUN4U_OBP_NVRAMRC_END 0x1cd6
+#define SUN4U_OBP_NVRAMRC_MAX 255
 #define SUN4U_OBP_NVRAM_SUM_START 0x10
 
 static const struct {
@@ -1027,20 +1033,55 @@ static const struct {
     { "diag-switch?", 0x001, 0 },
     { "boot-device", 0x2ca, 256 },
     { "boot-file", 0x3cc, 128 },
+    { "use-nvramrc?", 0x2be, 0 },
     { "auto-boot?", 0x5d3, 0 },
     { "input-device", 0x61a, 32 },
     { "output-device", 0x63c, 32 },
 };
 
+/* the checksum changes by what the bytes change */
+static void sun4u_obp_put(Nvram *nvram, uint32_t offset, const uint8_t *data,
+                          int size)
+{
+    NvramClass *k = NVRAM_GET_CLASS(nvram);
+    uint8_t sum = (k->read)(nvram, 0);
+
+    for (int i = 0; i < size; i++) {
+        if (offset + i >= SUN4U_OBP_NVRAM_SUM_START) {
+            sum ^= (k->read)(nvram, offset + i) ^ data[i];
+        }
+        (k->write)(nvram, offset + i, data[i]);
+    }
+    (k->write)(nvram, 0, sum);
+}
+
+static void sun4u_obp_set_nvramrc(Nvram *nvram, const char *text)
+{
+    size_t len = strlen(text);
+    uint8_t be[2] = { len >> 8, len };
+
+    if (len > SUN4U_OBP_NVRAMRC_MAX) {
+        warn_report("OpenBoot: nvramrc takes at most %d characters",
+                    SUN4U_OBP_NVRAMRC_MAX);
+        return;
+    }
+    sun4u_obp_put(nvram, SUN4U_OBP_NVRAMRC_LEN, be, 2);
+    sun4u_obp_put(nvram, SUN4U_OBP_NVRAMRC_END, be, 2);
+    sun4u_obp_put(nvram, SUN4U_OBP_NVRAMRC_END - len,
+                  (const uint8_t *)text, len);
+}
+
 static void sun4u_obp_set_var(Nvram *nvram, const char *name,
                               const char *value)
 {
-    NvramClass *k = NVRAM_GET_CLASS(nvram);
     uint8_t field[1 + 256 + 1] = { 0 };
     size_t len = strlen(value);
-    int i, j, size;
-    uint8_t sum;
+    int i, size;
 
+    if (!strcmp(name, "nvramrc")) {
+        sun4u_obp_set_nvramrc(nvram, value);
+        return;
+    }
     for (i = 0; i < ARRAY_SIZE(sun4u_obp_vars); i++) {
         if (!strcmp(sun4u_obp_vars[i].name, name)) {
             break;
@@ -1049,7 +1090,8 @@ static void sun4u_obp_set_var(Nvram *nvram, const char *name,
     if (i == ARRAY_SIZE(sun4u_obp_vars)) {
         warn_report("OpenBoot: -prom-env %s is not supported; it takes "
                     "diag-switch?, auto-boot?, boot-device, boot-file, "
-                    "input-device and output-device", name);
+                    "input-device, output-device, use-nvramrc? and nvramrc",
+                    name);
         return;
     }
     if (!sun4u_obp_vars[i].max) {
@@ -1070,17 +1112,7 @@ static void sun4u_obp_set_var(Nvram *nvram, const char *name,
         size = sun4u_obp_vars[i].max + 2;
     }
 
-    /* the checksum changes by what the field changes */
-    sum = (k->read)(nvram, 0);
-    for (j = 0; j < size; j++) {
-        uint32_t addr = sun4u_obp_vars[i].offset + j;
-
-        if (addr >= SUN4U_OBP_NVRAM_SUM_START) {
-            sum ^= (k->read)(nvram, addr) ^ field[j];
-        }
-        (k->write)(nvram, addr, field[j]);
-    }
-    (k->write)(nvram, 0, sum);
+    sun4u_obp_put(nvram, sun4u_obp_vars[i].offset, field, size);
 }
 
 /* -prom-env, and -boot d (cdrom) or n (net) as the boot-device */
