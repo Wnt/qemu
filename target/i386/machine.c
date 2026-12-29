@@ -382,6 +382,14 @@ static int cpu_post_load(void *opaque, int version_id)
         env->exception_injected = 1;
     }
 
+    /*
+     * TCG keeps no XSTATE_BV for a CPU without XSAVE. KVM would take the zero
+     * of its snapshot for "in the initial state" and clear the FPU.
+     */
+    if (kvm_enabled() && !(env->features[FEAT_1_ECX] & CPUID_EXT_XSAVE)) {
+        env->xstate_bv |= XSTATE_FP_MASK | XSTATE_SSE_MASK;
+    }
+
     env->fpstt = (env->fpus_vmstate >> 11) & 7;
     env->fpus = env->fpus_vmstate & ~0x3800;
     env->fptag_vmstate ^= 0xff;
