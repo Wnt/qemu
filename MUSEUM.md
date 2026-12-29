@@ -42,6 +42,8 @@ The museum commits do these things:
 - **Port I/O of old drivers under KVM costs less**: a string instruction finds
   its port once, and the Cirrus card maps its bank window only when the guest
   has stopped moving it.
+- **AC97** lets go of its interrupt line when only bits with their interrupt
+  disabled are left. BeOS R5 hung in its first sound without this.
 - **Hooks in TCG** for a board that models its bus and caches cycle by cycle.
   They do nothing unless a machine asks for them.
 
