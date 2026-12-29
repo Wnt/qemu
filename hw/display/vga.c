@@ -23,6 +23,11 @@
  */
 
 #include "qemu/osdep.h"
+#ifdef CONFIG_LINUX
+#include <sys/mman.h>
+#endif
+#include "qemu/bitmap.h"
+#include "qemu/error-report.h"
 #include "qemu/units.h"
 #include "system/reset.h"
 #include "system/ramblock.h"
@@ -145,21 +150,128 @@ static inline uint8_t sr_memory(VGACommonState *s, int idx)
     return s->vbe_keep_legacy_regs ? s->sr[idx] : sr(s, idx);
 }
 
+/*
+ * With KVM a new place for the RAM window at A0000 makes the kernel change its
+ * memory slots: 0.7 ms, and it forgets the mappings of all guest memory, which
+ * then fault in again one page at a time. A driver moves the bank for each few
+ * lines that it draws. So with vram_shared the slot stays as it is, on 64K of
+ * host memory that is a second mapping of the video memory, and only that
+ * mapping moves: the kernel drops at most 16 pages.
+ */
+#define VGA_WINDOW (64 * KiB)
+
+static void vga_window_init(VGACommonState *s, Object *obj)
+{
+#ifdef CONFIG_LINUX
+    int fd = s->vram_shared ? qemu_ram_get_fd(s->vram.ram_block) : -1;
+    void *ptr;
+
+    if (fd < 0) {
+        return;
+    }
+    ptr = mmap(NULL, VGA_WINDOW, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ptr == MAP_FAILED) {
+        return;
+    }
+    s->window_ptr = ptr;
+    s->window_fd = fd;
+    s->window_segs = bitmap_new(s->vram_size / VGA_WINDOW);
+    memory_region_init_ram_ptr(&s->window, obj, "vga.window", VGA_WINDOW, ptr);
+    memory_region_set_log(&s->window, true, DIRTY_MEMORY_VGA);
+    memory_region_set_enabled(&s->window, false);
+    memory_region_add_subregion_overlap(s->legacy_address_space, 0xa0000,
+                                        &s->window, 2);
+#endif
+}
+
+static void vga_window_move(VGACommonState *s, uint32_t offset)
+{
+#ifdef CONFIG_LINUX
+    if (s->window_offset != offset) {
+        if (mmap(s->window_ptr, VGA_WINDOW, PROT_READ | PROT_WRITE,
+                 MAP_SHARED | MAP_FIXED, s->window_fd, offset) == MAP_FAILED) {
+            error_report("vga: cannot map bank 0x%x: %s", offset,
+                         strerror(errno));
+            abort();
+        }
+        s->window_offset = offset;
+    }
+    set_bit(offset / VGA_WINDOW, s->window_segs);
+#endif
+}
+
+/*
+ * The dirty log of the window says which of its 16 pages were written, not
+ * through which bank: mark them in each bank shown since the last time.
+ */
+static void vga_window_sync(VGACommonState *s)
+{
+    unsigned long n = s->vram_size / VGA_WINDOW;
+    size_t page = qemu_real_host_page_size();
+    DirtyBitmapSnapshot *snap;
+    unsigned long i;
+    hwaddr off;
+
+    if (!s->window_ptr || bitmap_empty(s->window_segs, n)) {
+        return;
+    }
+    snap = memory_region_snapshot_and_clear_dirty(&s->window, 0, VGA_WINDOW,
+                                                  DIRTY_MEMORY_VGA);
+    for (off = 0; off < VGA_WINDOW; off += page) {
+        if (!memory_region_snapshot_get_dirty(&s->window, snap, off, page)) {
+            continue;
+        }
+        for (i = find_first_bit(s->window_segs, n); i < n;
+             i = find_next_bit(s->window_segs, n, i + 1)) {
+            memory_region_set_dirty(&s->vram, i * VGA_WINDOW + off, page);
+        }
+    }
+    g_free(snap);
+    bitmap_zero(s->window_segs, n);
+    if (s->window.enabled) {
+        set_bit(s->window_offset / VGA_WINDOW, s->window_segs);
+    }
+}
+
 static void vga_update_memory_access(VGACommonState *s)
 {
     hwaddr base, offset, size;
+    bool window;
 
     if (s->legacy_address_space == NULL) {
         return;
     }
 
+    window = s->window_ptr &&
+             (sr_memory(s, VGA_SEQ_PLANE_WRITE) & VGA_SR02_ALL_PLANES) ==
+             VGA_SR02_ALL_PLANES &&
+             (sr_memory(s, VGA_SEQ_MEMORY_MODE) & VGA_SR04_CHN_4M) &&
+             ((s->gr[VGA_GFX_MISC] >> 2) & 3) == 1 &&
+             QEMU_IS_ALIGNED(s->bank_offset, VGA_WINDOW);
+    if (window) {
+        assert(s->bank_offset + VGA_WINDOW <= s->vram_size);
+        vga_window_move(s, s->bank_offset);
+        s->plane_updated = 0xf;
+        if (s->window.enabled) {
+            return;
+        }
+    }
+
+    memory_region_transaction_begin();
+    if (s->window_ptr) {
+        if (s->window.enabled) {
+            s->plane_updated = 0xf;
+        }
+        memory_region_set_enabled(&s->window, window);
+    }
     if (s->has_chain4_alias) {
         memory_region_del_subregion(s->legacy_address_space, &s->chain4_alias);
         object_unparent(OBJECT(&s->chain4_alias));
         s->has_chain4_alias = false;
         s->plane_updated = 0xf;
     }
-    if ((sr_memory(s, VGA_SEQ_PLANE_WRITE) & VGA_SR02_ALL_PLANES) ==
+    if (!window &&
+        (sr_memory(s, VGA_SEQ_PLANE_WRITE) & VGA_SR02_ALL_PLANES) ==
         VGA_SR02_ALL_PLANES &&
         sr_memory(s, VGA_SEQ_MEMORY_MODE) & VGA_SR04_CHN_4M) {
         offset = 0;
@@ -190,6 +302,7 @@ static void vga_update_memory_access(VGACommonState *s)
                                             &s->chain4_alias, 2);
         s->has_chain4_alias = true;
     }
+    memory_region_transaction_commit();
 }
 
 static void vga_dumb_update_retrace_info(VGACommonState *s)
@@ -1335,7 +1448,8 @@ static void vga_draw_text(VGACommonState *s, int full_update)
         s->font_offsets[1] = offset;
         full_update = 1;
     }
-    if (s->plane_updated & (1 << 2) || s->has_chain4_alias) {
+    if (s->plane_updated & (1 << 2) || s->has_chain4_alias ||
+        (s->window_ptr && s->window.enabled)) {
         /* if the plane 2 was modified since the last display, it
            indicates the font may have been modified */
         s->plane_updated = 0;
@@ -2021,6 +2135,7 @@ static bool vga_update_display(void *opaque)
     int full_update, graphic_mode;
 
     qemu_flush_coalesced_mmio_buffer();
+    vga_window_sync(s);
 
     if (surface_bits_per_pixel(surface) == 0) {
         /* nothing to do */
@@ -2645,6 +2760,9 @@ MemoryRegion *vga_init_io(VGACommonState *s, Object *obj,
     memory_region_init_io(vga_mem, obj, &vga_mem_ops, s,
                           "vga-lowmem", 0x20000);
     memory_region_set_flush_coalesced(vga_mem);
+    if (s->legacy_address_space) {
+        vga_window_init(s, obj);
+    }
 
     return vga_mem;
 }

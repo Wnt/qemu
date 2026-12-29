@@ -33,6 +33,7 @@
 #include "hw/core/loader.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
+#include "system/kvm.h"
 #include "ui/console.h"
 #include "qom/object.h"
 
@@ -63,6 +64,7 @@ static void vga_isa_realizefn(DeviceState *dev, Error **errp)
     MemoryRegion *vga_io_memory;
     const MemoryRegionPortio *vga_ports, *vbe_ports;
 
+    s->vram_shared = kvm_enabled();
     if (!vga_common_init(s, OBJECT(dev), errp)) {
         return;
     }

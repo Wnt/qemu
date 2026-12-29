@@ -28,6 +28,7 @@
 #include "hw/pci/pci_device.h"
 #include "hw/core/qdev-properties.h"
 #include "migration/vmstate.h"
+#include "system/kvm.h"
 #include "vga_int.h"
 #include "ui/pixel_ops.h"
 #include "ui/console.h"
@@ -256,6 +257,7 @@ static void pci_std_vga_realize(PCIDevice *dev, Error **errp)
     bool edid = false;
 
     /* vga + console init */
+    s->vram_shared = kvm_enabled();
     if (!vga_common_init(s, OBJECT(dev), errp)) {
         return;
     }

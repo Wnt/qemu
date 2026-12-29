@@ -79,6 +79,16 @@ typedef struct VGACommonState {
     uint32_t latch;
     bool has_chain4_alias;
     MemoryRegion chain4_alias;
+    /*
+     * Set vram_shared before vga_common_init() under KVM, and the 64K window
+     * at A0000 is a second mapping of vram, see vga_window_init().
+     */
+    bool vram_shared;
+    MemoryRegion window;
+    void *window_ptr;
+    int window_fd;
+    uint32_t window_offset;
+    unsigned long *window_segs; /* banks shown since the last redraw */
     uint8_t sr_index;
     uint8_t sr[256];
     uint8_t sr_vbe[256];
@@ -161,7 +171,6 @@ typedef struct VGACommonState {
     bool partial_init;
     bool default_endian_fb;
     bool global_vmstate;
-    bool vram_shared;   /* a device maps the video memory a second time */
     /* hardware mouse cursor support */
     uint32_t invalidated_y_table[VGA_MAX_HEIGHT / 32];
     uint32_t hw_cursor_x;
