@@ -994,6 +994,107 @@ static void rp_engine_finish(RageProState *s)
     s->host_len = s->host_word = s->host_bit = 0;
 }
 
+/*
+ * The two rectangles a desktop is made of, a solid fill and a screen to
+ * screen copy, a row at a time: the same pixels as rp_engine_pixel() would
+ * draw. False, with nothing drawn, for every other operation and where one
+ * would leave the memory.
+ */
+static bool rp_engine_rect(RageProState *s)
+{
+    const uint32_t *r = s->regs;
+    RageProOp *op = &s->op;
+    uint32_t pw = r[DP_PIX_WIDTH], src = r[DP_SRC], dc = r[DST_CNTL];
+    unsigned dcode = pw & 0xf, bpp = bpp_of(dcode), bytes = bpp / 8;
+    unsigned fsrc = (src >> 8) & 7, w1 = r[SRC_WIDTH1] & 0x3fff;
+    int xdir = (dc & DST_X_DIR) ? 1 : -1, ydir = (dc & DST_Y_DIR) ? 1 : -1;
+    int64_t dpitch = (int64_t)(r[DST_OFF_PITCH] >> 22) * 8 * bytes;
+    int64_t spitch = (int64_t)(r[SRC_OFF_PITCH] >> 22) * 8 * bytes;
+    int64_t dbase = (int64_t)(r[DST_OFF_PITCH] & 0xfffff) * 8;
+    int64_t sbase = (int64_t)(r[SRC_OFF_PITCH] & 0xfffff) * 8;
+    int xa, xb, ya, yb, sxa, sya, syb;
+    bool copy = fsrc == SRC_BLIT;
+    uint32_t colour;
+    int64_t len;
+
+    if (op->line || bpp < 8 || dcode == 5 || ((src >> 16) & 3) ||
+        (src & 7) == SRC_HOST || ((r[DP_MIX] >> 16) & 0x1f) != 7 ||
+        (r[CLR_CMP_CNTL] & 7) ||
+        (r[DP_WRITE_MASK] & width_mask(bpp)) != width_mask(bpp) ||
+        (!copy && fsrc != SRC_FRGD && fsrc != SRC_BKGD)) {
+        return false;
+    }
+    if (copy && ((r[SRC_CNTL] & (SRC_LINEAR_EN | SRC_PATT_EN)) ||
+                 bpp_of((pw >> 8) & 0xf) != bpp || (w1 && w1 < op->width))) {
+        return false;
+    }
+
+    /* the rectangle, its corners in rising order, inside the scissors */
+    xa = xdir > 0 ? op->x0 : op->x0 - (int)op->width + 1;
+    ya = ydir > 0 ? op->y : op->y - (int)op->height + 1;
+    xb = xa + (int)op->width - 1;
+    yb = ya + (int)op->height - 1;
+    /* the source pixel of (xa, ya) */
+    sxa = xdir > 0 ? op->sx : op->sx - (int)op->width + 1;
+    sya = ydir > 0 ? op->sy : op->sy - (int)op->height + 1;
+    sxa -= xa;
+    sya -= ya;
+    xa = MAX(MAX(xa, sext(r[SC_LEFT], 14)), 0);
+    xb = MIN(xb, sext(r[SC_RIGHT], 14));
+    ya = MAX(MAX(ya, sext(r[SC_TOP], 15)), 0);
+    yb = MIN(yb, sext(r[SC_BOTTOM], 15));
+    if (xa > xb || ya > yb) {
+        rp_engine_finish(s);
+        return true;
+    }
+    sxa += xa;
+    syb = sya + yb;
+    sya += ya;
+    len = (int64_t)(xb - xa + 1) * bytes;
+    if (dbase + yb * dpitch + xa * (int64_t)bytes + len > s->vram_size ||
+        (copy && (sxa < 0 || sya < 0 ||
+                  sbase + syb * spitch + sxa * (int64_t)bytes + len >
+                  s->vram_size))) {
+        return false;
+    }
+
+    colour = fsrc == SRC_BKGD ? r[DP_BKGD_CLR] : r[DP_FRGD_CLR];
+    for (int i = 0; i <= yb - ya; i++) {
+        int row = ydir > 0 ? i : yb - ya - i;
+        int64_t to = dbase + (ya + row) * dpitch + xa * (int64_t)bytes;
+        uint8_t *d = s->vram_ptr + to;
+
+        if (copy) {
+            const uint8_t *f = s->vram_ptr + sbase + (sya + row) * spitch +
+                               sxa * (int64_t)bytes;
+
+            if (xdir > 0 ? (d > f && d < f + len) : (d < f && f < d + len)) {
+                /* the copy reads what it has just written */
+                for (int64_t x = 0; x < len; x += bytes) {
+                    int64_t at = xdir > 0 ? x : len - bytes - x;
+
+                    memcpy(d + at, f + at, bytes);
+                }
+            } else {
+                memmove(d, f, len);
+            }
+        } else if (bytes == 4) {
+            for (int64_t x = 0; x < len; x += 4) {
+                stl_le_p(d + x, colour);
+            }
+        } else if (bytes == 2) {
+            for (int64_t x = 0; x < len; x += 2) {
+                stw_le_p(d + x, colour);
+            }
+        } else {
+            memset(d, colour, len);
+        }
+        rp_mark(s, to, to + len);
+    }
+    rp_engine_finish(s);
+    return true;
+}
+
 /* Draws until the operation is done or needs host data that has not come */
 static void rp_engine_run(RageProState *s)
 {
@@ -1116,7 +1217,11 @@ static void rp_engine_start(RageProState *s, bool line)
                  "not equal: ignored");
     }
     op->active = true;
-    rp_engine_run(s);
+    if (!rp_engine_rect(s)) {
+        rp_engine_run(s);
+    } else {
+        rp_flush_dirty(s);
+    }
 }
 
 static void rp_engine_write(RageProState *s, unsigned index, uint32_t v)
