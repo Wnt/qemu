@@ -38,6 +38,7 @@
 #include "qemu/module.h"
 #include "qemu/units.h"
 #include "qemu/log.h"
+#include "system/kvm.h"
 #include "system/reset.h"
 #include "qapi/error.h"
 #include "trace.h"
@@ -204,6 +205,10 @@ static uint8_t rop_to_index[256];
 
 static void cirrus_bitblt_reset(CirrusVGAState *s);
 static void cirrus_update_memory_access(CirrusVGAState *s);
+/* byte accesses to a trapped VRAM window before it is mapped again (KVM) */
+#define CIRRUS_REMAP_AFTER 64
+
+static void cirrus_remap_tick(CirrusVGAState *s);
 
 /***************************************
  *
@@ -2112,6 +2117,7 @@ static uint64_t cirrus_vga_mem_read(void *opaque,
             }
             bank_offset &= s->cirrus_addr_mask;
             val = *(s->vga.vram_ptr + bank_offset);
+            cirrus_remap_tick(s);
         } else
             val = 0xff;
     } else if (addr >= 0x18000 && addr < 0x18100) {
@@ -2152,6 +2158,7 @@ static void cirrus_vga_mem_write(void *opaque,
             }
         } else {
             /* video memory */
+            cirrus_remap_tick(s);
             bank_index = addr >> 15;
             bank_offset = addr & 0x7fff;
             if (bank_offset < s->cirrus_bank_limit[bank_index]) {
@@ -2483,6 +2490,7 @@ static uint64_t cirrus_linear_read(void *opaque, hwaddr addr,
         }
         addr &= s->cirrus_addr_mask;
         ret = *(s->vga.vram_ptr + addr);
+        cirrus_remap_tick(s);
     }
 
     return ret;
@@ -2508,6 +2516,7 @@ static void cirrus_linear_write(void *opaque, hwaddr addr,
         }
     } else {
         /* video memory */
+        cirrus_remap_tick(s);
         if ((s->vga.gr[0x0B] & 0x14) == 0x14) {
             addr <<= 4;
         } else if (s->vga.gr[0x0B] & 0x02) {
@@ -2588,6 +2597,21 @@ static void map_linear_vram_bank(CirrusVGAState *s, unsigned bank)
     memory_region_set_alias_offset(mr, s->cirrus_bank_base[bank]);
 }
 
+/* the VRAM mapping the registers ask for is the one the guest has now */
+static bool linear_vram_is_current(CirrusVGAState *s)
+{
+    if (s->bustype == CIRRUS_BUSTYPE_PCI && !s->linear_vram) {
+        return false;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (!s->cirrus_bank[i].enabled ||
+            s->cirrus_bank[i].alias_offset != s->cirrus_bank_base[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void map_linear_vram(CirrusVGAState *s)
 {
     if (s->bustype == CIRRUS_BUSTYPE_PCI && !s->linear_vram) {
@@ -2627,13 +2651,39 @@ static void cirrus_update_memory_access(CirrusVGAState *s)
 
         mode = s->vga.gr[0x05] & 0x7;
         if (mode < 4 || mode > 5 || ((s->vga.gr[0x0B] & 0x4) == 0)) {
-            map_linear_vram(s);
+            /*
+             * Under KVM each mapping change makes the kernel rebuild the
+             * guest's page tables, which costs far more than a few trapped
+             * writes.  A driver that draws text starts a CPU-to-screen blit
+             * or moves the bank for each glyph.  So leave the window trapped
+             * (always correct, and coalesced) until the guest has touched it
+             * CIRRUS_REMAP_AFTER times without another change.
+             */
+            if (kvm_enabled() && (s->vga.sr[0x07] & 0x01) &&
+                !linear_vram_is_current(s)) {
+                unmap_linear_vram(s);
+                s->remap_countdown = CIRRUS_REMAP_AFTER;
+            } else {
+                s->remap_countdown = 0;
+                map_linear_vram(s);
+            }
         } else {
         generic_io:
+            s->remap_countdown = 0;
             unmap_linear_vram(s);
         }
     }
     memory_region_transaction_commit();
+}
+
+/* One trapped access to video memory that could have been a mapped one */
+static void cirrus_remap_tick(CirrusVGAState *s)
+{
+    if (s->remap_countdown && --s->remap_countdown == 0) {
+        memory_region_transaction_begin();
+        map_linear_vram(s);
+        memory_region_transaction_commit();
+    }
 }
 
 
