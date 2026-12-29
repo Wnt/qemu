@@ -540,11 +540,18 @@ static uint8_t csc_convert(HPNeptuneVideoState *s, int k, uint32_t tag,
         n[c] = v >> 4;
         f[c] = v & 15;
     }
-    for (uint32_t st = 1; st <= 16; st++) {
+    /* the corner changes only after a sample that is one of the fractions */
+    for (uint32_t st = 1, last; st <= 16; st = last + 1) {
         uint32_t w = csc_node(s, t, n[0] + (f[0] >= st), n[1] + (f[1] >= st),
                               n[2] + (f[2] >= st));
 
-        sum += (w >> (24 - 8 * k)) & 0xff;
+        last = 16;
+        for (int c = 0; c < 3; c++) {
+            if (f[c] >= st) {
+                last = MIN(last, f[c]);
+            }
+        }
+        sum += (last - st + 1) * ((w >> (24 - 8 * k)) & 0xff);
     }
     return csc_byte(s, 0x2000 + 0x400 * k + 0x100 * t + ((sum + 8) >> 4));
 }
@@ -865,6 +872,41 @@ static void jpegd_csc(HPNeptuneVideoState *s, uint8_t *R, uint8_t *G,
 }
 
 /*
+ * How many pixels from x on (up to xe) have the colour and the tag of pixel
+ * x. Looked at eight at a time: a page is mostly paper and solid ink, and
+ * the printer's clock stands still for as long as this takes. tr: the row's
+ * tags, four pixels a byte from the left, or NULL; tw: its bytes, tag 0
+ * behind them.
+ */
+static uint32_t same_pixels(const uint8_t *r, const uint8_t *g,
+                            const uint8_t *b, const uint8_t *tr, uint32_t tw,
+                            uint32_t t, uint32_t x, uint32_t xe)
+{
+    const uint64_t ones = 0x0101010101010101ull;
+    const uint64_t r8 = r[x] * ones, g8 = g[x] * ones, b8 = b[x] * ones;
+    uint32_t n = x + 1;
+
+    while (n < xe) {
+        uint32_t i = n >> 2;
+
+        if (!(n & 7) && n + 8 <= xe &&
+            !((ldq_he_p(r + n) ^ r8) | (ldq_he_p(g + n) ^ g8) |
+              (ldq_he_p(b + n) ^ b8)) &&
+            (!tr || ((i < tw ? tr[i] : 0) == t * 0x55 &&
+                     (i + 1 < tw ? tr[i + 1] : 0) == t * 0x55))) {
+            n += 8;
+            continue;
+        }
+        if (r[n] != r[x] || g[n] != g[x] || b[n] != b[x] ||
+            (tr && (i < tw ? (tr[i] >> (6 - 2 * (n & 3))) & 3 : 0) != t)) {
+            break;
+        }
+        n++;
+    }
+    return n - x;
+}
+
+/*
  * decode one strip into colour k at (row0, x0), each pixel through the CSC
  * table of its tag (tg NULL: tag 0); returns bytes consumed
  */
@@ -883,6 +925,8 @@ static size_t band_strip(HPNeptuneVideoState *s, int k, const uint8_t *in,
     VColour *rgbc = s->capture_rgb && s->capture_dir && k == 0 ? &s->rgb : NULL;
     uint32_t last_key = 0;
     uint8_t last_v = 0;
+    uint32_t seen[256] = { 0 };     /* colours converted already, by hash */
+    uint8_t seen_v[256];
     bool jcsc = jpegd_csc_on(s);
 
     if (!qgf_head(in, len, pos, &w, &rows, &np, &mode, &plen)) {
@@ -912,7 +956,10 @@ static size_t band_strip(HPNeptuneVideoState *s, int k, const uint8_t *in,
         colour_grow(tagc, row0 + rows);
     }
     for (r = 0; r < rows; r++) {
-        for (p = 0; p < np; p++) {
+        /* one row of a mode 1 stream is four rows of the page */
+        const bool again = mode == 1 && (r & 3);
+
+        for (p = 0; p < np && !again; p++) {
             uint8_t *row = rgb + (size_t)p * w;
 
             if (mode == 0) {
@@ -928,12 +975,61 @@ static size_t band_strip(HPNeptuneVideoState *s, int k, const uint8_t *in,
                 if (base + bw > end) {
                     return 0;
                 }
-                for (x = 0; x < w; x++) {
+                for (x = 0; x + 4 <= w; x += 4) {
+                    stl_he_p(row + x, in[base + x / 4] * 0x01010101u);
+                }
+                for (; x < w; x++) {
                     row[x] = in[base + x / 4];
                 }
             }
         }
         if (row0 + r >= c->cap_rows) {
+            continue;
+        }
+        if (!rgbc && !jcsc) {
+            const uint8_t *Rp = rgb, *Gp = np > 1 ? rgb + w : Rp,
+                          *Bp = np > 2 ? rgb + 2 * (size_t)w : Rp;
+            const uint8_t *tr = tg && r < tg->rows ?
+                                tg->b + (size_t)r * tg->w : NULL;
+            uint32_t xe = x0 < c->stride ?
+                          MIN(clip_r, c->stride - x0 + clip_l) : clip_l, n;
+            const uint8_t *above = again && tr ? tr - tg->w : NULL;
+            uint8_t *out = c->pix + (size_t)(row0 + r) * c->stride + x0;
+            uint8_t *tout = tagc && row0 + r < tagc->cap_rows ?
+                            tagc->pix + (size_t)(row0 + r) * tagc->stride + x0
+                            : NULL;
+
+            if (again && xe > clip_l && (!tg || (r >= tg->rows && r - 1 >=
+                                                 tg->rows) ||
+                                         (tr && !memcmp(tr, above, tg->w)))) {
+                memcpy(out, out - c->stride, xe - clip_l);
+                if (tout && x0 < tagc->stride) {
+                    memcpy(tout, tout - tagc->stride,
+                           MIN(xe - clip_l, tagc->stride - x0));
+                }
+                continue;
+            }
+            for (x = clip_l; x < xe; x += n) {
+                uint32_t t = tr && (x >> 2) < tg->w ?
+                             (tr[x >> 2] >> (6 - 2 * (x & 3))) & 3 : 0;
+                uint32_t key = 1u << 31 | t << 24 | Rp[x] << 16 |
+                               Gp[x] << 8 | Bp[x];
+
+                uint32_t h = (key * 0x9e3779b1u) >> 24;
+
+                if (seen[h] != key) {
+                    seen[h] = key;
+                    seen_v[h] = tables ?
+                                csc_convert(s, cb, t, Rp[x], Gp[x], Bp[x]) :
+                                naive_convert(cb, Rp[x], Gp[x], Bp[x]);
+                }
+                n = same_pixels(Rp, Gp, Bp, tr, tr ? tg->w : 0, t, x, xe);
+                memset(out + x - clip_l, seen_v[h], n);
+                if (tout && x0 + x - clip_l < tagc->stride) {
+                    memset(tout + x - clip_l, t,
+                           MIN(n, tagc->stride - (x0 + x - clip_l)));
+                }
+            }
             continue;
         }
         for (x = clip_l; x < clip_r && x0 + x - clip_l < c->stride; x++) {
