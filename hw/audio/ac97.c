@@ -206,20 +206,13 @@ static void update_sr(AC97LinkState *s, AC97BusMasterRegs *r, uint32_t new_sr)
     uint32_t masks[] = {GS_PIINT, GS_POINT, GS_MINT};
 
     if (new_mask ^ old_mask) {
-        /** @todo is IRQ deasserted when only one of status bits is cleared? */
-        if (!new_mask) {
-            event = 1;
-            level = 0;
-        } else {
-            if ((new_mask & SR_LVBCI) && (r->cr & CR_LVBIE)) {
-                event = 1;
-                level = 1;
-            }
-            if ((new_mask & SR_BCIS) && (r->cr & CR_IOCE)) {
-                event = 1;
-                level = 1;
-            }
-        }
+        /*
+         * The line follows the status bits whose interrupt is enabled.  A bit
+         * left set with its interrupt disabled must not hold the line up.
+         */
+        event = 1;
+        level = ((new_mask & SR_LVBCI) && (r->cr & CR_LVBIE)) ||
+                ((new_mask & SR_BCIS) && (r->cr & CR_IOCE));
     }
 
     r->sr = new_sr;
