@@ -56,6 +56,7 @@ struct SB16State {
 
     AudioBackend *audio_be;
     qemu_irq pic;
+    bool reset_irq;
     uint32_t irq;
     uint32_t dma;
     uint32_t hdma;
@@ -915,7 +916,7 @@ static void reset (SB16State *s)
 {
     if (!(s->mixer_regs[0x82] & 4)) {
         qemu_irq_lower(s->pic);
-        if (s->dma_auto) {
+        if (s->dma_auto && s->reset_irq) {
             qemu_irq_raise(s->pic);
             qemu_irq_lower(s->pic);
         }
@@ -1476,6 +1477,12 @@ static const Property sb16_properties[] = {
     DEFINE_PROP_UINT32 ("irq",     SB16State, irq,  5),
     DEFINE_PROP_UINT32 ("dma",     SB16State, dma,  1),
     DEFINE_PROP_UINT32 ("dma16",   SB16State, hdma, 5),
+    /*
+     * A DSP reset after auto-init DMA pulses the interrupt line. A real card
+     * does not; the driver of Rhapsody counts the pulse as a finished block
+     * and from then on clears the block that is being played.
+     */
+    DEFINE_PROP_BOOL("reset-irq", SB16State, reset_irq, true),
 };
 
 static void sb16_class_initfn(ObjectClass *klass, const void *data)
