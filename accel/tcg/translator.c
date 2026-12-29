@@ -220,14 +220,16 @@ static bool tb_inline_lookup_enabled(void)
 /*
  * The jump cache probe of helper_lookup_tb_ptr, inline: hash @pc, and if
  * the entry holds a live TB for it with this TB's cs_base, flags and
- * cflags, jump to it; otherwise call the helper.
+ * cflags, jump to it; otherwise call the helper.  @cs_base is the cs_base
+ * to look for when it is not this TB's own (SPARC: npc), or NULL.
  *
  * The caller guarantees that get_tb_cpu_state() still returns this TB's
- * cs_base and flags.  This TB's cflags must be ordinary, so that they are
- * what curr_cflags() returns: icount, single-stepping, breakpoints on the
- * page, plugins and exec logging all take the helper.
+ * flags, and @cs_base or this TB's.  This TB's cflags must be ordinary, so
+ * that they are what curr_cflags() returns: icount, single-stepping,
+ * breakpoints on the page, plugins and exec logging all take the helper.
  */
-void translator_lookup_and_goto_ptr(DisasContextBase *db, TCGv_i64 pc)
+void translator_lookup_and_goto_ptr_cs(DisasContextBase *db, TCGv_i64 pc,
+                                       TCGv_i64 cs_base)
 {
 #ifdef CONFIG_SOFTMMU
     const TranslationBlock *tb = db->tb;
@@ -280,7 +282,11 @@ void translator_lookup_and_goto_ptr(DisasContextBase *db, TCGv_i64 pc)
     tcg_gen_ld_i32(b, jc, offsetof(CPUJumpCache, gen));
     tcg_gen_brcond_i32(TCG_COND_NE, a, b, miss);
     tcg_gen_ld_i64(t, next, offsetof(TranslationBlock, cs_base));
-    tcg_gen_brcondi_i64(TCG_COND_NE, t, tb->cs_base, miss);
+    if (cs_base) {
+        tcg_gen_brcond_i64(TCG_COND_NE, t, cs_base, miss);
+    } else {
+        tcg_gen_brcondi_i64(TCG_COND_NE, t, tb->cs_base, miss);
+    }
     tcg_gen_ld_i32(a, next, offsetof(TranslationBlock, flags));
     tcg_gen_brcondi_i32(TCG_COND_NE, a, tb->flags, miss);
     tcg_gen_ld_i32(a, next, offsetof(TranslationBlock, cflags));
@@ -291,6 +297,11 @@ void translator_lookup_and_goto_ptr(DisasContextBase *db, TCGv_i64 pc)
     gen_set_label(miss);
 #endif
     tcg_gen_lookup_and_goto_ptr();
+}
+
+void translator_lookup_and_goto_ptr(DisasContextBase *db, TCGv_i64 pc)
+{
+    translator_lookup_and_goto_ptr_cs(db, pc, NULL);
 }
 
 void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,

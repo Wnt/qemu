@@ -175,6 +175,10 @@ bool translator_use_goto_tb(DisasContextBase *db, vaddr dest);
  */
 void translator_lookup_and_goto_ptr(DisasContextBase *db, TCGv_i64 pc);
 
+/* The same for a target whose cs_base goes with the PC: it is @cs_base */
+void translator_lookup_and_goto_ptr_cs(DisasContextBase *db, TCGv_i64 pc,
+                                       TCGv_i64 cs_base);
+
 /**
  * translator_io_start
  * @db: Disassembly context

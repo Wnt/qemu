@@ -739,10 +739,46 @@ static void sparc_cpu_synchronize_from_tb(CPUState *cs,
     cpu->env.npc = tb->cs_base;
 }
 
+static int sparc_cpu_mmu_index(CPUState *cs, bool ifetch)
+{
+    CPUSPARCState *env = cpu_env(cs);
+
+#ifndef TARGET_SPARC64
+    if ((env->mmuregs[0] & MMU_E) == 0) { /* MMU disabled */
+        return MMU_PHYS_IDX;
+    } else if (ifetch && (env->def.features & CPU_FEATURE_BOOT_MODE_IFETCH) &&
+               (env->mmuregs[0] & env->def.mmu_bm)) {
+        /*
+         * SuperSPARC boot mode: instruction fetches go to the boot PROM
+         * whether the MMU is enabled or not (get_physical_address() maps
+         * them there); data accesses are translated as usual.
+         */
+        return MMU_PHYS_IDX;
+    } else {
+        return env->psrs;
+    }
+#else
+    /* IMMU or DMMU disabled.  */
+    if (ifetch
+        ? (env->lsu & IMMU_E) == 0 || (env->pstate & PS_RED) != 0
+        : (env->lsu & DMMU_E) == 0) {
+        return MMU_PHYS_IDX;
+    } else if (cpu_hypervisor_mode(env)) {
+        return MMU_PHYS_IDX;
+    } else if (env->tl > 0) {
+        return MMU_NUCLEUS_IDX;
+    } else if (cpu_supervisor_mode(env)) {
+        return MMU_KERNEL_IDX;
+    } else {
+        return MMU_USER_IDX;
+    }
+#endif
+}
+
 static TCGTBCPUState sparc_get_tb_cpu_state(CPUState *cs)
 {
     CPUSPARCState *env = cpu_env(cs);
-    uint32_t flags = cpu_mmu_index(cs, false);
+    uint32_t flags = sparc_cpu_mmu_index(cs, false);
 
 #ifndef CONFIG_USER_ONLY
     if (cpu_supervisor_mode(env)) {
@@ -819,42 +855,6 @@ static bool sparc_cpu_has_work(CPUState *cs)
            cpu_interrupts_enabled(cpu_env(cs));
 }
 #endif /* !CONFIG_USER_ONLY */
-
-static int sparc_cpu_mmu_index(CPUState *cs, bool ifetch)
-{
-    CPUSPARCState *env = cpu_env(cs);
-
-#ifndef TARGET_SPARC64
-    if ((env->mmuregs[0] & MMU_E) == 0) { /* MMU disabled */
-        return MMU_PHYS_IDX;
-    } else if (ifetch && (env->def.features & CPU_FEATURE_BOOT_MODE_IFETCH) &&
-               (env->mmuregs[0] & env->def.mmu_bm)) {
-        /*
-         * SuperSPARC boot mode: instruction fetches go to the boot PROM
-         * whether the MMU is enabled or not (get_physical_address() maps
-         * them there); data accesses are translated as usual.
-         */
-        return MMU_PHYS_IDX;
-    } else {
-        return env->psrs;
-    }
-#else
-    /* IMMU or DMMU disabled.  */
-    if (ifetch
-        ? (env->lsu & IMMU_E) == 0 || (env->pstate & PS_RED) != 0
-        : (env->lsu & DMMU_E) == 0) {
-        return MMU_PHYS_IDX;
-    } else if (cpu_hypervisor_mode(env)) {
-        return MMU_PHYS_IDX;
-    } else if (env->tl > 0) {
-        return MMU_NUCLEUS_IDX;
-    } else if (cpu_supervisor_mode(env)) {
-        return MMU_KERNEL_IDX;
-    } else {
-        return MMU_USER_IDX;
-    }
-#endif
-}
 
 static char *sparc_cpu_type_name(const char *cpu_model)
 {

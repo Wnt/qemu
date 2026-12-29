@@ -388,6 +388,20 @@ static bool use_goto_tb(DisasContext *s, target_ulong pc, target_ulong npc)
            translator_use_goto_tb(&s->base, npc);
 }
 
+/*
+ * To the TB at cpu_pc and cpu_npc, which are up to date. An insn that
+ * changes what sparc_get_tb_cpu_state() makes the flags of ends the TB
+ * with DISAS_EXIT, so here they are still this TB's.
+ */
+static void gen_lookup_tb(DisasContext *s)
+{
+    TCGv_i64 pc = tcg_temp_new_i64(), npc = tcg_temp_new_i64();
+
+    tcg_gen_extu_tl_i64(pc, cpu_pc);
+    tcg_gen_extu_tl_i64(npc, cpu_npc);
+    translator_lookup_and_goto_ptr_cs(&s->base, pc, npc);
+}
+
 static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx,
                         target_ulong pc, target_ulong npc)
 {
@@ -401,7 +415,7 @@ static void gen_goto_tb(DisasContext *s, unsigned tb_slot_idx,
         /* jump to another page: we can use an indirect jump */
         tcg_gen_movi_tl(cpu_pc, pc);
         tcg_gen_movi_tl(cpu_npc, npc);
-        tcg_gen_lookup_and_goto_ptr();
+        gen_lookup_tb(s);
     }
 }
 
@@ -7779,7 +7793,7 @@ static void sparc_tr_tb_stop(DisasContextBase *dcbase, CPUState *cs)
             tcg_gen_movi_tl(cpu_npc, dc->npc);
         }
         if (may_lookup) {
-            tcg_gen_lookup_and_goto_ptr();
+            gen_lookup_tb(dc);
         } else {
             tcg_gen_exit_tb(NULL, 0);
         }
