@@ -34,6 +34,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/cutils.h"
 #include "qemu/module.h"
 #include "qemu/units.h"
 #include "qemu/log.h"
@@ -2875,6 +2876,26 @@ static int cirrus_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static bool cirrus_hidden_palette_needed(void *opaque)
+{
+    CirrusVGAState *s = opaque;
+
+    return !buffer_is_zero(s->cirrus_hidden_palette,
+                           sizeof(s->cirrus_hidden_palette));
+}
+
+/* The colours of the hardware cursor; it was all black after a restore */
+static const VMStateDescription vmstate_cirrus_hidden_palette = {
+    .name = "cirrus_vga/hidden_palette",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cirrus_hidden_palette_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BUFFER(cirrus_hidden_palette, CirrusVGAState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_cirrus_vga = {
     .name = "cirrus_vga",
     .version_id = 2,
@@ -2911,6 +2932,10 @@ const VMStateDescription vmstate_cirrus_vga = {
         /* XXX: we do not save the bitblt state - we assume we do not save
            the state when the blitter is active */
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_cirrus_hidden_palette,
+        NULL
     }
 };
 
