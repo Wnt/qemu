@@ -3138,17 +3138,72 @@ void kvm_set_sigmask_len(KVMState *s, unsigned int sigmask_len)
     s->sigmask_len = sigmask_len;
 }
 
+/*
+ * "rep ins" and "rep outs" bring up to a page in one exit, all for one port:
+ * the disk driver of a system that knows no DMA. Look the port up once.
+ */
+static bool kvm_handle_io_rep(uint16_t port, MemTxAttrs attrs, uint8_t *ptr,
+                              int direction, int size, uint32_t count)
+{
+    bool is_write = direction == KVM_EXIT_IO_OUT;
+    bool release_lock = false;
+    hwaddr addr, len = size;
+    MemoryRegion *mr;
+    uint32_t i;
+
+    RCU_READ_LOCK_GUARD();
+    mr = address_space_translate(&address_space_io, port, &addr, &len,
+                                 is_write, attrs);
+    if (len != size || memory_access_is_direct(mr, is_write, attrs) ||
+        memory_access_size(mr, size, addr) != size) {
+        return false;
+    }
+    if (!bql_locked()) {
+        bql_lock();
+        release_lock = true;
+    }
+    for (i = 0; i < count; i++, ptr += size) {
+        uint64_t val;
+
+        if (is_write) {
+            val = ldn_he_p(ptr, size);
+            memory_region_dispatch_write(mr, addr, val, size_memop(size),
+                                         attrs);
+        } else {
+            memory_region_dispatch_read(mr, addr, &val, size_memop(size),
+                                        attrs);
+            stn_he_p(ptr, size, val);
+        }
+    }
+    if (release_lock) {
+        bql_unlock();
+    }
+    return true;
+}
+
 static void kvm_handle_io(uint16_t port, MemTxAttrs attrs, void *data, int direction,
                           int size, uint32_t count)
 {
     int i;
     uint8_t *ptr = data;
+    bool release_lock = false;
 
+    if (count > 1 && kvm_handle_io_rep(port, attrs, data, direction, size,
+                                       count)) {
+        return;
+    }
+    if (count > 1 && !bql_locked()) {
+        bql_lock();
+        release_lock = true;
+    }
     for (i = 0; i < count; i++) {
         address_space_rw(&address_space_io, port, attrs,
                          ptr, size,
                          direction == KVM_EXIT_IO_OUT);
         ptr += size;
+    }
+    if (release_lock) {
+        bql_unlock();
     }
 }
 
