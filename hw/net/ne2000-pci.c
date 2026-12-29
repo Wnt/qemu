@@ -83,6 +83,7 @@ static void pci_ne2000_exit(PCIDevice *pci_dev)
     NE2000State *s = &d->ne2000;
 
     qemu_del_nic(s->nic);
+    ne2000_cleanup_unread(s);
     qemu_free_irq(s->irq);
 }
 

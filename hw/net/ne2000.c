@@ -24,6 +24,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/timer.h"
 #include "net/eth.h"
 #include "qemu/module.h"
 #include "system/memory.h"
@@ -150,6 +151,44 @@ static void ne2000_update_irq(NE2000State *s)
            isr ? 1 : 0, s->isr, s->imr);
 #endif
     qemu_set_irq(s->irq, (isr != 0));
+}
+
+/* Has the driver left a packet in the receive ring? */
+static bool ne2000_unread(NE2000State *s)
+{
+    unsigned int next = (s->boundary + 1) << 8;
+
+    if (s->cmd & E8390_STOP || s->stop <= s->start) {
+        return false;
+    }
+    if (next >= s->stop) {
+        next = s->start;
+    }
+    /* Drivers keep the boundary one page behind what they read next. */
+    return next != s->curpag << 8 && s->boundary != s->curpag;
+}
+
+/*
+ * A driver reads the ring until it is empty and then acknowledges
+ * ENISR_RX (Linux 8390.c does). A packet that arrives between the two
+ * steps loses its interrupt, and it stays in the ring until the next
+ * packet comes. A real wire is seldom that quick, but slirp sends an ACK
+ * and the next data segment back to back, and then waits for the answer:
+ * 1.5 seconds, until it sends the segment again.
+ *
+ * So an acknowledge with a packet still in the ring starts this timer,
+ * which gives a driver that acknowledges first the time to read it.
+ */
+#define NE2000_UNREAD_NS (1 * SCALE_MS)
+
+static void ne2000_unread_timer(void *opaque)
+{
+    NE2000State *s = opaque;
+
+    if (ne2000_unread(s)) {
+        s->isr |= ENISR_RX;
+        ne2000_update_irq(s);
+    }
 }
 
 static int ne2000_buffer_full(NE2000State *s)
@@ -370,6 +409,10 @@ void ne2000_ioport_write(void *opaque, uint32_t addr, uint32_t val)
         case EN0_ISR:
             s->isr &= ~(val & 0x7f);
             ne2000_update_irq(s);
+            if (val & ENISR_RX && ne2000_unread(s)) {
+                timer_mod(s->unread_timer, NE2000_UNREAD_NS +
+                          qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+            }
             break;
         case EN1_PHYS ... EN1_PHYS + 5:
             s->phys[offset - EN1_PHYS] = val;
@@ -710,4 +753,16 @@ static const MemoryRegionOps ne2000_ops = {
 void ne2000_setup_io(NE2000State *s, DeviceState *dev, unsigned size)
 {
     memory_region_init_io(&s->io, OBJECT(dev), &ne2000_ops, s, "ne2000", size);
+    ne2000_init_unread(s);
+}
+
+void ne2000_init_unread(NE2000State *s)
+{
+    s->unread_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                                   ne2000_unread_timer, s);
+}
+
+void ne2000_cleanup_unread(NE2000State *s)
+{
+    timer_free(s->unread_timer);
 }

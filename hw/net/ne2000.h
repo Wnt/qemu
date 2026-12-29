@@ -38,11 +38,15 @@ typedef struct NE2000State {
     qemu_irq irq;
     NICState *nic;
     NICConf c;
+    QEMUTimer *unread_timer;
     uint8_t mem[NE2000_MEM_SIZE];
 } NE2000State;
 
 void ne2000_setup_io(NE2000State *s, DeviceState *dev, unsigned size);
 extern const VMStateDescription vmstate_ne2000;
+/* For a card that does not use ne2000_setup_io(): before its first packet */
+void ne2000_init_unread(NE2000State *s);
+void ne2000_cleanup_unread(NE2000State *s);
 void ne2000_reset(NE2000State *s);
 ssize_t ne2000_receive(NetClientState *nc, const uint8_t *buf, size_t size_);
 /* The 16 DP8390 registers, for a card that maps them its own way */

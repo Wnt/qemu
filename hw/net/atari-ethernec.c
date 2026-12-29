@@ -130,6 +130,7 @@ static void enec_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->cart);
 
     qemu_macaddr_default_if_unset(&ne->c.macaddr);
+    ne2000_init_unread(ne);
     ne2000_reset(ne);
     ne->nic = qemu_new_nic(&net_enec_info, &ne->c,
                            object_get_typename(OBJECT(dev)), dev->id,

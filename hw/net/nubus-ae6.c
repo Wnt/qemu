@@ -291,6 +291,7 @@ static void ae6_realize(DeviceState *dev, Error **errp)
 
     ne->dp8390_rx = true;
     ne->irq = qemu_allocate_irq(ae6_set_irq, s, 0);
+    ne2000_init_unread(ne);
     ne2000_reset(ne);
     ne->nic = qemu_new_nic(&net_ae6_info, &ne->c,
                            object_get_typename(OBJECT(dev)), dev->id,
