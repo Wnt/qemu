@@ -310,11 +310,17 @@ static void *rr_cpu_thread_fn(void *arg)
             }
             current_cpu = cpu;
 
-            qemu_clock_enable(QEMU_CLOCK_VIRTUAL,
-                              (cpu->singlestep_flags & SSTEP_NOTIMER) == 0);
-
             if (cpu_can_run(cpu)) {
                 int excp;
+
+                /*
+                 * Only for a CPU that is about to run: pause_all_vcpus() has
+                 * disabled the clock, and nothing would disable it again.
+                 * The main loop would then wake up for a timer that is due
+                 * in a time that no longer passes, over and over.
+                 */
+                qemu_clock_enable(QEMU_CLOCK_VIRTUAL,
+                                  (cpu->singlestep_flags & SSTEP_NOTIMER) == 0);
 
                 if (icount_enabled()) {
                     /* qemu_icount is stale until icount_process_data() */
