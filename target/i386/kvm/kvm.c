@@ -3675,6 +3675,18 @@ static void set_seg(struct kvm_segment *lhs, const SegmentCache *rhs)
     lhs->padding = 0;
 }
 
+/*
+ * LTR in TCG keeps the descriptor as it was before the busy bit went in, so a
+ * snapshot taken there says "available". VMX refuses to enter such a guest.
+ */
+static void set_tr(struct kvm_segment *lhs, const SegmentCache *rhs)
+{
+    set_seg(lhs, rhs);
+    if (lhs->type == 1 || lhs->type == 9) {
+        lhs->type |= 2;
+    }
+}
+
 static void get_seg(SegmentCache *lhs, const struct kvm_segment *rhs)
 {
     lhs->selector = rhs->selector;
@@ -3794,7 +3806,7 @@ static int kvm_put_sregs(X86CPU *cpu)
         set_seg(&sregs.ss, &env->segs[R_SS]);
     }
 
-    set_seg(&sregs.tr, &env->tr);
+    set_tr(&sregs.tr, &env->tr);
     set_seg(&sregs.ldt, &env->ldt);
 
     sregs.idt.limit = env->idt.limit;
@@ -3841,7 +3853,7 @@ static int kvm_put_sregs2(X86CPU *cpu)
         set_seg(&sregs.ss, &env->segs[R_SS]);
     }
 
-    set_seg(&sregs.tr, &env->tr);
+    set_tr(&sregs.tr, &env->tr);
     set_seg(&sregs.ldt, &env->ldt);
 
     sregs.idt.limit = env->idt.limit;
