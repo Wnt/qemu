@@ -812,6 +812,21 @@ void tlb_flush_page_all_cpus_synced(CPUState *src, vaddr addr)
     tlb_flush_page_by_mmuidx_all_cpus_synced(src, addr, ALL_MMUIDX_BITS);
 }
 
+/* Is a page of [@addr, @addr + @len), compared under @mask, in this entry? */
+static bool tlb_entry_in_range(const CPUTLBEntry *te, vaddr addr, vaddr len,
+                               vaddr mask)
+{
+    for (int t = 0; t < MMU_ACCESS_COUNT; t++) {
+        uint64_t cmp = tlb_read_idx(te, t);
+
+        if (!(cmp & TLB_INVALID_MASK) &&
+            (((cmp & TARGET_PAGE_MASK) - addr) & mask) < len) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Return true if the entire tlb was flushed. */
 static bool tlb_flush_range_locked(CPUState *cpu, int midx,
                                    vaddr addr, vaddr len,
@@ -820,6 +835,12 @@ static bool tlb_flush_range_locked(CPUState *cpu, int midx,
     CPUTLBDesc *d = &cpu->neg.tlb.d[midx];
     CPUTLBDescFast *f = cpu_tlb_fast(cpu, midx);
     vaddr mask = MAKE_64BIT_MASK(0, bits);
+    size_t n = tlb_n_entries(f);
+
+    /* Nothing was added since the last flush. */
+    if (!((cpu->neg.tlb.c.dirty >> midx) & 1)) {
+        return false;
+    }
 
     /*
      * If @bits is smaller than the tlb size, there may be multiple entries
@@ -827,11 +848,8 @@ static bool tlb_flush_range_locked(CPUState *cpu, int midx,
      * the same TLB entry.
      * TODO: Perhaps allow bits to be a few bits less than the size.
      * For now, just flush the entire TLB.
-     *
-     * If @len is larger than the tlb size, then it will take longer to
-     * test all of the entries in the TLB than it will to flush it all.
      */
-    if (mask < f->mask || len > f->mask) {
+    if (mask < f->mask) {
         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
         return true;
     }
@@ -844,6 +862,19 @@ static bool tlb_flush_range_locked(CPUState *cpu, int midx,
     if (((addr + len - 1) & d->large_page_mask) == d->large_page_addr) {
         tlb_flush_one_mmuidx_locked(cpu, midx, get_clock_realtime());
         return true;
+    }
+
+    /* More pages than entries: look at each entry, and keep the others. */
+    if (len / TARGET_PAGE_SIZE > n) {
+        for (size_t i = 0; i < n + CPU_VTLB_SIZE; i++) {
+            CPUTLBEntry *te = i < n ? &f->table[i] : &d->vtable[i - n];
+
+            if (tlb_entry_in_range(te, addr, len, mask)) {
+                memset(te, -1, sizeof(*te));
+                tlb_n_used_entries_dec(cpu, midx);
+            }
+        }
+        return false;
     }
 
     for (vaddr i = 0; i < len; i += TARGET_PAGE_SIZE) {
