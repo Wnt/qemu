@@ -4949,6 +4949,8 @@ static bool trans_STDFQ(DisasContext *dc, arg_STDFQ *a)
                    offsetof(CPUSPARCState, fsr_qne));
     dc->fsr_qne = 0;
 
+    /* The flags of this TB have changed, see gen_lookup_tb(). */
+    dc->base.is_jmp = DISAS_EXIT;
     return advance_pc(dc);
 #else
     qemu_build_not_reached();
