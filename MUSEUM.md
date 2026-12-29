@@ -40,8 +40,8 @@ The museum commits do these things:
   register, the level of the timer's line in the PIC, and XSTATE_BV, without
   which KVM clears the FPU.
 - **Port I/O of old drivers under KVM costs less**: a string instruction finds
-  its port once, and the Cirrus card maps its bank window only when the guest
-  has stopped moving it.
+  its port once, and the Cirrus card and the ET4000 map their bank window
+  only when the guest has stopped moving it.
 - **AC97** lets go of its interrupt line when only bits with their interrupt
   disabled are left. BeOS R5 hung in its first sound without this.
 - **Hooks in TCG** for a board that models its bus and caches cycle by cycle.

@@ -60,6 +60,7 @@
 #include "hw/core/qdev-properties.h"
 #include "hw/isa/isa.h"
 #include "migration/vmstate.h"
+#include "system/kvm.h"
 #include "ui/console.h"
 #include "vga_int.h"
 #include "vga_regs.h"
@@ -86,7 +87,7 @@ struct ET3000State {
     ISADevice parent_obj;
     VGACommonState vga;
     MemoryRegion ports;
-    MemoryRegion bank;   /* ET4000: A0000-AFFFF while read != write segment */
+    MemoryRegion bank;   /* ET4000: A0000-AFFFF, see et3000_update_bank() */
     MemoryRegion linear_ram;    /* linear map, packed pixels */
     MemoryRegion linear_planes; /* linear map, through the latches */
     char *romfile;
@@ -106,6 +107,9 @@ struct ET3000State {
     uint8_t segment_hi;  /* 3CBh (ET4000 with 2 MB) */
     uint32_t read_offset;
     uint32_t write_offset;
+    bool split;          /* read segment != write segment */
+    bool lazy;           /* KVM: the RAM window waits for bank_uses */
+    unsigned bank_uses;  /* accesses since the segment last changed */
 };
 
 static ET3000State *et3000_of(VGACommonState *vga)
@@ -292,12 +296,34 @@ static const MemoryRegionOps et4000_linear_ops = {
     .impl = { .min_access_size = 1, .max_access_size = 1 },
 };
 
+/*
+ * With KVM each new place for the RAM window makes the kernel change its memory
+ * slots, about 1.5 ms, and an X server moves the segment for a few bytes at a
+ * time. So the window takes the accesses itself until the guest has made this
+ * many (in bytes) without another change, as in cirrus_vga.c.
+ */
+#define ET4000_BANK_USES 64
+
+/* Put the core's RAM window at the write segment. */
+static void et4000_map_ram(ET3000State *s)
+{
+    VGACommonState *vga = &s->vga;
+
+    s->lazy = false;
+    memory_region_transaction_begin();
+    /* The segment may be in bank_offset already, without the window. */
+    vga->bank_offset = ~s->write_offset;
+    vga_set_bank_offset(vga, s->write_offset);
+    memory_region_set_enabled(&s->bank, s->split);
+    memory_region_transaction_commit();
+}
+
 static void et3000_update_bank(ET3000State *s)
 {
     VGACommonState *vga = &s->vga;
     unsigned segs = vga->vram_size >> 16;
     unsigned rd, wr;
-    bool split;
+    bool packed, moved;
 
     if (!s->et4000) {
         /*
@@ -311,23 +337,47 @@ static void et3000_update_bank(ET3000State *s)
     }
     wr = ((s->segment & 0x0f) | (s->segment_hi & 0x03) << 4) & (segs - 1);
     rd = ((s->segment >> 4) | (s->segment_hi & 0x30)) & (segs - 1);
+    moved = s->write_offset != wr << 16 || s->read_offset != rd << 16;
     s->read_offset = rd << 16;
     s->write_offset = wr << 16;
-    vga_set_bank_offset(vga, s->write_offset);
     /*
      * The core's bank serves both reads and writes. Packed pixels with two
      * segments (a copy from one part of the screen to another) go through
      * this window instead. Planar modes use the write segment for both.
      */
-    split = rd != wr && (vga->sr[VGA_SEQ_MEMORY_MODE] & VGA_SR04_CHN_4M) &&
-            ((vga->gr[VGA_GFX_MISC] >> 2) & 3) == 1;
-    memory_region_set_enabled(&s->bank, split);
+    packed = (vga->sr[VGA_SEQ_MEMORY_MODE] & VGA_SR04_CHN_4M) &&
+             ((vga->gr[VGA_GFX_MISC] >> 2) & 3) == 1;
+    s->split = packed && rd != wr;
+    if (kvm_enabled() && packed && (moved || s->lazy)) {
+        /* The window takes all accesses until the segment is in real use. */
+        if (moved) {
+            s->bank_uses = 0;
+        }
+        s->lazy = true;
+        vga->bank_offset = s->write_offset;
+        memory_region_set_enabled(&s->bank, true);
+        return;
+    }
+    if (s->lazy) {
+        et4000_map_ram(s);
+        return;
+    }
+    vga_set_bank_offset(vga, s->write_offset);
+    memory_region_set_enabled(&s->bank, s->split);
+}
+
+static void et4000_bank_use(ET3000State *s)
+{
+    if (s->lazy && !s->split && ++s->bank_uses >= ET4000_BANK_USES) {
+        et4000_map_ram(s);
+    }
 }
 
 static uint64_t et4000_bank_read(void *opaque, hwaddr addr, unsigned size)
 {
     ET3000State *s = opaque;
 
+    et4000_bank_use(s);
     return s->vga.vram_ptr[(s->read_offset + addr) & (s->vga.vram_size - 1)];
 }
 
@@ -337,6 +387,7 @@ static void et4000_bank_write(void *opaque, hwaddr addr, uint64_t val,
     ET3000State *s = opaque;
     uint32_t off = (s->write_offset + addr) & (s->vga.vram_size - 1);
 
+    et4000_bank_use(s);
     if (s->vga.sr[VGA_SEQ_PLANE_WRITE] & (1 << (off & 3))) {
         s->vga.vram_ptr[off] = val;
         memory_region_set_dirty(&s->vga.vram, off, 1);
@@ -467,6 +518,8 @@ static void et3000_port_write(void *opaque, hwaddr addr, uint64_t val,
         s->dac_reads = 0;
         break;
     }
+    /* One change of the memory map, or none, for a write to the sequencer. */
+    memory_region_transaction_begin();
     vga_ioport_write(vga, port, val);
     if (s->et4000 && (port == 0x3c5 || port == 0x3cf)) {
         /*
@@ -476,6 +529,7 @@ static void et3000_port_write(void *opaque, hwaddr addr, uint64_t val,
         et3000_update_bank(s);
         et4000_update_linear(s);
     }
+    memory_region_transaction_commit();
     if (s->et4000 && (port == 0x3b5 || port == 0x3d5) &&
         vga->cr_index == ET4000_CRTC_VSCFG) {
         et4000_update_linear(s);
