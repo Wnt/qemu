@@ -120,6 +120,10 @@ struct KHPtrState {
     bool ptr_jump_ok;           /* the hotspot in use belongs to this jump */
     int ptr_jump_x, ptr_jump_y;
 
+    int ptr_nudge;              /* see khptr_nudge() */
+    int ptr_nudge_dx;
+    int ptr_returns;            /* left, for this target */
+
     uint32_t ptr_reaims;
     uint32_t ptr_giveups;
     int ptr_rehomes;            /* in a row, because the reckoning was off */
@@ -133,6 +137,9 @@ struct KHPtrState {
 #define PTR_OSC_LIMIT       6
 #define PTR_STEP_MAX_WIN    30      /* knee: a packet that moves nothing */
 #define PTR_NEW_CALM        3       /* knee: a new image is in place */
+#define PTR_RETURNS         3       /* back to a target the guest left       */
+#define PTR_NUDGE_WIN       4       /* windows between a pixel out and back */
+#define PTR_HOME_OUT        100     /* linear: the last step out, and back   */
 #define PTR_HOME_TAPS       4       /* knee: small packets to end with */
 /*
  * HARD IN-FLIGHT GATE. Never issue a step while the previous one is still on
@@ -358,6 +365,7 @@ static void khptr_home_start(KHPtrState *s)
 {
     s->ptr_step_out = s->ptr_odd = s->ptr_jump_ok = false;
     s->ptr_home_taps = 0;
+    s->ptr_nudge = 0;
     s->ptr_home_state = PTR_HOME_KICK;
     s->ptr_home_win = 0;
     s->ptr_home_kick = 0;
@@ -489,7 +497,8 @@ static void khptr_home_window(KHPtrState *s)
      * still queued or lost, as a busy one does right after a loadvm. However
      * far out it stands, ask it for the rest.
      */
-    if (s->ptr_reject_short && (x > 0 || y > 0)) {
+    if (s->ptr_reject_short && (x > 0 || y > 0) &&
+        (!s->ptr_linear || s->ptr_knee || s->ptr_home_taps != 1)) {
         at_corner = false;
         if (s->ptr_home_still && s->ptr_home_still % khptr_still(s) == 0) {
             khptr_inject(s, -MAX(x, 0) - PTR_SPRITE_MAX,
@@ -498,6 +507,7 @@ static void khptr_home_window(KHPtrState *s)
     }
 
     if (s->ptr_home_moved && at_corner &&
+        (!s->ptr_linear || s->ptr_knee || s->ptr_home_taps == 2) &&
         s->ptr_home_still >= (s->ptr_linear ? 2 * (int)s->ptr_still
                                           : PTR_HOME_STILL)) {
         int hx = -x, hy = -y;
@@ -539,7 +549,25 @@ static void khptr_home_window(KHPtrState *s)
             khptr_inject(s, s->ptr_home_win & 1 ? far : 0,
                          s->ptr_home_win & 1 ? 0 : far);
             s->ptr_home_still = 0;
-        } else if (s->ptr_knee && s->ptr_home_taps < PTR_HOME_TAPS &&
+        } else if (!s->ptr_knee) {
+            /*
+             * Xsun's pointer goes to -1 when it is pushed on at the edge, and
+             * comes to 0 with one step from afar. So end with one step out
+             * and one back. Seeing the step out also says that the guest has
+             * read everything before it, however far behind it was.
+             */
+            if (s->ptr_home_taps == 0 && at_corner &&
+                s->ptr_home_still >= khptr_still(s)) {
+                s->ptr_home_taps = 1;
+                khptr_inject(s, PTR_HOME_OUT, PTR_HOME_OUT);
+                s->ptr_home_still = 0;
+            } else if (s->ptr_home_taps == 1 && !at_corner &&
+                       s->ptr_home_still >= 4) {
+                s->ptr_home_taps = 2;
+                khptr_inject(s, -PTR_HOME_OUT - 1, -PTR_HOME_OUT - 1);
+                s->ptr_home_still = 0;
+            }
+        } else if (s->ptr_home_taps < PTR_HOME_TAPS &&
                    s->ptr_home_still >= 4) {
             /* a packet for one axis can bring the other a pixel back out */
             s->ptr_home_taps++;
@@ -637,6 +665,95 @@ static bool khptr_track_glyph(KHPtrState *s, int x, int y, bool rest)
 }
 
 /*
+ * Xsun moves the cursor as the mouse interrupts, but when it changes the image
+ * it draws the new one where the event it is working on was, and that can be
+ * far behind on a busy guest. The image then stands beside the pointer, for a
+ * tenth of a second or until the mouse moves. So an image off its place does
+ * not say that the pointer is there: move the mouse a pixel and back first,
+ * which makes the guest draw the image where the pointer is.
+ * Returns true while that goes on.
+ */
+static bool khptr_nudge(KHPtrState *s)
+{
+    if (s->ptr_nudge == 0) {
+        if (s->ptr_btn_state) {
+            return false;               /* a pixel could begin a drag */
+        }
+        s->ptr_nudge_dx = s->ptr_dx > 0 ? -1 : 1;
+        khptr_inject(s, s->ptr_nudge_dx, 0);
+        s->ptr_nudge = 1;
+        return true;
+    }
+    if (s->ptr_nudge == 1) {
+        khptr_inject(s, -s->ptr_nudge_dx, 0);
+        s->ptr_nudge = 2;
+        return true;
+    }
+    return false;
+}
+
+/*
+ * linear=on and no target: nothing was sent, so the pointer stands where it
+ * was, whatever the image does. Only an image that stays off its place after
+ * a nudge says that the guest itself has moved the pointer. Xsun does that on
+ * a busy guest right after a loadvm, so go back to the target, but not for
+ * ever: a program may want the pointer elsewhere.
+ */
+static void khptr_rest_linear(KHPtrState *s, int x, int y)
+{
+    uint32_t sig = khptr_glyph_sig(s);
+    int hx, hy;
+
+    if (s->ptr_have_last && x == s->ptr_last_x && y == s->ptr_last_y &&
+        sig == s->ptr_calm_sig) {
+        s->ptr_calm++;
+    } else {
+        s->ptr_calm = 0;
+    }
+    s->ptr_last_x = x;
+    s->ptr_last_y = y;
+    s->ptr_calm_sig = sig;
+    s->ptr_have_last = true;
+
+    if (s->ptr_nudge != 1 && khptr_glyph_recall(s, sig, &hx, &hy) &&
+        x + hx == s->ptr_dx && y + hy == s->ptr_dy) {
+        s->ptr_nudge = 0;
+        s->ptr_hot_x = hx;
+        s->ptr_hot_y = hy;
+        s->ptr_hot_exact = true;
+        s->ptr_last_sig = sig;
+    } else if (s->ptr_nudge == 1) {
+        if (++s->ptr_wait >= PTR_NUDGE_WIN) {
+            s->ptr_wait = s->ptr_calm = 0;
+            khptr_nudge(s);             /* and back */
+        }
+    } else if (s->ptr_calm >= khptr_still(s)) {
+        s->ptr_calm = s->ptr_wait = 0;
+        if (khptr_glyph_recall(s, sig, &hx, &hy)) {
+            if (!khptr_nudge(s) && !s->ptr_btn_state) {
+                s->ptr_dx = x + hx;
+                s->ptr_dy = y + hy;
+                if (s->ptr_returns) {
+                    s->ptr_returns--;
+                    s->ptr_have_target = true;
+                }
+            }
+        } else {
+            hx = s->ptr_dx - x;
+            hy = s->ptr_dy - y;
+            if ((hx >= 0 && hy >= 0 && khptr_hot_sane(hx, hy)) ||
+                (!khptr_nudge(s) && !s->ptr_btn_state)) {
+                s->ptr_last_sig = ~sig;
+                khptr_track_glyph(s, x, y, true);
+            }
+        }
+    }
+    if (s->ptr_home_state == PTR_HOME_DONE) {
+        khptr_apply_edges(s);
+    }
+}
+
+/*
  * linear=on: 1 count moves the pointer 1 px, so the counts sent say where it
  * will be, however slowly the guest's mouse takes them (a serial Sun mouse
  * passes 24 packets a second). Send the whole way at once, wait until the
@@ -649,9 +766,17 @@ static void khptr_window_linear(KHPtrState *s, int x, int y)
     uint32_t sig;
     int px, py;
 
+    if (s->ptr_nudge == 1 && ex == -s->ptr_nudge_dx && !ey) {
+        if (++s->ptr_wait >= PTR_NUDGE_WIN) {
+            s->ptr_wait = 0;
+            khptr_nudge(s);             /* and back */
+        }
+        return;
+    }
     if (ex || ey) {
         khptr_inject(s, ex, ey);        /* as much as one packet takes */
         s->ptr_wait = 0;
+        s->ptr_nudge = 0;
         s->ptr_last_x = x;
         s->ptr_last_y = y;
         return;
@@ -663,6 +788,7 @@ static void khptr_window_linear(KHPtrState *s, int x, int y)
     if (sig == s->ptr_last_sig && s->ptr_hot_exact &&
         abs(px - s->ptr_tx) <= (int)s->ptr_deadband &&
         abs(py - s->ptr_ty) <= (int)s->ptr_deadband) {
+        s->ptr_nudge = 0;
         s->ptr_have_target = false;
         s->ptr_have_last = true;
         khptr_apply_edges(s);
@@ -679,6 +805,9 @@ static void khptr_window_linear(KHPtrState *s, int x, int y)
         return;
     }
     s->ptr_wait = 0;
+    if (khptr_nudge(s)) {
+        return;
+    }
     if (sig != s->ptr_last_sig || !s->ptr_hot_exact) {
         /* a new image, at rest where the counts put it */
         s->ptr_last_sig ^= sig == s->ptr_last_sig;
@@ -822,6 +951,10 @@ static void khptr_window(void *opaque)
         return;
     }
 
+    if (s->ptr_linear && !s->ptr_have_target) {
+        khptr_rest_linear(s, x, y);
+        return;
+    }
     if (!s->ptr_have_target) {
         /* At rest is the only safe moment to learn a glyph's hotspot. */
         khptr_track_glyph(s, x, y, true);
@@ -959,6 +1092,7 @@ static void khptr_line(KHPtrState *s, char *line)
             s->ptr_win = 0;
             s->ptr_osc = 0;
             s->ptr_wait = 0;
+            s->ptr_returns = PTR_RETURNS;
             s->ptr_reaims++;
         }
         khptr_ack(s, seq);             /* acks on ACCEPT, not on arrival */
@@ -1144,6 +1278,7 @@ static void khptr_vm_state_change(void *opaque, bool running,
      */
     s->ptr_have_last = false;
     s->ptr_step_out = s->ptr_odd = false;
+    s->ptr_nudge = s->ptr_returns = 0;
     s->ptr_infl_x = s->ptr_infl_y = 0;
     s->ptr_win = 0;
     s->ptr_osc = 0;
